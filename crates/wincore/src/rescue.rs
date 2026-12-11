@@ -157,6 +157,59 @@ fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<u64> {
     Ok(n)
 }
 
+/// File version (a.b.c.d packed for comparison) of a PE file, or None.
+fn file_version(path: &Path) -> Option<(u16, u16, u16, u16)> {
+    use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO};
+    let w = crate::handle::wide(&path.to_string_lossy());
+    let n = unsafe { GetFileVersionInfoSizeW(w.as_ptr(), std::ptr::null_mut()) };
+    if n == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; n as usize];
+    if unsafe { GetFileVersionInfoW(w.as_ptr(), 0, n, buf.as_mut_ptr() as *mut _) } == 0 {
+        return None;
+    }
+    let root = crate::handle::wide("\\");
+    let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut len = 0u32;
+    if unsafe { VerQueryValueW(buf.as_ptr() as *const _, root.as_ptr(), &mut p, &mut len) } == 0 || p.is_null() {
+        return None;
+    }
+    let fi = unsafe { &*(p as *const VS_FIXEDFILEINFO) };
+    Some((
+        (fi.dwFileVersionMS >> 16) as u16,
+        (fi.dwFileVersionMS & 0xFFFF) as u16,
+        (fi.dwFileVersionLS >> 16) as u16,
+        (fi.dwFileVersionLS & 0xFFFF) as u16,
+    ))
+}
+
+/// The newest UEFI boot manager of the chosen signing family. Older boot managers get revoked
+/// (Secure Boot DBX / SVN updates, e.g. BlackLotus), so the WinPE image's own copy is often
+/// too old. Candidates, all Microsoft-signed:
+/// - 2011 family (PCA 2011): ADK Media `EFI\Boot\bootx64.efi`, WinPE `Boot\EFI\bootmgfw.efi`,
+///   this PC's `%SystemRoot%\Boot\EFI\bootmgfw.efi` (kept current by Windows Update).
+/// - 2023 family (UEFI CA 2023): WinPE and this PC's `Boot\EFI_EX\bootmgfw_EX.efi`.
+fn pick_boot_manager(bootex: bool, adk: &Adk, mount: &Path) -> Result<(PathBuf, String), String> {
+    let sysroot = PathBuf::from(std::env::var("SystemRoot").unwrap_or("C:\\Windows".into()));
+    let cands: Vec<PathBuf> = if bootex {
+        vec![mount.join("Windows\\Boot\\EFI_EX\\bootmgfw_EX.efi"), sysroot.join("Boot\\EFI_EX\\bootmgfw_EX.efi")]
+    } else {
+        vec![
+            adk.pe.join("Media\\EFI\\Boot\\bootx64.efi"),
+            mount.join("Windows\\Boot\\EFI\\bootmgfw.efi"),
+            sysroot.join("Boot\\EFI\\bootmgfw.efi"),
+        ]
+    };
+    cands
+        .into_iter()
+        .filter_map(|p| file_version(&p).map(|v| (v, p)))
+        // Compare build.revision only: some boot managers carry 6.2 as major.minor, others 10.0.
+        .max_by_key(|(v, _)| (v.2, v.3))
+        .map(|((_, _, c, d), p)| (p, format!("10.0.{c}.{d}")))
+        .ok_or_else(|| "no UEFI boot manager found (ADK, WinPE image or this PC)".to_string())
+}
+
 const WINPESHL: &str = "[LaunchApps]\r\n%SYSTEMROOT%\\System32\\wpeinit.exe\r\n%SYSTEMROOT%\\System32\\ImageRescue.exe\r\n";
 
 const MARKER_TEXT: &str = "This drive is Image Rescue rescue media. Image Rescue never restores onto a disk that holds this file.\r\n\
@@ -244,13 +297,11 @@ pub fn build_iso(opts: &RescueOptions, ui: &dyn JobUi) -> Result<RescueReport, S
                 std::fs::copy(&cli, sys32.join("cimg.exe")).map_err(|e| format!("copying cimg.exe: {e}"))?;
             }
             std::fs::write(sys32.join("winpeshl.ini"), WINPESHL).map_err(|e| e.to_string())?;
-            let (src, name) = if opts.bootex {
-                (mount.join("Windows\\Boot\\EFI_EX\\bootmgfw_EX.efi"), "bootmgfw_EX.efi")
-            } else {
-                (mount.join("Windows\\Boot\\EFI\\bootmgfw.efi"), "bootmgfw.efi")
-            };
-            let bm = bins.join(name);
+            let (src, ver) = pick_boot_manager(opts.bootex, &adk, &mount)?;
+            let bm = bins.join("bootmgr-chosen.efi");
             std::fs::copy(&src, &bm).map_err(|e| format!("copying {}: {e}", src.display()))?;
+            ui.message(&format!("UEFI boot manager: {} (version {ver})", src.display()));
+            notes.push(format!("UEFI boot manager version {ver}, the newest of the ADK, WinPE and this PC"));
             check_cancel()?;
             Ok((bm, notes))
         })();
@@ -262,7 +313,7 @@ pub fn build_iso(opts: &RescueOptions, ui: &dyn JobUi) -> Result<RescueReport, S
         check_cancel()?;
 
         step(6, "preparing the boot files...");
-        for d in [media.join("EFI\\Boot\\bootx64.efi"), media.join("EFI\\Microsoft\\Boot\\bootmgfw.efi")] {
+        for d in [media.join("EFI\\Boot\\bootx64.efi"), media.join("EFI\\Microsoft\\Boot\\bootmgfw.efi"), media.join("bootmgr.efi")] {
             std::fs::copy(&bootmgr, &d).map_err(|e| format!("copying the boot manager to {}: {e}", d.display()))?;
         }
         std::fs::write(media.join(crate::pe::MEDIA_MARKER), MARKER_TEXT).map_err(|e| e.to_string())?;

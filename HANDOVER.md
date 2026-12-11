@@ -25,7 +25,7 @@ Done and tested:
 - Research docs: `docs/research/01..04` (ADK/Secure Boot signing, Macrium static analysis, Macrium engine/builder behavior, codec benchmark).
 
 NOT done / NOT verified (in rough priority order):
-1. **A real `cimg backup 0 <out>` end to end has not been run** (planned, not executed: ~160 GB, ~30 min at balanced). Run it with `--preset balanced` first, then `cimg verify <img> --full`. Needs ~60 GB free for the image (dev PC had ~88 GB free).
+1. ~~Real backup~~ **DONE 2026-12-11**: `cimg backup 0 ... --preset balanced` on the live dev PC via VSS: 147.3 GiB data -> 61.8 GiB (2.38x) in 16 min, full uncached verify passed, snapshots cleaned up. **Not yet tested: restoring that image and booting it** (that needs the raw-disk restore path below; test on a spare disk/VHD, never the system disk). Image is at the session scratchpad `...\scratchpad\bench\system.cimg` (may be gone).
 2. **Restore to a raw disk is not implemented.** `BlockSink` exists only for files (`FileSink`). Need a `RawDiskSink` (lock/dismount volumes, `FSCTL_ALLOW_EXTENDED_DASD_IO`, sector-aligned writes) with hard safety rules from DESIGN.md section 5 (never the boot stick or image drive, no auto wipe).
 3. **Restore layout engine**: write the partition table to the target (IOCTL_DISK_CREATE_DISK / SET_DRIVE_LAYOUT_EX), larger-disk handling (unallocated by default, optional "Grow C:"), rewrite backup GPT at new end, GPT<->MBR conversion, boot repair (`bcdboot`), offline driver injection (DISM), pre-restore Secure Boot db/dbx vs bootmgr signer check, Windows-build compatibility warning.
 4. **Filesystem-aware stores for FAT/exFAT** (EFI is FAT32, stored whole today; fine for now).
@@ -70,7 +70,7 @@ Not in the repo (gitignored): `docs/MacriumRescue.iso` and `docs/v8.0.6353_refle
 - **PowerShell 5.1 quirks**: a native command writing to stderr shows as `NativeCommandError` even on success; `Start-Process -PassThru` may leave `ExitCode` null (judge success by output files/logs); quote paths with spaces in `-ArgumentList` (the dev PC's user profile path contains a space). Resetting `$env:Path` to User+Machine drops Python: call `C:\Python315\python.exe` by full path.
 - **Elevation**: the physical-drive IOCTLs need `GENERIC_READ` even for queries (FILE_READ_ATTRIBUTES gives access denied).
 - **windows-sys 0.101 lacks `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`** (defined as `0x00560000` in `volume.rs`). The `windows` crate has no `IVssBackupComponents`; `vss.rs` calls `CreateVssBackupComponentsInternal` from vssapi.dll and indexes the vtable by hand.
-- NTFS backup boot sector sits after the last whole cluster; `analyze.rs` always stores that tail.
+- NTFS backup boot sector sits after the last whole cluster; `analyze.rs` always stores that tail. **The VSS snapshot device cannot be read past `total_clusters*cluster_size`** (EOF, os error 38), so the composite source reads that tail from the physical disk (found by a failed full backup at 95%).
 - A chunk can straddle two extents; restore handles it through "placements" (see FORMAT.md section 5).
 - hiberfil.sys: first 64 KiB must be `Zero`, rest `Unallocated`, otherwise a same-disk restore could resume from stale hibernation data. (The dev PC currently has no hiberfil.sys, so this path is untested on real data.)
 - Verify-after-write must read uncached or it only proves RAM; `uncached.rs` does that (`FILE_FLAG_NO_BUFFERING`).

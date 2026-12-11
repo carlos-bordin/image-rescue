@@ -94,7 +94,12 @@ impl BlockSource for CompositeSource {
             let r = &self.ranges[i];
             let n = ((r.start + r.len - at) as usize).min(buf.len() - done);
             let (b, base) = (r.backend, r.base);
-            self.backends[b].read_at(at - base, &mut buf[done..done + n])?;
+            self.backends[b].read_at(at - base, &mut buf[done..done + n]).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("read of {n} bytes at disk offset {at} (backend {b}, local {}): {e}", at - base),
+                )
+            })?;
             at += n as u64;
             done += n;
         }
@@ -275,7 +280,7 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions) -> io::Result<Plan> {
                 },
             };
             match ntfs_extents(&vol_path, p.len, opts) {
-                Ok((local, excluded)) => {
+                Ok((local, excluded, vol_bytes)) => {
                     let new: Vec<Extent> = local
                         .iter()
                         .map(|e| Extent::new(p.offset + e.offset, e.len, e.kind))
@@ -289,14 +294,25 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions) -> io::Result<Plan> {
                     splice(&mut extents, p.offset, p.len, new);
                     note.snapshotted = snap;
                     if snap {
-                        let rd = RawDisk::open_path(&vol_path, p.len, sector)?;
+                        // The volume device ends at total_sectors; the NTFS backup boot sector
+                        // beyond it is not readable through the snapshot, so it comes from the disk.
+                        let vol_bytes = (vol_bytes / sector as u64 * sector as u64).min(p.len);
+                        let rd = RawDisk::open_path(&vol_path, vol_bytes, sector)?;
                         backends.push(rd);
                         ranges.push(Range {
                             start: p.offset,
-                            len: p.len,
+                            len: vol_bytes,
                             backend: backends.len() - 1,
                             base: p.offset,
                         });
+                        if vol_bytes < p.len {
+                            ranges.push(Range {
+                                start: p.offset + vol_bytes,
+                                len: p.len - vol_bytes,
+                                backend: 0,
+                                base: 0,
+                            });
+                        }
                     } else {
                         ranges.push(Range { start: p.offset, len: p.len, backend: 0, base: 0 });
                     }
@@ -331,7 +347,7 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions) -> io::Result<Plan> {
 
 /// Volume-relative extents for an NTFS volume (or snapshot) at `path`, plus the number of bytes
 /// excluded as pagefile/swapfile/hiberfil bodies.
-fn ntfs_extents(path: &str, part_len: u64, opts: &PlanOptions) -> io::Result<(Vec<Extent>, u64)> {
+fn ntfs_extents(path: &str, part_len: u64, opts: &PlanOptions) -> io::Result<(Vec<Extent>, u64, u64)> {
     let h = handle::open(path, GENERIC_READ, 0)?;
     let nd = ntfs::volume_data(&h)?;
     let bpc = nd.bytes_per_cluster as u64;
@@ -379,7 +395,8 @@ fn ntfs_extents(path: &str, part_len: u64, opts: &PlanOptions) -> io::Result<(Ve
         }
     }
     coalesce(&mut v);
-    Ok((v, excluded))
+    // The snapshot device is only readable up to the last whole cluster (verified on a real volume).
+    Ok((v, excluded, cluster_area))
 }
 
 // ---------------------------------------------------------------- metadata

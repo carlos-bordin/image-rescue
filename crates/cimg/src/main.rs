@@ -17,6 +17,8 @@ USAGE:
   cimg verify  <image.cimg> [--quick|--structural|--full] [--cached]
   cimg restore <image.cimg> <target-file> [--zero-unallocated] [--skip-verify]
   cimg salvage <image.cimg>
+  cimg restore-disk <image.cimg> <disk#> [--yes] [--allow-larger] [--allow-physical]
+                                        [--zero-unallocated] [--skip-verify]
 
 Sources and targets are plain files for now (raw disk support comes with the
 elevated Windows layer). 'create' verifies the written image uncached unless
@@ -248,6 +250,78 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 fmt_bytes(r.data_bytes),
                 fmt_bytes(r.zero_bytes),
                 target.display(),
+                fmt_dur(t0.elapsed().as_secs_f64())
+            );
+            Ok(())
+        }
+        "restore-disk" => {
+            if pos.len() != 2 {
+                return Err(USAGE.into());
+            }
+            let img_path = PathBuf::from(pos[0]);
+            let img = Image::open(&img_path)?;
+            let n: u32 = pos[1].parse().map_err(|_| "disk number expected")?;
+            let opts = wincore::target::CheckOptions {
+                allow_physical: flag(rest, "--allow-physical"),
+                allow_larger: flag(rest, "--allow-larger"),
+            };
+            let check = wincore::target::check_target(
+                n,
+                &img_path,
+                img.header.disk_size,
+                img.header.sector_size,
+                &opts,
+            )?;
+            let d = &check.disk;
+            println!(
+                "target disk {}: {} {} [{}] serial '{}', {} ({} B sectors), {:?}",
+                d.number, d.vendor, d.model, d.bus_name(), d.serial, fmt_bytes(d.size), d.sector_size, d.style
+            );
+            for p in &d.partitions {
+                println!("  partition {} at {} size {} {}", p.number, p.offset, fmt_bytes(p.len), p.name);
+            }
+            for v in &check.volumes {
+                println!("  volume {v} will be locked and dismounted");
+            }
+            println!(
+                "image: {} disk, {} data, {} B sectors",
+                fmt_bytes(img.header.disk_size),
+                fmt_bytes(img.footer.used_bytes),
+                img.header.sector_size
+            );
+            for w in &check.warnings {
+                println!("warning: {w}");
+            }
+            if !check.refusals.is_empty() {
+                for r in &check.refusals {
+                    eprintln!("refused: {r}");
+                }
+                return Err("target refused, nothing was written".into());
+            }
+            if !flag(rest, "--yes") {
+                println!("EVERYTHING ON DISK {n} WILL BE OVERWRITTEN. Re-run with --yes to restore.");
+                return Ok(());
+            }
+            if !flag(rest, "--skip-verify") {
+                let mut p = progress_printer("pre-check");
+                img.verify(VerifyLevel::Full, true, &mut p)?;
+            }
+            let dev = wincore::target::DiskTarget::open(&check)?;
+            let mut sink = imgcore::AlignedSink::new(dev, 8 << 20);
+            let mut p = progress_printer("restore");
+            let t0 = Instant::now();
+            let r = img.restore(
+                &mut sink,
+                &RestoreOptions {
+                    zero_unallocated: flag(rest, "--zero-unallocated"),
+                },
+                &mut p,
+            )?;
+            sink.into_device().close();
+            println!(
+                "restored {} data + {} zeros to disk {n} in {}",
+                fmt_bytes(r.data_bytes),
+                fmt_bytes(r.zero_bytes),
                 fmt_dur(t0.elapsed().as_secs_f64())
             );
             Ok(())

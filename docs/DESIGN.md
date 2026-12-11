@@ -119,8 +119,8 @@ Clean-room. Document behavior and architecture only. Static analysis first (inst
 
 ## 10b. Status (2026-12-11)
 
-Done: `docs/FORMAT.md` v1.0 spec; `imgcore` (writer with parallel zstd packs + CDC dedup + zero-run detection, reader, 3-level verify, uncached verify, salvage, pack-ordered restore); `cimg` CLI on plain files; 11 passing tests; end-to-end 2 GiB real-data roundtrip SHA-256 identical (balanced: 2.84x, 97 MB/s). Release binary has no dynamic CRT. Presets: fast L3, balanced L9, max L17 (default), ultra L19 (see research/04).
-Next: Windows layer (elevated): raw disk source/sink, VSS snapshot, NTFS bitmap + pagefile/hiberfil extents, partition table analysis (needs admin session); then restore layout engine (GPT/MBR, larger disk, boot repair); ISO builder; GUI. Macrium runtime pass in VM before GUI.
+Done: `docs/FORMAT.md` v1.0 spec; `imgcore` (writer with parallel zstd packs + CDC dedup + zero-run detection, reader, 3-level verify, uncached verify, salvage, pack-ordered restore, `AlignedSink` sector-aligned write combiner); `wincore` (disks, volumes, NTFS bitmap, VSS, planner, restore target with safety checks and volume locking); `cimg` CLI incl. `backup` and `restore-disk`; 17 passing tests. Full VSS backup of a live system disk verified (147 GiB -> 61.8 GiB). Raw-disk restore verified on VHDs: byte-identical to the file-restore reference, chkdsk clean; refusals verified for physical disks, the system disk, 4Kn targets and volumes that cannot be locked.
+Next: restore layout engine (target larger/smaller, backup GPT relocation, GPT/MBR, boot repair, driver injection); boot test of a restored system image in a Hyper-V VM; ISO builder; GUI. Macrium runtime pass in VM before GUI.
 
 ## 11. Build order
 

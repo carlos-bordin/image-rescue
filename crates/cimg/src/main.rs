@@ -239,7 +239,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 Some(v) => v.parse::<u64>().map_err(|_| "--target-size wants bytes")?,
                 None => img.header.disk_size,
             };
-            let plan = plan_for(&img, size, grow_opt(rest)?)?;
+            let plan = wincore::jobs::plan_for(&img, size, grow_opt(rest)?)?;
             for n in &plan.notes {
                 println!("layout: {n}");
             }
@@ -268,123 +268,30 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 return Err(USAGE.into());
             }
             let img_path = PathBuf::from(pos[0]);
-            let img = Image::open(&img_path)?;
             let n: u32 = pos[1].parse().map_err(|_| "disk number expected")?;
+            let ui = CliUi::new();
             let go = flag(rest, "--yes");
             // Verify first so check -> lock -> write happen back to back (disk numbers get reused).
             if go && !flag(rest, "--skip-verify") {
-                let mut p = progress_printer("pre-check");
-                img.verify(VerifyLevel::Full, true, &mut p)?;
+                wincore::jobs::verify(&img_path, &ui)?;
             }
-            let opts = wincore::target::CheckOptions {
-                allow_physical: flag(rest, "--allow-physical"),
-            };
-            let grow = grow_opt(rest)?;
-            let mut plan: Option<imgcore::layout::LayoutPlan> = None;
-            let check = wincore::target::check_target(
-                n,
-                &img_path,
-                img.header.sector_size,
-                &mut |size| {
-                    let p = plan_for(&img, size, grow).map_err(|e| e.to_string())?;
-                    let notes = p.notes.clone();
-                    plan = Some(p);
-                    Ok(notes)
-                },
-                &opts,
-            )?;
-            let d = &check.disk;
-            println!(
-                "target disk {}: {} {} [{}] serial '{}', {} ({} B sectors), {:?}",
-                d.number, d.vendor, d.model, d.bus_name(), d.serial, fmt_bytes(d.size), d.sector_size, d.style
-            );
-            for p in &d.partitions {
-                println!("  partition {} at {} size {} {}", p.number, p.offset, fmt_bytes(p.len), p.name);
-            }
-            for v in &check.volumes {
-                println!("  volume {v} will be locked and dismounted");
-            }
-            println!(
-                "image: {} disk, {} data, {} B sectors",
-                fmt_bytes(img.header.disk_size),
-                fmt_bytes(img.footer.used_bytes),
-                img.header.sector_size
-            );
-            for w in &check.warnings {
-                println!("layout: {w}");
-            }
-            if let Some(p) = &plan {
-                for (num, off, len) in &p.target_parts {
-                    println!("  after restore: partition {num} at {off} size {}", fmt_bytes(*len));
+            let prep = wincore::jobs::prepare_restore(&img_path, n, grow_opt(rest)?, flag(rest, "--allow-physical"))?;
+            for l in prep.summary() {
+                if l.starts_with("REFUSED") {
+                    eprintln!("{l}");
+                } else {
+                    println!("{l}");
                 }
             }
-            if !check.refusals.is_empty() {
-                for r in &check.refusals {
-                    eprintln!("refused: {r}");
-                }
+            if prep.refused() {
                 return Err("target refused, nothing was written".into());
             }
             if !go {
                 println!("EVERYTHING ON DISK {n} WILL BE OVERWRITTEN. Re-run with --yes to restore.");
                 return Ok(());
             }
-            // Restore log next to the image (DESIGN.md section 5).
-            let log_path = PathBuf::from(format!("{}.restore.log", img_path.display()));
-            let mut log = std::fs::OpenOptions::new().create(true).append(true).open(&log_path)?;
-            let unix = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|t| t.as_secs())
-                .unwrap_or(0);
-            use std::io::Write as _;
-            writeln!(
-                log,
-                "[{unix}] restore {} -> disk {} ({} {} serial '{}', {} B, bus {}), args {:?}",
-                img_path.display(), d.number, d.vendor, d.model, d.serial, d.size, d.bus_name(), rest
-            )?;
-            let t0 = Instant::now();
-            let result = (|| -> Result<imgcore::RestoreReport, Box<dyn std::error::Error>> {
-                let plan = plan.as_ref().ok_or("no layout plan")?;
-                let dev = wincore::target::DiskTarget::open(&check)?;
-                let mut aligned = imgcore::AlignedSink::new(dev, 8 << 20);
-                let mut sink = imgcore::layout::RemapSink::new(&mut aligned, plan);
-                let mut p = progress_printer("restore");
-                let r = img.restore(
-                    &mut sink,
-                    &RestoreOptions {
-                        zero_unallocated: flag(rest, "--zero-unallocated"),
-                    },
-                    &mut p,
-                )?;
-                drop(sink);
-                aligned.into_device().close();
-                Ok(r)
-            })();
-            match result {
-                Ok(r) => {
-                    let msg = format!(
-                        "restored {} data + {} zeros to disk {n} in {}",
-                        fmt_bytes(r.data_bytes),
-                        fmt_bytes(r.zero_bytes),
-                        fmt_dur(t0.elapsed().as_secs_f64())
-                    );
-                    writeln!(log, "[{unix}] OK: {msg}")?;
-                    println!("{msg}");
-                    if let (Some(g), Some(p)) = (grow, &plan) {
-                        let off = p.target_parts.iter().find(|t| t.0 == g).map(|t| t.1).unwrap_or(0);
-                        let line = match wincore::target::extend_partition(&check.disk, off) {
-                            Ok(s) => s,
-                            Err(s) => format!("restore is complete, but grow was skipped: {s}"),
-                        };
-                        writeln!(log, "[{unix}] grow: {line}")?;
-                        println!("{line}");
-                    }
-                    Ok(())
-                }
-                Err(e) => {
-                    let _ = writeln!(log, "[{unix}] FAILED: {e}");
-                    Err(e)
-                }
-            }
+            wincore::jobs::restore_to_disk(&prep, false, flag(rest, "--zero-unallocated"), &ui)?;
+            Ok(())
         }
         "disks" => {
             if let Err(e) = wincore::disk::query_disk(0) {
@@ -425,13 +332,30 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 return Err(USAGE.into());
             }
             let n: u32 = pos[0].parse()?;
+            if cmd == "backup" {
+                let out = PathBuf::from(pos[1]);
+                let preset = wincore::jobs::Preset::parse(opt(rest, "--preset").unwrap_or("max"))
+                    .ok_or("unknown preset (fast|balanced|max|ultra)")?;
+                let ui = CliUi::new();
+                wincore::jobs::backup(
+                    n,
+                    &out,
+                    &wincore::jobs::BackupOptions {
+                        preset,
+                        snapshot: !flag(rest, "--no-vss"),
+                        verify: !flag(rest, "--no-verify"),
+                    },
+                    &ui,
+                )?;
+                return Ok(());
+            }
             let disk = wincore::disk::query_disk(n)?;
             let popts = wincore::analyze::PlanOptions {
                 snapshot: !flag(rest, "--no-vss"),
                 ..Default::default()
             };
             eprintln!("planning disk {n} ({})...", if popts.snapshot { "VSS snapshot" } else { "live read" });
-            let mut plan = wincore::analyze::plan_disk(&disk, &popts)?;
+            let plan = wincore::analyze::plan_disk(&disk, &popts)?;
             let mut by_kind = [0u64; 3];
             for e in &plan.extents {
                 by_kind[e.kind as usize] += e.len;
@@ -456,48 +380,6 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             for w in &plan.warnings {
                 println!("  warning: {w}");
-            }
-            if cmd == "plan" {
-                return Ok(());
-            }
-            let out = PathBuf::from(pos[1]);
-            let mut o = CreateOptions::default();
-            o.sector_size = disk.sector_size;
-            o.compression = match opt(rest, "--preset").unwrap_or("max") {
-                "ultra" => Compression::ultra(),
-                "max" => Compression::max(),
-                "balanced" => Compression::balanced(),
-                "fast" => Compression::fast(),
-                other => return Err(format!("unknown preset '{other}'").into()),
-            };
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            o.meta_json = wincore::analyze::meta_json(&disk, &plan, &o.tool, now);
-            let extents = std::mem::take(&mut plan.extents);
-            // Move the source out; the snapshot set stays alive in `plan` until the image is done.
-            let source = std::mem::replace(
-                &mut plan.source,
-                wincore::analyze::CompositeSource::empty(),
-            );
-            let t0 = Instant::now();
-            let mut prog = progress_printer("backup");
-            let s = create_image(Box::new(source), extents, &out, &o, &mut prog)?;
-            println!(
-                "image {}  ({} data -> {}, {:.2}x) in {}",
-                out.display(),
-                fmt_bytes(s.data_bytes),
-                fmt_bytes(s.file_bytes),
-                s.data_bytes as f64 / s.file_bytes.max(1) as f64,
-                fmt_dur(t0.elapsed().as_secs_f64())
-            );
-            drop(plan); // deletes the VSS snapshots
-            if !flag(rest, "--no-verify") {
-                let img = Image::open(&out)?;
-                let mut p = progress_printer("verify");
-                img.verify(VerifyLevel::Full, true, &mut p)?;
-                println!("verified: full check passed (read back uncached)");
             }
             Ok(())
         }
@@ -543,53 +425,43 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Layout plan for restoring `img` onto `target_size` bytes (identity when the size matches).
-fn plan_for(
-    img: &Image,
-    target_size: u64,
-    grow: Option<u32>,
-) -> Result<imgcore::layout::LayoutPlan, imgcore::Error> {
-    if target_size == img.header.disk_size && grow.is_none() {
-        return Ok(imgcore::layout::LayoutPlan {
-            target_size,
-            regions: vec![imgcore::layout::Region { src: 0, len: target_size, dst: 0 }],
-            overrides: Vec::new(),
-            target_parts: Vec::new(),
-            notes: vec!["same size as the source disk: exact copy".into()],
-        });
-    }
-    let src = imgcore::layout::SourceLayout::parse(
-        img.header.sector_size as u64,
-        img.header.disk_size,
-        &mut |o, l| img.read_disk_range(o, l),
-    )?;
-    if let Some(g) = grow {
-        let p = src
-            .parts
-            .iter()
-            .find(|p| p.number == g)
-            .ok_or_else(|| imgcore::Error::Format(format!("no partition {g} in the image")))?;
-        let boot = img.read_disk_range(p.offset, 512)?;
-        if &boot[3..11] != b"NTFS    " {
-            return Err(imgcore::Error::Format(format!("partition {g} is not NTFS; only NTFS can be grown")));
-        }
-    }
-    let mut plan = src.plan_with(target_size, grow)?;
-    let recovery = imgcore::layout::guid_bytes("DE94BBA4-06D1-4D40-A16A-BFD50179D6AC");
-    let moved_recovery = src.parts.iter().any(|p| {
-        p.type_raw == recovery
-            && plan.target_parts.iter().any(|t| t.0 == p.number && t.1 != p.offset)
-    });
-    if moved_recovery {
-        plan.notes.push(
-            "the recovery (WinRE) partition moves; WinRE re-registration after a move is not verified yet (check `reagentc /info` after booting)".into(),
-        );
-    }
-    Ok(plan)
-}
-
 fn grow_opt(rest: &[String]) -> Result<Option<u32>, Box<dyn std::error::Error>> {
     match opt(rest, "--grow") {
         Some(v) => Ok(Some(v.parse().map_err(|_| "--grow wants a partition number")?)),
         None => Ok(None),
+    }
+}
+
+/// Console front end for wincore jobs: progress line with ETA per stage, messages on stdout.
+struct CliUi {
+    printer: std::sync::Mutex<(Option<wincore::jobs::Stage>, Box<dyn FnMut(u64, u64) + Send>)>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl CliUi {
+    fn new() -> CliUi {
+        CliUi {
+            printer: std::sync::Mutex::new((None, Box::new(|_, _| {}))),
+            cancel: Default::default(),
+        }
+    }
+}
+
+impl wincore::jobs::JobUi for CliUi {
+    fn progress(&self, stage: wincore::jobs::Stage, done: u64, total: u64) {
+        if stage == wincore::jobs::Stage::Plan || stage == wincore::jobs::Stage::Grow {
+            return;
+        }
+        let mut g = self.printer.lock().unwrap();
+        if g.0 != Some(stage) {
+            *g = (Some(stage), Box::new(progress_printer(stage.label())));
+        }
+        (g.1)(done, total);
+    }
+    fn message(&self, text: &str) {
+        println!("{text}");
+    }
+    fn cancel_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.cancel.clone()
     }
 }

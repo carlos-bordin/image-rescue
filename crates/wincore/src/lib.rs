@@ -4,6 +4,7 @@
 pub mod analyze;
 pub mod disk;
 pub mod handle;
+pub mod jobs;
 pub mod ntfs;
 pub mod target;
 pub mod volume;

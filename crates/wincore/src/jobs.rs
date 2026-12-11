@@ -1,0 +1,469 @@
+//! Backup / verify / restore jobs shared by the CLI and the GUI. All safety sequencing lives
+//! here so both front ends get exactly the same checks:
+//! restore = (optional full verify) -> fresh target check + plan, must equal what the user
+//! confirmed -> lock + identity re-check on the write handle -> write -> flush/update -> unlock
+//! -> optional grow (identity re-checked again) -> log next to the image.
+
+use crate::analyze::{meta_json, plan_disk, CompositeSource, PlanOptions};
+use crate::disk::{query_disk, DiskInfo};
+use crate::target::{check_target, extend_partition, CheckOptions, DiskTarget, TargetCheck};
+use imgcore::layout::{guid_bytes, LayoutPlan, Region, RemapSink, SourceLayout};
+use imgcore::{
+    create_image, AlignedSink, BlockSink, BlockSource, Compression, CreateOptions, Image, RestoreOptions,
+    VerifyLevel,
+};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+pub type JobResult<T> = Result<T, String>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Plan,
+    Backup,
+    Verify,
+    Restore,
+    Grow,
+}
+
+impl Stage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Stage::Plan => "planning",
+            Stage::Backup => "backup",
+            Stage::Verify => "verify",
+            Stage::Restore => "restore",
+            Stage::Grow => "grow",
+        }
+    }
+}
+
+/// Front-end callbacks. Called from the job thread.
+pub trait JobUi: Sync {
+    fn progress(&self, stage: Stage, done: u64, total: u64);
+    fn message(&self, text: &str);
+    /// Set to true to cancel; polled during backup reads and restore writes.
+    fn cancel_flag(&self) -> Arc<AtomicBool>;
+    fn cancelled(&self) -> bool {
+        self.cancel_flag().load(Ordering::Relaxed)
+    }
+}
+
+fn s<E: std::fmt::Display>(e: E) -> String {
+    e.to_string()
+}
+
+const CANCELLED: &str = "cancelled by the user";
+
+// ---------------------------------------------------------------- backup
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Preset {
+    Fast,
+    Balanced,
+    Max,
+    Ultra,
+}
+
+impl Preset {
+    pub fn parse(s: &str) -> Option<Preset> {
+        Some(match s {
+            "fast" => Preset::Fast,
+            "balanced" => Preset::Balanced,
+            "max" => Preset::Max,
+            "ultra" => Preset::Ultra,
+            _ => return None,
+        })
+    }
+    fn compression(self) -> Compression {
+        match self {
+            Preset::Fast => Compression::fast(),
+            Preset::Balanced => Compression::balanced(),
+            Preset::Max => Compression::max(),
+            Preset::Ultra => Compression::ultra(),
+        }
+    }
+}
+
+pub struct BackupOptions {
+    pub preset: Preset,
+    pub snapshot: bool,
+    pub verify: bool,
+}
+
+pub struct BackupReport {
+    pub data_bytes: u64,
+    pub file_bytes: u64,
+    pub seconds: f64,
+    pub verified: bool,
+    pub plan_lines: Vec<String>,
+}
+
+struct CancelSource {
+    inner: CompositeSource,
+    cancel: Arc<AtomicBool>,
+}
+
+impl BlockSource for CancelSource {
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, CANCELLED));
+        }
+        self.inner.read_at(offset, buf)
+    }
+}
+
+/// Images physical disk `disk` into `out` (VSS snapshot of NTFS volumes), then verifies it.
+pub fn backup(disk: u32, out: &Path, opts: &BackupOptions, ui: &dyn JobUi) -> JobResult<BackupReport> {
+    let info = query_disk(disk).map_err(|e| format!("cannot open disk {disk}: {e}"))?;
+    ui.progress(Stage::Plan, 0, 1);
+    ui.message(&format!(
+        "planning disk {disk} ({})...",
+        if opts.snapshot { "VSS snapshot" } else { "live read" }
+    ));
+    let mut plan = plan_disk(&info, &PlanOptions { snapshot: opts.snapshot, ..Default::default() }).map_err(s)?;
+    let mut plan_lines = Vec::new();
+    for p in &plan.notes {
+        plan_lines.push(format!(
+            "partition {} {} {}: stored {}, excluded {}{}",
+            p.number,
+            p.fs,
+            fmt_bytes(p.len),
+            fmt_bytes(p.stored_bytes),
+            fmt_bytes(p.excluded_bytes),
+            if p.snapshotted { " [snapshot]" } else { "" }
+        ));
+    }
+    for w in &plan.warnings {
+        plan_lines.push(format!("warning: {w}"));
+    }
+    for l in &plan_lines {
+        ui.message(l);
+    }
+    let mut o = CreateOptions { sector_size: info.sector_size, compression: opts.preset.compression(), ..CreateOptions::default() };
+    o.meta_json = meta_json(&info, &plan, &o.tool, unix_now());
+    let extents = std::mem::take(&mut plan.extents);
+    let source = std::mem::replace(&mut plan.source, CompositeSource::empty());
+    let t0 = std::time::Instant::now();
+    let r = create_image(
+        Box::new(CancelSource { inner: source, cancel: ui.cancel_flag() }),
+        extents,
+        out,
+        &o,
+        &mut |d, t| ui.progress(Stage::Backup, d, t),
+    );
+    drop(plan); // deletes the VSS snapshots
+    let summary = match r {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = std::fs::remove_file(out);
+            return Err(if ui.cancelled() { CANCELLED.into() } else { format!("backup failed: {e}") });
+        }
+    };
+    let seconds = t0.elapsed().as_secs_f64();
+    ui.message(&format!(
+        "image {}: {} data -> {} ({:.2}x) in {}",
+        out.display(),
+        fmt_bytes(summary.data_bytes),
+        fmt_bytes(summary.file_bytes),
+        summary.data_bytes as f64 / summary.file_bytes.max(1) as f64,
+        fmt_dur(seconds)
+    ));
+    if opts.verify {
+        verify(out, ui)?;
+    }
+    Ok(BackupReport {
+        data_bytes: summary.data_bytes,
+        file_bytes: summary.file_bytes,
+        seconds,
+        verified: opts.verify,
+        plan_lines,
+    })
+}
+
+/// Full uncached verify of an image file.
+pub fn verify(image: &Path, ui: &dyn JobUi) -> JobResult<()> {
+    let img = Image::open(image).map_err(|e| format!("cannot open image: {e}"))?;
+    ui.message("verifying the image (full, read back uncached)...");
+    let r = img
+        .verify(VerifyLevel::Full, true, &mut |d, t| ui.progress(Stage::Verify, d, t))
+        .map_err(|e| format!("VERIFY FAILED: {e}"))?;
+    ui.message(&format!(
+        "verify passed: {} packs, {} chunk hashes checked",
+        r.packs, r.chunks_hashed
+    ));
+    Ok(())
+}
+
+// ---------------------------------------------------------------- restore
+
+/// What the user confirms: target identity, volumes that get dismounted, resulting layout.
+pub struct RestorePrep {
+    pub image_path: PathBuf,
+    pub image: Image,
+    pub check: TargetCheck,
+    pub plan: Option<LayoutPlan>,
+    pub grow: Option<u32>,
+    pub allow_physical: bool,
+}
+
+impl RestorePrep {
+    pub fn refused(&self) -> bool {
+        !self.check.refusals.is_empty() || self.plan.is_none()
+    }
+
+    /// Human-readable summary (the confirmation screen / dry run).
+    pub fn summary(&self) -> Vec<String> {
+        let d = &self.check.disk;
+        let mut v = vec![format!(
+            "Target: disk {} - {} {} [{}], serial '{}', {} ({} B sectors), currently {:?}",
+            d.number,
+            d.vendor,
+            d.model,
+            d.bus_name(),
+            d.serial,
+            fmt_bytes(d.size),
+            d.sector_size,
+            d.style
+        )];
+        for p in &d.partitions {
+            v.push(format!("  now: partition {} at {} size {} {}", p.number, p.offset, fmt_bytes(p.len), p.name));
+        }
+        for vol in &self.check.volumes {
+            v.push(format!("  volume {vol} will be locked and dismounted"));
+        }
+        v.push(format!(
+            "Image: {} ({} disk, {} data, {} B sectors)",
+            self.image_path.display(),
+            fmt_bytes(self.image.header.disk_size),
+            fmt_bytes(self.image.footer.used_bytes),
+            self.image.header.sector_size
+        ));
+        for w in &self.check.warnings {
+            v.push(format!("Layout: {w}"));
+        }
+        if let Some(p) = &self.plan {
+            for (num, off, len) in &p.target_parts {
+                v.push(format!("  after restore: partition {num} at {off} size {}", fmt_bytes(*len)));
+            }
+        }
+        for r in &self.check.refusals {
+            v.push(format!("REFUSED: {r}"));
+        }
+        v
+    }
+}
+
+/// Layout plan for restoring `img` onto `target_size` bytes.
+pub fn plan_for(img: &Image, target_size: u64, grow: Option<u32>) -> JobResult<LayoutPlan> {
+    if target_size == img.header.disk_size && grow.is_none() {
+        return Ok(LayoutPlan {
+            target_size,
+            regions: vec![Region { src: 0, len: target_size, dst: 0 }],
+            overrides: Vec::new(),
+            target_parts: Vec::new(),
+            notes: vec!["same size as the source disk: exact copy".into()],
+        });
+    }
+    let src = SourceLayout::parse(img.header.sector_size as u64, img.header.disk_size, &mut |o, l| {
+        img.read_disk_range(o, l)
+    })
+    .map_err(s)?;
+    if let Some(g) = grow {
+        let p = src.parts.iter().find(|p| p.number == g).ok_or_else(|| format!("no partition {g} in the image"))?;
+        let boot = img.read_disk_range(p.offset, 512).map_err(s)?;
+        if &boot[3..11] != b"NTFS    " {
+            return Err(format!("partition {g} is not NTFS; only NTFS can be grown"));
+        }
+    }
+    let mut plan = src.plan_with(target_size, grow).map_err(s)?;
+    let recovery = guid_bytes("DE94BBA4-06D1-4D40-A16A-BFD50179D6AC");
+    if src
+        .parts
+        .iter()
+        .any(|p| p.type_raw == recovery && plan.target_parts.iter().any(|t| t.0 == p.number && t.1 != p.offset))
+    {
+        plan.notes.push(
+            "the recovery (WinRE) partition moves; WinRE after a move is not verified yet (check `reagentc /info` after booting)"
+                .into(),
+        );
+    }
+    Ok(plan)
+}
+
+/// Partitions of the image (number, offset, len, is NTFS), for a "grow" chooser.
+pub fn image_partitions(img: &Image) -> JobResult<Vec<(u32, u64, u64, bool)>> {
+    let src = SourceLayout::parse(img.header.sector_size as u64, img.header.disk_size, &mut |o, l| {
+        img.read_disk_range(o, l)
+    })
+    .map_err(s)?;
+    Ok(src
+        .parts
+        .iter()
+        .map(|p| {
+            let ntfs = img.read_disk_range(p.offset, 512).map(|b| &b[3..11] == b"NTFS    ").unwrap_or(false);
+            (p.number, p.offset, p.len, ntfs)
+        })
+        .collect())
+}
+
+/// Read-only: checks disk `disk` as a target and plans the layout. Nothing is written.
+pub fn prepare_restore(image: &Path, disk: u32, grow: Option<u32>, allow_physical: bool) -> JobResult<RestorePrep> {
+    let img = Image::open(image).map_err(|e| format!("cannot open image: {e}"))?;
+    let mut plan = None;
+    let check = check_target(
+        disk,
+        image,
+        img.header.sector_size,
+        &mut |size| {
+            let p = plan_for(&img, size, grow)?;
+            let notes = p.notes.clone();
+            plan = Some(p);
+            Ok(notes)
+        },
+        &CheckOptions { allow_physical },
+    )
+    .map_err(|e| format!("cannot check disk {disk}: {e}"))?;
+    Ok(RestorePrep { image_path: image.to_path_buf(), image: img, check, plan, grow, allow_physical })
+}
+
+struct CancelSink<'a> {
+    inner: &'a mut dyn BlockSink,
+    ui: &'a dyn JobUi,
+}
+
+impl BlockSink for CancelSink<'_> {
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        if self.ui.cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, CANCELLED));
+        }
+        self.inner.write_at(offset, data)
+    }
+    fn finish(&mut self) -> io::Result<()> {
+        self.inner.finish()
+    }
+}
+
+pub struct RestoreOutcome {
+    pub data_bytes: u64,
+    pub zero_bytes: u64,
+    pub seconds: f64,
+    /// Result line of the grow step, if one was requested.
+    pub grow: Option<String>,
+}
+
+/// Restores a confirmed `prep`. Re-checks and re-plans right before writing and refuses if
+/// anything differs from what was confirmed.
+pub fn restore_to_disk(prep: &RestorePrep, verify_first: bool, zero_unallocated: bool, ui: &dyn JobUi) -> JobResult<RestoreOutcome> {
+    if prep.refused() {
+        return Err("the target was refused; nothing was written".into());
+    }
+    if verify_first {
+        verify(&prep.image_path, ui)?;
+    }
+    // Fresh check right before writing (the user may have waited on the confirmation screen).
+    let fresh = prepare_restore(&prep.image_path, prep.check.disk.number, prep.grow, prep.allow_physical)?;
+    if fresh.refused() {
+        return Err(format!("the target is now refused: {}; nothing was written", fresh.check.refusals.join("; ")));
+    }
+    let (a, b) = (fresh.plan.as_ref().unwrap(), prep.plan.as_ref().unwrap());
+    if fresh.check.disk != prep.check.disk || fresh.check.volumes != prep.check.volumes || a.target_parts != b.target_parts || a.target_size != b.target_size {
+        return Err("the target disk changed since it was confirmed; nothing was written".into());
+    }
+    let d: &DiskInfo = &fresh.check.disk;
+    let n = d.number;
+    let mut log = Log::open(&prep.image_path);
+    log.line(&format!(
+        "restore {} -> disk {} ({} {} serial '{}', {} B, bus {}), grow {:?}, verify {}, zero-unallocated {}",
+        prep.image_path.display(), n, d.vendor, d.model, d.serial, d.size, d.bus_name(), prep.grow, verify_first, zero_unallocated
+    ));
+    let t0 = std::time::Instant::now();
+    ui.message(&format!("writing to disk {n}..."));
+    let r = (|| -> JobResult<imgcore::RestoreReport> {
+        let dev = DiskTarget::open(&fresh.check).map_err(s)?;
+        let mut aligned = AlignedSink::new(dev, 8 << 20);
+        let r = {
+            let mut cancel = CancelSink { inner: &mut aligned, ui };
+            let mut sink = RemapSink::new(&mut cancel, a);
+            fresh
+                .image
+                .restore(&mut sink, &RestoreOptions { zero_unallocated }, &mut |dn, t| ui.progress(Stage::Restore, dn, t))
+                .map_err(|e| if ui.cancelled() { CANCELLED.to_string() } else { e.to_string() })?
+        };
+        aligned.into_device().close();
+        Ok(r)
+    })();
+    let r = match r {
+        Ok(r) => r,
+        Err(e) => {
+            log.line(&format!("FAILED: {e} (the target disk is now inconsistent)"));
+            return Err(format!("{e}. The target disk is now incomplete and must be restored again."));
+        }
+    };
+    let seconds = t0.elapsed().as_secs_f64();
+    let msg = format!(
+        "restored {} data + {} zeros to disk {n} in {}",
+        fmt_bytes(r.data_bytes),
+        fmt_bytes(r.zero_bytes),
+        fmt_dur(seconds)
+    );
+    log.line(&format!("OK: {msg}"));
+    ui.message(&msg);
+    let mut grow_line = None;
+    if let Some(g) = prep.grow {
+        ui.progress(Stage::Grow, 0, 1);
+        let off = a.target_parts.iter().find(|t| t.0 == g).map(|t| t.1).unwrap_or(0);
+        let line = match extend_partition(d, off) {
+            Ok(x) => x,
+            Err(x) => format!("restore is complete, but grow was skipped: {x}"),
+        };
+        log.line(&format!("grow: {line}"));
+        ui.message(&line);
+        ui.progress(Stage::Grow, 1, 1);
+        grow_line = Some(line);
+    }
+    Ok(RestoreOutcome { data_bytes: r.data_bytes, zero_bytes: r.zero_bytes, seconds, grow: grow_line })
+}
+
+/// `<image>.restore.log`, appended. Logging failures never stop a restore.
+struct Log(Option<std::fs::File>, u64);
+
+impl Log {
+    fn open(image: &Path) -> Log {
+        let p = PathBuf::from(format!("{}.restore.log", image.display()));
+        Log(std::fs::OpenOptions::new().create(true).append(true).open(p).ok(), unix_now())
+    }
+    fn line(&mut self, text: &str) {
+        use std::io::Write;
+        if let Some(f) = &mut self.0 {
+            let _ = writeln!(f, "[{}] {text}", self.1);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- helpers
+
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|t| t.as_secs()).unwrap_or(0)
+}
+
+pub fn fmt_bytes(n: u64) -> String {
+    let units = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = n as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < units.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    format!("{v:.2} {}", units[u])
+}
+
+pub fn fmt_dur(secs: f64) -> String {
+    let s = secs as u64;
+    format!("{:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
+}

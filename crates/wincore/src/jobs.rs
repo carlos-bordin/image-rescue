@@ -145,7 +145,12 @@ pub fn backup(disk: u32, out: &Path, opts: &BackupOptions, ui: &dyn JobUi) -> Jo
     for l in &plan_lines {
         ui.message(l);
     }
-    let mut o = CreateOptions { sector_size: info.sector_size, compression: opts.preset.compression(), ..CreateOptions::default() };
+    let mut o = CreateOptions {
+        sector_size: info.sector_size,
+        compression: opts.preset.compression(),
+        cancel: Some(ui.cancel_flag()),
+        ..CreateOptions::default()
+    };
     o.meta_json = meta_json(&info, &plan, &o.tool, unix_now());
     let extents = std::mem::take(&mut plan.extents);
     let source = std::mem::replace(&mut plan.source, CompositeSource::empty());
@@ -221,7 +226,7 @@ impl RestorePrep {
     pub fn summary(&self) -> Vec<String> {
         let d = &self.check.disk;
         let mut v = vec![format!(
-            "Target: disk {} - {} {} [{}], serial '{}', {} ({} B sectors), currently {:?}",
+            "Target: disk {} - {} {} [{}], serial '{}', {} ({} B sectors), currently {}",
             d.number,
             d.vendor,
             d.model,
@@ -229,7 +234,7 @@ impl RestorePrep {
             d.serial,
             fmt_bytes(d.size),
             d.sector_size,
-            d.style
+            if d.partitions.is_empty() { "empty (no partitions)".to_string() } else { format!("{:?} with {} partitions", d.style, d.partitions.len()) }
         )];
         for p in &d.partitions {
             v.push(format!("  now: partition {} at {} size {} {}", p.number, p.offset, fmt_bytes(p.len), p.name));

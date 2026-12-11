@@ -111,5 +111,10 @@ pub fn attach(path: &Path) -> io::Result<u32> {
 /// Detaches a VHDX (needed before Hyper-V can use it).
 pub fn detach(path: &Path) -> io::Result<()> {
     let h = open(path, VIRTUAL_DISK_ACCESS_DETACH)?;
-    check(unsafe { DetachVirtualDisk(h.0, DETACH_VIRTUAL_DISK_FLAG_NONE, 0) }, "detach virtual disk")
+    let rc = unsafe { DetachVirtualDisk(h.0, DETACH_VIRTUAL_DISK_FLAG_NONE, 0) };
+    if rc == 21 {
+        // ERROR_NOT_READY: the file exists but is not attached.
+        return Err(io::Error::new(io::ErrorKind::NotFound, "this virtual disk is not attached"));
+    }
+    check(rc, "detach virtual disk")
 }

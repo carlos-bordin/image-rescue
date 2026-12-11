@@ -379,3 +379,68 @@ fn read_disk_range_matches_source() {
     }
     assert!(image.read_disk_range(16 * MIB as u64 - 1, 2).is_err());
 }
+
+/// A source that fails partway (cancel, unreadable sector) must make create_image return an
+/// error promptly, not hang its worker threads.
+#[test]
+fn failing_source_returns_an_error_instead_of_hanging() {
+    struct Failing(Vec<u8>, usize);
+    impl BlockSource for Failing {
+        fn size(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            if offset as usize + buf.len() > self.1 {
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"));
+            }
+            buf.copy_from_slice(&self.0[offset as usize..offset as usize + buf.len()]);
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("f.cimg");
+    let mut r = Rng(3);
+    let disk = r.bytes(32 * MIB);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let p = img.clone();
+    std::thread::spawn(move || {
+        let res = create_image(
+            Box::new(Failing(disk, 20 * MIB)),
+            vec![ext(0, 32 * MIB, ExtentKind::Data)],
+            &p,
+            &small_opts(),
+            &mut |_, _| {},
+        );
+        let _ = tx.send(res.is_err());
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(20)) {
+        Ok(is_err) => assert!(is_err, "must report the read error"),
+        Err(_) => panic!("create_image hung after a source read error"),
+    }
+}
+
+#[test]
+fn cancel_flag_stops_create_image() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("c.cimg");
+    let mut r = Rng(9);
+    let disk = r.bytes(64 * MIB);
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let opts = CreateOptions { cancel: Some(cancel.clone()), ..small_opts() };
+    let c2 = cancel.clone();
+    let res = create_image(
+        Box::new(MemSource(disk)),
+        vec![ext(0, 64 * MIB, ExtentKind::Data)],
+        &img,
+        &opts,
+        &mut |done, _| {
+            if done > 8 * MIB as u64 {
+                c2.store(true, Ordering::Relaxed);
+            }
+        },
+    );
+    let e = res.err().expect("cancel must fail the backup");
+    assert!(e.to_string().contains("cancelled"), "{e}");
+    assert!(Image::open(&img).is_err(), "a cancelled image must not look finished");
+}

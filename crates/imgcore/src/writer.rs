@@ -24,6 +24,8 @@ pub struct CreateOptions {
     pub sector_size: u32,
     pub meta_json: String,
     pub tool: String,
+    /// Set to true to stop: create_image returns an error and leaves an unfinished file.
+    pub cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Default for CreateOptions {
@@ -38,6 +40,7 @@ impl Default for CreateOptions {
             sector_size: 512,
             meta_json: "{\"schema\":1}".to_string(),
             tool: format!("cimg {}", env!("CARGO_PKG_VERSION")),
+            cancel: None,
         }
     }
 }
@@ -57,6 +60,8 @@ pub struct CreateSummary {
 
 struct Job {
     pack_id: u32,
+    /// Stream bytes processed up to the end of this pack (for progress).
+    processed_end: u64,
     first_chunk_id: u64,
     data: Vec<u8>,
     table: Vec<([u8; 32], u32)>,
@@ -64,6 +69,7 @@ struct Job {
 
 struct Done {
     pack_id: u32,
+    processed_end: u64,
     first_chunk_id: u64,
     chunk_count: u32,
     uncompressed_len: u64,
@@ -102,6 +108,7 @@ fn compress_job(job: Job, c: &Compression) -> Result<Done> {
     }
     Ok(Done {
         pack_id: job.pack_id,
+        processed_end: job.processed_end,
         first_chunk_id: job.first_chunk_id,
         chunk_count: job.table.len() as u32,
         uncompressed_len: job.data.len() as u64,
@@ -172,6 +179,7 @@ pub fn create_image(
         let rx = job_rx.clone();
         let tx = done_tx.clone();
         let comp = opts.compression.clone();
+        let cancel_k = opts.cancel.clone();
         workers.push(thread::spawn(move || loop {
             let job = {
                 let g = rx.lock().unwrap();
@@ -179,6 +187,9 @@ pub fn create_image(
             };
             match job {
                 Ok(j) => {
+                    if cancel_k.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                        break;
+                    }
                     if tx.send(compress_job(j, &comp)).is_err() {
                         break;
                     }
@@ -189,11 +200,24 @@ pub fn create_image(
     }
     drop(done_tx);
 
+    // Progress = stream bytes whose packs are on disk (compression lags the reader by up to
+    // threads*2 packs, so counting read bytes would run ahead and then stall).
+    let written = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let written_w = written.clone();
+    let cancel_w = opts.cancel.clone();
     let writer_thread = thread::spawn(move || -> Result<(Writer, Vec<PackDirEntry>)> {
         let mut dir = Vec::new();
         let mut pending: BTreeMap<u32, Done> = BTreeMap::new();
         let mut next = 0u32;
-        while let Ok(res) = done_rx.recv() {
+        loop {
+            if cancel_w.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err(Error::Invalid("cancelled".into()));
+            }
+            let res = match done_rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(r) => r,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            };
             let d = res?;
             pending.insert(d.pack_id, d);
             while let Some(d) = pending.remove(&next) {
@@ -205,6 +229,7 @@ pub fn create_image(
                     chunk_count: d.chunk_count,
                     uncompressed_len: d.uncompressed_len,
                 });
+                written_w.store(d.processed_end, std::sync::atomic::Ordering::Relaxed);
                 next += 1;
             }
         }
@@ -246,6 +271,10 @@ pub fn create_image(
                 break;
             }
         };
+        if opts.cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            produce_err = Some(Error::Invalid("cancelled".into()));
+            break;
+        }
         let hash = *blake3::hash(&chunk.data).as_bytes();
         let id = match seen.get(&hash) {
             Some(&id) => id,
@@ -264,6 +293,7 @@ pub fn create_image(
         if pack_data.len() >= opts.pack_bytes {
             let job = Job {
                 pack_id: next_pack_id,
+                processed_end: processed,
                 first_chunk_id: pack_first_chunk,
                 data: std::mem::replace(
                     &mut pack_data,
@@ -276,12 +306,13 @@ pub fn create_image(
             if job_tx.send(job).is_err() {
                 break 'outer; // a worker or the writer failed; the error is collected below
             }
-            progress(processed, total_data);
+            progress((processed + written.load(std::sync::atomic::Ordering::Relaxed)) / 2, total_data);
         }
     }
     if produce_err.is_none() && !pack_table.is_empty() {
         let job = Job {
             pack_id: next_pack_id,
+            processed_end: processed,
             first_chunk_id: pack_first_chunk,
             data: std::mem::take(&mut pack_data),
             table: std::mem::take(&mut pack_table),
@@ -290,8 +321,16 @@ pub fn create_image(
         let _ = job_tx.send(job);
     }
     drop(job_tx);
-    for w in workers {
-        let _ = w.join();
+    while !writer_thread.is_finished() {
+        progress((processed + written.load(std::sync::atomic::Ordering::Relaxed)) / 2, total_data);
+        thread::sleep(std::time::Duration::from_millis(250));
+    }
+    // After a cancel, packs still being compressed are abandoned: those workers hold no file
+    // handle and exit on their own once their send fails.
+    if !opts.cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+        for w in workers {
+            let _ = w.join();
+        }
     }
     let writer_result = writer_thread
         .join()

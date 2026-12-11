@@ -17,6 +17,8 @@ USAGE:
   cimg verify  <image.cimg> [--quick|--structural|--full] [--cached]
   cimg restore <image.cimg> <target-file> [--target-size BYTES] [--grow PART#] [--zero-unallocated] [--skip-verify]
   cimg salvage <image.cimg>
+  cimg vhd-create <path.vhdx> <bytes> [--sector 512|4096]   (test target, attached)
+  cimg vhd-detach <path.vhdx>
   cimg restore-disk <image.cimg> <disk#> [--yes] [--grow PART#] [--allow-physical]
                                         [--zero-unallocated] [--skip-verify]
 
@@ -48,7 +50,7 @@ fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 }
 
 fn positional(args: &[String]) -> Vec<&String> {
-    let value_flags = ["--preset", "--threads", "--pack-mib", "--cdc", "--level", "--window-log", "--target-size", "--grow"];
+    let value_flags = ["--preset", "--threads", "--pack-mib", "--cdc", "--level", "--window-log", "--target-size", "--grow", "--sector"];
     let mut out = Vec::new();
     let mut skip = false;
     for a in args {
@@ -381,6 +383,25 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             for w in &plan.warnings {
                 println!("  warning: {w}");
             }
+            Ok(())
+        }
+        "vhd-create" => {
+            // cimg vhd-create <path.vhdx> <bytes> [--sector 512|4096]
+            if pos.len() != 2 {
+                return Err(USAGE.into());
+            }
+            let size: u64 = pos[1].parse().map_err(|_| "size in bytes expected")?;
+            let sector: u32 = opt(rest, "--sector").unwrap_or("512").parse()?;
+            let n = wincore::vhd::create_and_attach(std::path::Path::new(pos[0]), size, sector)?;
+            println!("created and attached as disk {n}");
+            Ok(())
+        }
+        "vhd-detach" => {
+            if pos.len() != 1 {
+                return Err(USAGE.into());
+            }
+            wincore::vhd::detach(std::path::Path::new(pos[0]))?;
+            println!("detached");
             Ok(())
         }
         "bitmap" => {

@@ -8,5 +8,6 @@ pub mod jobs;
 pub mod ntfs;
 pub mod target;
 pub mod volume;
+pub mod vhd;
 pub mod vss;
 

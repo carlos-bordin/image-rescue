@@ -1,0 +1,37 @@
+# Boot test (run by the owner on the test machine)
+
+Goal: image a live Windows system disk, restore it into a VHDX, boot that VHDX in a Hyper-V Gen2 VM.
+Nothing here writes to a physical disk: the only write target is a VHDX, and `restore-disk`
+refuses non-virtual disks unless `--allow-physical` is given (do not give it).
+
+Needs: elevated PowerShell, Hyper-V enabled, free space of about used-data (image, ~0.4x) plus
+used-data again (VHDX). Copy `target\release\cimg.exe` (static, no runtime needed).
+
+1. BitLocker must be off: `manage-bde -status C:` shows "Fully Decrypted" (the backup refuses otherwise).
+2. `.\cimg.exe disks`: note the system disk number `S`, its exact size in bytes and sector size.
+3. Backup (image on another drive if possible):
+   `.\cimg.exe backup S D:\sys.cimg --preset balanced`. It ends with "verified: full check passed".
+4. Target VHDX with the same size (New-VHD needs a multiple of 1 MiB; if the disk size is not,
+   round up and add `--allow-larger` in step 6):
+   ```
+   New-VHD -Path D:\restore.vhdx -SizeBytes <size> -Dynamic -LogicalSectorSizeBytes <512|4096>
+   Mount-VHD D:\restore.vhdx
+   $n = (Get-VHD D:\restore.vhdx).DiskNumber
+   ```
+5. Dry run, read the summary: it must say `Msft Virtual Disk [FileBackedVirtual]`:
+   `.\cimg.exe restore-disk D:\sys.cimg $n`
+6. Restore: `.\cimg.exe restore-disk D:\sys.cimg $n --yes` (verifies the image first, then writes).
+7. `Dismount-VHD D:\restore.vhdx` right away. Do not bring that disk online on the host
+   (it carries the host disk's GPT GUID; Windows would rewrite it).
+8. VM:
+   ```
+   New-VM -Name cimg-boot -Generation 2 -MemoryStartupBytes 4GB -VHDPath D:\restore.vhdx
+   Set-VMFirmware cimg-boot -SecureBootTemplate MicrosoftWindows
+   Set-VMKeyProtector cimg-boot -NewLocalKeyProtector; Enable-VMTPM cimg-boot
+   Set-VMProcessor cimg-boot -Count 2
+   Start-VM cimg-boot; vmconnect localhost cimg-boot
+   ```
+
+Report back: does it reach the login screen? Any boot repair / chkdsk on first boot?
+`D:\sys.cimg.restore.log`, the outputs of steps 3 and 6, and the source disk layout from step 2.
+Cleanup: `Remove-VM cimg-boot -Force`, delete `restore.vhdx` and `sys.cimg`.

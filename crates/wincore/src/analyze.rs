@@ -172,6 +172,9 @@ fn detect_fs(boot: &[u8]) -> &'static str {
         if &boot[3..11] == b"NTFS    " {
             return "NTFS";
         }
+        if &boot[3..11] == b"-FVE-FS-" {
+            return "BitLocker";
+        }
         if &boot[3..11] == b"EXFAT   " {
             return "exFAT";
         }
@@ -199,6 +202,13 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions) -> io::Result<Plan> {
             Ok(()) => detect_fs(&b),
             Err(_) => "unknown",
         };
+        if name == "BitLocker" {
+            // The snapshot gives plaintext, the raw disk ciphertext: a mixed image would verify but be wrong.
+            return Err(io::Error::other(format!(
+                "partition {} is BitLocker-encrypted; decrypt it (manage-bde -off) before imaging",
+                p.number
+            )));
+        }
         fs.push(name);
     }
 

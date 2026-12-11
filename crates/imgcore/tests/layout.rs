@@ -214,3 +214,80 @@ fn mbr_larger_and_smaller() {
     }
     assert!(restore_to(&img, 28 * MIB, dir.path()).is_err());
 }
+
+const RECOVERY: &str = "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC";
+
+fn gpt_entry_lbas(disk: &[u8], sector: usize, slot: usize) -> (u64, u64) {
+    let elba = u64::from_le_bytes(disk[sector + 72..sector + 80].try_into().unwrap()) as usize;
+    let o = elba * sector + slot * 128;
+    (
+        u64::from_le_bytes(disk[o + 32..o + 40].try_into().unwrap()),
+        u64::from_le_bytes(disk[o + 40..o + 48].try_into().unwrap()),
+    )
+}
+
+fn restore_with(img: &Image, target: u64, grow: Option<u32>, dir: &std::path::Path) -> imgcore::Result<Vec<u8>> {
+    let plan = layout_of(img)?.plan_with(target, grow)?;
+    let t = dir.join("g.bin");
+    std::fs::write(&t, vec![0x5Au8; target as usize]).unwrap();
+    let mut fs = FileSink::open_existing(&t).unwrap();
+    let mut sink = RemapSink::new(&mut fs, &plan);
+    img.restore(&mut sink, &RestoreOptions::default(), &mut |_, _| {})?;
+    Ok(std::fs::read(&t).unwrap())
+}
+
+#[test]
+fn gpt_grow_moves_trailing_partitions_to_the_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let parts = [(MIB, 8 * MIB, BASIC), (9 * MIB, 40 * MIB, BASIC), (49 * MIB, 8 * MIB, RECOVERY)];
+    let disk = gpt_disk(64 * MIB, 512, &parts, false);
+    let img = image_of(&disk, 512, dir.path());
+    let out = restore_with(&img, 96 * MIB, Some(2), dir.path()).unwrap();
+    check_gpt(&out, 512).unwrap();
+    same_parts(&disk, &out, &[(MIB, 8 * MIB), (9 * MIB, 40 * MIB)]);
+    // usable end = 96 MiB - 33 sectors; room = that - 57 MiB -> 38 MiB (1 MiB aligned)
+    let new_off = (49 + 38) * MIB;
+    assert!(out[new_off as usize..(new_off + 8 * MIB) as usize] == disk[(49 * MIB) as usize..(57 * MIB) as usize]);
+    assert_eq!(gpt_entry_lbas(&out, 512, 2), (new_off / 512, (new_off + 8 * MIB) / 512 - 1));
+    assert_eq!(gpt_entry_lbas(&out, 512, 1), (9 * MIB / 512, 49 * MIB / 512 - 1), "grown partition entry unchanged");
+    // Backup entries carry the moved partition too.
+    let last = out.len() / 512 - 1;
+    let belba = u64::from_le_bytes(out[last * 512 + 72..last * 512 + 80].try_into().unwrap()) as usize;
+    let pe = u64::from_le_bytes(out[512 * 2 + 2 * 128 + 32..512 * 2 + 2 * 128 + 40].try_into().unwrap());
+    let be = u64::from_le_bytes(out[belba * 512 + 2 * 128 + 32..belba * 512 + 2 * 128 + 40].try_into().unwrap());
+    assert_eq!(pe, be);
+}
+
+#[test]
+fn gpt_grow_last_partition_moves_nothing_and_needs_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let parts = [(MIB, 8 * MIB, BASIC), (9 * MIB, 40 * MIB, BASIC)];
+    let disk = gpt_disk(64 * MIB, 512, &parts, false);
+    let img = image_of(&disk, 512, dir.path());
+    let src = layout_of(&img).unwrap();
+    let p = src.plan_with(96 * MIB, Some(2)).unwrap();
+    assert_eq!(p.regions.len(), 1);
+    assert!(src.plan_with(96 * MIB, Some(7)).is_err(), "unknown partition");
+    // Source with partitions reaching the end: same size has no room.
+    let full = gpt_disk(64 * MIB, 512, &[(MIB, 63 * MIB - 33 * 512, BASIC)], false);
+    let dir2 = tempfile::tempdir().unwrap();
+    let img2 = image_of(&full, 512, dir2.path());
+    assert!(layout_of(&img2).unwrap().plan_with(64 * MIB, Some(1)).is_err());
+}
+
+#[test]
+fn mbr_grow_updates_moved_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let parts = [(MIB, 20 * MIB, 0x07u8), (21 * MIB, 4 * MIB, 0x27)];
+    let disk = mbr_disk(32 * MIB, &parts);
+    let img = image_of(&disk, 512, dir.path());
+    let out = restore_with(&img, 64 * MIB, Some(1), dir.path()).unwrap();
+    let start = u32::from_le_bytes(out[446 + 16 + 8..446 + 16 + 12].try_into().unwrap()) as u64 * 512;
+    assert_eq!(start, 21 * MIB + 39 * MIB);
+    assert!(out[start as usize..(start + 4 * MIB) as usize] == disk[(21 * MIB) as usize..(25 * MIB) as usize]);
+    assert!(out[(MIB) as usize..(21 * MIB) as usize] == disk[(MIB) as usize..(21 * MIB) as usize]);
+    let ext = mbr_disk(32 * MIB, &[(MIB, 20 * MIB, 0x07), (21 * MIB, 4 * MIB, 0x0F)]);
+    let dir2 = tempfile::tempdir().unwrap();
+    let img2 = image_of(&ext, 512, dir2.path());
+    assert!(layout_of(&img2).unwrap().plan_with(64 * MIB, Some(1)).is_err());
+}

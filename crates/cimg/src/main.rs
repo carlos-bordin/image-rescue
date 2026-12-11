@@ -15,9 +15,9 @@ USAGE:
                                         [--pack-mib N] [--cdc MIN,AVG,MAX] [--no-verify]
   cimg info    <image.cimg>
   cimg verify  <image.cimg> [--quick|--structural|--full] [--cached]
-  cimg restore <image.cimg> <target-file> [--target-size BYTES] [--zero-unallocated] [--skip-verify]
+  cimg restore <image.cimg> <target-file> [--target-size BYTES] [--grow PART#] [--zero-unallocated] [--skip-verify]
   cimg salvage <image.cimg>
-  cimg restore-disk <image.cimg> <disk#> [--yes] [--allow-physical]
+  cimg restore-disk <image.cimg> <disk#> [--yes] [--grow PART#] [--allow-physical]
                                         [--zero-unallocated] [--skip-verify]
 
 Sources and targets are plain files for now (raw disk support comes with the
@@ -48,7 +48,7 @@ fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 }
 
 fn positional(args: &[String]) -> Vec<&String> {
-    let value_flags = ["--preset", "--threads", "--pack-mib", "--cdc", "--level", "--window-log", "--target-size"];
+    let value_flags = ["--preset", "--threads", "--pack-mib", "--cdc", "--level", "--window-log", "--target-size", "--grow"];
     let mut out = Vec::new();
     let mut skip = false;
     for a in args {
@@ -239,7 +239,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 Some(v) => v.parse::<u64>().map_err(|_| "--target-size wants bytes")?,
                 None => img.header.disk_size,
             };
-            let plan = plan_for(&img, size)?;
+            let plan = plan_for(&img, size, grow_opt(rest)?)?;
             for n in &plan.notes {
                 println!("layout: {n}");
             }
@@ -279,13 +279,14 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             let opts = wincore::target::CheckOptions {
                 allow_physical: flag(rest, "--allow-physical"),
             };
+            let grow = grow_opt(rest)?;
             let mut plan: Option<imgcore::layout::LayoutPlan> = None;
             let check = wincore::target::check_target(
                 n,
                 &img_path,
                 img.header.sector_size,
                 &mut |size| {
-                    let p = plan_for(&img, size).map_err(|e| e.to_string())?;
+                    let p = plan_for(&img, size, grow).map_err(|e| e.to_string())?;
                     let notes = p.notes.clone();
                     plan = Some(p);
                     Ok(notes)
@@ -368,6 +369,15 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     );
                     writeln!(log, "[{unix}] OK: {msg}")?;
                     println!("{msg}");
+                    if let (Some(g), Some(p)) = (grow, &plan) {
+                        let off = p.target_parts.iter().find(|t| t.0 == g).map(|t| t.1).unwrap_or(0);
+                        let line = match wincore::target::extend_partition(n, off) {
+                            Ok(s) => s,
+                            Err(s) => format!("restore is complete, but grow was skipped: {s}"),
+                        };
+                        writeln!(log, "[{unix}] grow: {line}")?;
+                        println!("{line}");
+                    }
                     Ok(())
                 }
                 Err(e) => {
@@ -533,8 +543,12 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Layout plan for restoring `img` onto `target_size` bytes (identity when the size matches).
-fn plan_for(img: &Image, target_size: u64) -> Result<imgcore::layout::LayoutPlan, imgcore::Error> {
-    if target_size == img.header.disk_size {
+fn plan_for(
+    img: &Image,
+    target_size: u64,
+    grow: Option<u32>,
+) -> Result<imgcore::layout::LayoutPlan, imgcore::Error> {
+    if target_size == img.header.disk_size && grow.is_none() {
         return Ok(imgcore::layout::LayoutPlan {
             target_size,
             regions: vec![imgcore::layout::Region { src: 0, len: target_size, dst: 0 }],
@@ -548,5 +562,34 @@ fn plan_for(img: &Image, target_size: u64) -> Result<imgcore::layout::LayoutPlan
         img.header.disk_size,
         &mut |o, l| img.read_disk_range(o, l),
     )?;
-    src.plan(target_size)
+    if let Some(g) = grow {
+        let p = src
+            .parts
+            .iter()
+            .find(|p| p.number == g)
+            .ok_or_else(|| imgcore::Error::Format(format!("no partition {g} in the image")))?;
+        let boot = img.read_disk_range(p.offset, 512)?;
+        if &boot[3..11] != b"NTFS    " {
+            return Err(imgcore::Error::Format(format!("partition {g} is not NTFS; only NTFS can be grown")));
+        }
+    }
+    let mut plan = src.plan_with(target_size, grow)?;
+    let recovery = imgcore::layout::guid_bytes("DE94BBA4-06D1-4D40-A16A-BFD50179D6AC");
+    let moved_recovery = src.parts.iter().any(|p| {
+        p.type_raw == recovery
+            && plan.target_parts.iter().any(|t| t.0 == p.number && t.1 != p.offset)
+    });
+    if moved_recovery {
+        plan.notes.push(
+            "the recovery (WinRE) partition moves; WinRE re-registration after a move is not verified yet (check `reagentc /info` after booting)".into(),
+        );
+    }
+    Ok(plan)
+}
+
+fn grow_opt(rest: &[String]) -> Result<Option<u32>, Box<dyn std::error::Error>> {
+    match opt(rest, "--grow") {
+        Some(v) => Ok(Some(v.parse().map_err(|_| "--grow wants a partition number")?)),
+        None => Ok(None),
+    }
 }

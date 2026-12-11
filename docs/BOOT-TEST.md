@@ -39,3 +39,11 @@ used-data again (VHDX). Copy `target\release\cimg.exe` (static, no runtime neede
 Report back: does it reach the login screen? Any boot repair / chkdsk on first boot?
 `D:\sys.cimg.restore.log`, the outputs of steps 3 and 6, and the source disk layout from step 2.
 Cleanup: `Remove-VM cimg-boot -Force`, delete `restore.vhdx` and `sys.cimg`.
+
+## Optional: grow C: (needs a cimg.exe from the commit that added `--grow` or later)
+
+Same as above, but make the VHDX in step 4 at least 20 GB larger than the source disk and in
+step 6 add `--grow <number of the C: partition>` (the dry run in step 5 lists the partitions; on a
+standard Windows 11 install C: is partition 3). The recovery partition moves to the end and C: is
+extended. After booting the VM, report the output of `reagentc /info` (run as administrator): it
+should say "Windows RE status: Enabled".

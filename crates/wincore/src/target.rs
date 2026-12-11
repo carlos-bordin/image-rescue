@@ -207,8 +207,20 @@ impl DiskTarget {
             let p = v.trim_end_matches('\\');
             let h = open(p, GENERIC_READ | GENERIC_WRITE, 0)
                 .map_err(|e| io_err(format!("cannot open volume {v}: {e}")))?;
-            ioctl(&h, FSCTL_LOCK_VOLUME, &[], &mut [])
-                .map_err(|e| io_err(format!("cannot lock volume {v} (files open on it?): {e}")))?;
+            // A freshly mounted volume is often opened briefly by Explorer/antivirus: retry, never force.
+            let mut tries = 0;
+            loop {
+                match ioctl(&h, FSCTL_LOCK_VOLUME, &[], &mut []) {
+                    Ok(_) => break,
+                    Err(_) if tries < 4 => {
+                        tries += 1;
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                    }
+                    Err(e) => {
+                        return Err(io_err(format!("cannot lock volume {v} (files open on it?): {e}")));
+                    }
+                }
+            }
             ioctl(&h, FSCTL_DISMOUNT_VOLUME, &[], &mut [])
                 .map_err(|e| io_err(format!("cannot dismount volume {v}: {e}")))?;
             locks.push(h);
@@ -270,5 +282,42 @@ impl SectorDevice for DiskTarget {
         ioctl(h, IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut [])?;
         self.flushed = true;
         Ok(())
+    }
+}
+
+/// After a restore with free space behind it: extends the partition at `offset` on disk `n`
+/// (and its filesystem) to the maximum, using the Windows Storage cmdlets.
+/// Returns a one-line result; `Err` explains why it was skipped.
+pub fn extend_partition(n: u32, offset: u64) -> Result<String, String> {
+    let script = format!(
+        "$ErrorActionPreference='Stop'; Update-Disk -Number {n}; Start-Sleep -Seconds 2; \
+         $d = Get-Disk -Number {n}; if ($d.IsOffline) {{ Write-Output \"OFFLINE $($d.OfflineReason)\"; exit 3 }}; \
+         $p = Get-Partition -DiskNumber {n} | Where-Object Offset -eq {offset}; \
+         if (-not $p) {{ Write-Output 'NOPART'; exit 2 }}; \
+         $m = (Get-PartitionSupportedSize -InputObject $p).SizeMax; \
+         if ($m -le $p.Size) {{ Write-Output \"NOROOM $($p.Size)\"; exit 0 }}; \
+         $old = $p.Size; Resize-Partition -InputObject $p -Size $m; Write-Output \"OK $old $m\""
+    );
+    let out = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .output()
+        .map_err(|e| format!("cannot run PowerShell: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let manual = format!(
+        "extend it later: Resize-Partition -DiskNumber {n} -Offset {offset} (or Disk Management > Extend Volume)"
+    );
+    match out.status.code() {
+        Some(0) if text.starts_with("OK ") => {
+            let v: Vec<&str> = text.split_whitespace().collect();
+            Ok(format!("partition at {offset} extended from {} to {} bytes", v[1], v[2]))
+        }
+        Some(0) => Ok(format!("partition at {offset} already uses all free space ({text})")),
+        Some(3) => Err(format!(
+            "disk {n} is offline ({}), probably a disk-ID collision with the source disk still attached; {manual}",
+            text.trim_start_matches("OFFLINE ")
+        )),
+        Some(2) => Err(format!("no partition at offset {offset} on disk {n}; {manual}")),
+        _ => Err(format!("extend failed: {text} {err}; {manual}")),
     }
 }

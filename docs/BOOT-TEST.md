@@ -4,6 +4,8 @@ Goal: image a live Windows system disk, restore it into a VHDX, boot that VHDX i
 Nothing here writes to a physical disk: the only write target is a VHDX, and `restore-disk`
 refuses non-virtual disks unless `--allow-physical` is given (do not give it).
 
+Getting the program there: copy `target\release\cimg.exe` (one file, no install, no runtime) to the test machine, e.g. on a USB stick, into a folder like `C:\cimg`. It is a command-line program: double-clicking it does nothing useful. Open Start, type PowerShell, right-click "Run as administrator", then `cd C:\cimg` and run `.\cimg.exe disks` as a first check. If Windows blocks it (copied from a download/network share): `Unblock-File .\cimg.exe`.
+
 Needs: elevated PowerShell, Hyper-V enabled, free space of about used-data (image, ~0.4x) plus
 used-data again (VHDX). Copy `target\release\cimg.exe` (static, no runtime needed).
 

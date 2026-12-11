@@ -6,6 +6,8 @@ refuses non-virtual disks unless `--allow-physical` is given (do not give it).
 
 Getting the program there: copy `target\release\cimg.exe` (one file, no install, no runtime) to the test machine, e.g. on a USB stick, into a folder like `C:\cimg`. It is a command-line program: double-clicking it does nothing useful. Open Start, type PowerShell, right-click "Run as administrator", then `cd C:\cimg` and run `.\cimg.exe disks` as a first check. If Windows blocks it (copied from a download/network share): `Unblock-File .\cimg.exe`.
 
+Use a `cimg.exe` built from commit `<see the commit that last changed this file>` or later.
+
 Needs: elevated PowerShell, Hyper-V enabled, free space of about used-data (image, ~0.4x) plus
 used-data again (VHDX). Copy `target\release\cimg.exe` (static, no runtime needed).
 
@@ -13,8 +15,8 @@ used-data again (VHDX). Copy `target\release\cimg.exe` (static, no runtime neede
 2. `.\cimg.exe disks`: note the system disk number `S` and its sector size; exact size in bytes: `(Get-Disk S).Size`.
 3. Backup (image on another drive if possible):
    `.\cimg.exe backup S D:\sys.cimg --preset balanced`. It ends with "verified: full check passed".
-4. Target VHDX with the same size (New-VHD needs a multiple of 1 MiB; if the disk size is not,
-   round up and add `--allow-larger` in step 6):
+4. Target VHDX, same size or larger (New-VHD needs a multiple of 1 MiB: round the size up; a
+   larger target is fine, the backup GPT is moved to the new end):
    ```
    New-VHD -Path D:\restore.vhdx -SizeBytes <size> -Dynamic -LogicalSectorSizeBytes <512|4096>
    Mount-VHD D:\restore.vhdx

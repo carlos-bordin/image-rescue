@@ -126,15 +126,15 @@ pub struct TargetCheck {
 
 pub struct CheckOptions {
     pub allow_physical: bool,
-    pub allow_larger: bool,
 }
 
-/// Read-only check of disk `n` as a target for an image of `image_size` bytes / `image_sector`.
+/// Read-only check of disk `n` as a target for an image with `image_sector` sectors.
+/// `fits(target_size)` asks the layout planner; `Err` is a refusal, `Ok` gives notes.
 pub fn check_target(
     n: u32,
     image: &Path,
-    image_size: u64,
     image_sector: u32,
+    fits: &mut dyn FnMut(u64) -> Result<Vec<String>, String>,
     opts: &CheckOptions,
 ) -> io::Result<TargetCheck> {
     let disk = query_disk(n)?;
@@ -156,15 +156,10 @@ pub fn check_target(
             "logical sector size differs (target {} B, image {} B)",
             disk.sector_size, image_sector
         ));
-    }
-    if disk.size < image_size {
-        refusals.push(format!("target is smaller than the image disk ({} < {} bytes)", disk.size, image_size));
-    } else if disk.size > image_size {
-        let msg = "target is larger than the image disk; the backup GPT is not moved to the new end yet";
-        if opts.allow_larger {
-            warnings.push(msg.into());
-        } else {
-            refusals.push(format!("{msg} (use --allow-larger)"));
+    } else {
+        match fits(disk.size) {
+            Ok(notes) => warnings.extend(notes),
+            Err(e) => refusals.push(format!("layout: {e}")),
         }
     }
     Ok(TargetCheck { volumes: volumes_on_disk(n), disk, refusals, warnings })

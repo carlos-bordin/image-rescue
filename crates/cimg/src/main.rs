@@ -15,9 +15,9 @@ USAGE:
                                         [--pack-mib N] [--cdc MIN,AVG,MAX] [--no-verify]
   cimg info    <image.cimg>
   cimg verify  <image.cimg> [--quick|--structural|--full] [--cached]
-  cimg restore <image.cimg> <target-file> [--zero-unallocated] [--skip-verify]
+  cimg restore <image.cimg> <target-file> [--target-size BYTES] [--zero-unallocated] [--skip-verify]
   cimg salvage <image.cimg>
-  cimg restore-disk <image.cimg> <disk#> [--yes] [--allow-larger] [--allow-physical]
+  cimg restore-disk <image.cimg> <disk#> [--yes] [--allow-physical]
                                         [--zero-unallocated] [--skip-verify]
 
 Sources and targets are plain files for now (raw disk support comes with the
@@ -48,7 +48,7 @@ fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 }
 
 fn positional(args: &[String]) -> Vec<&String> {
-    let value_flags = ["--preset", "--threads", "--pack-mib", "--cdc", "--level", "--window-log"];
+    let value_flags = ["--preset", "--threads", "--pack-mib", "--cdc", "--level", "--window-log", "--target-size"];
     let mut out = Vec::new();
     let mut skip = false;
     for a in args {
@@ -235,7 +235,16 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 img.verify(VerifyLevel::Full, true, &mut p)?;
             }
             let target = PathBuf::from(pos[1]);
-            let mut sink = FileSink::create(&target, img.header.disk_size)?;
+            let size = match opt(rest, "--target-size") {
+                Some(v) => v.parse::<u64>().map_err(|_| "--target-size wants bytes")?,
+                None => img.header.disk_size,
+            };
+            let plan = plan_for(&img, size)?;
+            for n in &plan.notes {
+                println!("layout: {n}");
+            }
+            let mut file_sink = FileSink::create(&target, size)?;
+            let mut sink = imgcore::layout::RemapSink::new(&mut file_sink, &plan);
             let mut p = progress_printer("restore");
             let t0 = Instant::now();
             let r = img.restore(
@@ -269,13 +278,18 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             let opts = wincore::target::CheckOptions {
                 allow_physical: flag(rest, "--allow-physical"),
-                allow_larger: flag(rest, "--allow-larger"),
             };
+            let mut plan: Option<imgcore::layout::LayoutPlan> = None;
             let check = wincore::target::check_target(
                 n,
                 &img_path,
-                img.header.disk_size,
                 img.header.sector_size,
+                &mut |size| {
+                    let p = plan_for(&img, size).map_err(|e| e.to_string())?;
+                    let notes = p.notes.clone();
+                    plan = Some(p);
+                    Ok(notes)
+                },
                 &opts,
             )?;
             let d = &check.disk;
@@ -296,7 +310,12 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 img.header.sector_size
             );
             for w in &check.warnings {
-                println!("warning: {w}");
+                println!("layout: {w}");
+            }
+            if let Some(p) = &plan {
+                for (num, off, len) in &p.target_parts {
+                    println!("  after restore: partition {num} at {off} size {}", fmt_bytes(*len));
+                }
             }
             if !check.refusals.is_empty() {
                 for r in &check.refusals {
@@ -323,8 +342,10 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             )?;
             let t0 = Instant::now();
             let result = (|| -> Result<imgcore::RestoreReport, Box<dyn std::error::Error>> {
+                let plan = plan.as_ref().ok_or("no layout plan")?;
                 let dev = wincore::target::DiskTarget::open(&check)?;
-                let mut sink = imgcore::AlignedSink::new(dev, 8 << 20);
+                let mut aligned = imgcore::AlignedSink::new(dev, 8 << 20);
+                let mut sink = imgcore::layout::RemapSink::new(&mut aligned, plan);
                 let mut p = progress_printer("restore");
                 let r = img.restore(
                     &mut sink,
@@ -333,7 +354,8 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     },
                     &mut p,
                 )?;
-                sink.into_device().close();
+                drop(sink);
+                aligned.into_device().close();
                 Ok(r)
             })();
             match result {
@@ -508,4 +530,23 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => Err(USAGE.into()),
     }
+}
+
+/// Layout plan for restoring `img` onto `target_size` bytes (identity when the size matches).
+fn plan_for(img: &Image, target_size: u64) -> Result<imgcore::layout::LayoutPlan, imgcore::Error> {
+    if target_size == img.header.disk_size {
+        return Ok(imgcore::layout::LayoutPlan {
+            target_size,
+            regions: vec![imgcore::layout::Region { src: 0, len: target_size, dst: 0 }],
+            overrides: Vec::new(),
+            target_parts: Vec::new(),
+            notes: vec!["same size as the source disk: exact copy".into()],
+        });
+    }
+    let src = imgcore::layout::SourceLayout::parse(
+        img.header.sector_size as u64,
+        img.header.disk_size,
+        &mut |o, l| img.read_disk_range(o, l),
+    )?;
+    src.plan(target_size)
 }

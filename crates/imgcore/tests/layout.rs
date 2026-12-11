@@ -1,0 +1,216 @@
+use imgcore::format::{Extent, ExtentKind};
+use imgcore::layout::{check_gpt, guid_bytes, RemapSink, SourceLayout};
+use imgcore::*;
+
+const MIB: u64 = 1 << 20;
+const BASIC: &str = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7";
+const LDM_DATA: &str = "AF9B60A0-1431-4F62-BC68-3311714A69AD";
+
+struct Rng(u64);
+impl Rng {
+    fn bytes(&mut self, n: usize) -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0 as u8
+            })
+            .collect()
+    }
+}
+
+/// Builds a GPT disk (primary + backup, 128 entries x 128 B) with random partition contents.
+/// Written independently of the planner, straight from the UEFI spec layout.
+fn gpt_disk(size: u64, sector: u64, parts: &[(u64, u64, &str)], hybrid: bool) -> Vec<u8> {
+    let mut d = Rng(size ^ sector).bytes(size as usize); // garbage everywhere, incl. gaps
+    let last = size / sector - 1;
+    let es = (128 * 128u64).div_ceil(sector);
+    let mut ent = vec![0u8; (es * sector) as usize];
+    for (i, (off, len, ty)) in parts.iter().enumerate() {
+        let e = &mut ent[i * 128..(i + 1) * 128];
+        e[0..16].copy_from_slice(&guid_bytes(ty));
+        e[16..32].copy_from_slice(&[i as u8 + 1; 16]);
+        e[32..40].copy_from_slice(&(off / sector).to_le_bytes());
+        e[40..48].copy_from_slice(&((off + len) / sector - 1).to_le_bytes());
+    }
+    let ecrc = crc32fast::hash(&ent[..128 * 128]);
+    let header = |my: u64, alt: u64, elba: u64| {
+        let mut h = vec![0u8; sector as usize];
+        h[0..8].copy_from_slice(b"EFI PART");
+        h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        h[12..16].copy_from_slice(&92u32.to_le_bytes());
+        h[24..32].copy_from_slice(&my.to_le_bytes());
+        h[32..40].copy_from_slice(&alt.to_le_bytes());
+        h[40..48].copy_from_slice(&(2 + es).to_le_bytes());
+        h[48..56].copy_from_slice(&(last - es - 1).to_le_bytes());
+        h[56..72].copy_from_slice(&[0xAB; 16]);
+        h[72..80].copy_from_slice(&elba.to_le_bytes());
+        h[80..84].copy_from_slice(&128u32.to_le_bytes());
+        h[84..88].copy_from_slice(&128u32.to_le_bytes());
+        h[88..92].copy_from_slice(&ecrc.to_le_bytes());
+        let c = crc32fast::hash(&h[..92]);
+        h[16..20].copy_from_slice(&c.to_le_bytes());
+        h
+    };
+    let s = sector as usize;
+    let mut mbr = vec![0u8; s];
+    mbr[446 + 4] = 0xEE;
+    mbr[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
+    mbr[446 + 12..446 + 16].copy_from_slice(&(last.min(u32::MAX as u64) as u32).to_le_bytes());
+    if hybrid {
+        mbr[446 + 16 + 4] = 0x07;
+    }
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+    d[..s].copy_from_slice(&mbr);
+    d[s..2 * s].copy_from_slice(&header(1, last, 2));
+    d[2 * s..2 * s + ent.len()].copy_from_slice(&ent);
+    let be = (last - es) as usize * s;
+    d[be..be + ent.len()].copy_from_slice(&ent);
+    d[last as usize * s..].copy_from_slice(&header(last, 1, last - es));
+    assert!(check_gpt(&d, s).is_ok(), "test builder made a bad GPT");
+    d
+}
+
+fn mbr_disk(size: u64, parts: &[(u64, u64, u8)]) -> Vec<u8> {
+    let mut d = Rng(size).bytes(size as usize);
+    let m = &mut d[..512];
+    m[446..510].fill(0);
+    for (i, (off, len, ty)) in parts.iter().enumerate() {
+        let o = 446 + 16 * i;
+        m[o + 4] = *ty;
+        m[o + 8..o + 12].copy_from_slice(&((off / 512) as u32).to_le_bytes());
+        m[o + 12..o + 16].copy_from_slice(&((len / 512) as u32).to_le_bytes());
+    }
+    m[510] = 0x55;
+    m[511] = 0xAA;
+    d
+}
+
+fn image_of(disk: &[u8], sector: u32, dir: &std::path::Path) -> Image {
+    let p = dir.join("src.cimg");
+    let opts = CreateOptions {
+        compression: Compression::fast(),
+        pack_bytes: 1 << 20,
+        cdc_min: 2048,
+        cdc_avg: 8192,
+        cdc_max: 32768,
+        threads: 2,
+        sector_size: sector,
+        ..CreateOptions::default()
+    };
+    let ext = vec![Extent::new(0, disk.len() as u64, ExtentKind::Data)];
+    create_image(Box::new(MemSource(disk.to_vec())), ext, &p, &opts, &mut |_, _| {}).unwrap();
+    Image::open(&p).unwrap()
+}
+
+fn layout_of(img: &Image) -> imgcore::Result<SourceLayout> {
+    SourceLayout::parse(img.header.sector_size as u64, img.header.disk_size, &mut |o, l| {
+        img.read_disk_range(o, l)
+    })
+}
+
+/// Restores through the plan into a target filled with 0x5A; returns the target bytes.
+fn restore_to(img: &Image, target_size: u64, dir: &std::path::Path) -> imgcore::Result<Vec<u8>> {
+    let plan = layout_of(img)?.plan(target_size)?;
+    let t = dir.join("target.bin");
+    std::fs::write(&t, vec![0x5Au8; target_size as usize]).unwrap();
+    let mut fs = FileSink::open_existing(&t).unwrap();
+    let mut sink = RemapSink::new(&mut fs, &plan);
+    img.restore(&mut sink, &RestoreOptions::default(), &mut |_, _| {})?;
+    Ok(std::fs::read(&t).unwrap())
+}
+
+fn same_parts(src: &[u8], dst: &[u8], parts: &[(u64, u64)]) {
+    for &(off, len) in parts {
+        let (o, l) = (off as usize, len as usize);
+        assert!(src[o..o + l] == dst[o..o + l], "partition at {off} differs");
+    }
+}
+
+fn gpt_case(sector: u64, src_size: u64, target: u64, parts: &[(u64, u64, &str)]) -> imgcore::Result<Vec<u8>> {
+    let dir = tempfile::tempdir().unwrap();
+    let disk = gpt_disk(src_size, sector, parts, false);
+    let img = image_of(&disk, sector as u32, dir.path());
+    let out = restore_to(&img, target, dir.path())?;
+    check_gpt(&out, sector as usize).unwrap_or_else(|e| panic!("target GPT: {e}"));
+    let pr: Vec<(u64, u64)> = parts.iter().map(|p| (p.0, p.1)).collect();
+    same_parts(&disk, &out, &pr);
+    // Gaps between the GPT and the first partition are kept too (boot code, alignment).
+    assert!(disk[..parts[0].0 as usize][2 * sector as usize + 16384..] == out[..parts[0].0 as usize][2 * sector as usize + 16384..]);
+    Ok(out)
+}
+
+#[test]
+fn gpt_to_larger_target() {
+    let out = gpt_case(512, 64 * MIB, 96 * MIB, &[(MIB, 8 * MIB, BASIC), (9 * MIB, 54 * MIB, BASIC)]).unwrap();
+    // The old backup GPT (end of the 64 MiB source) must not be copied into the middle.
+    let old_last = (64 * MIB / 512 - 1) as usize;
+    assert!(out[old_last * 512..old_last * 512 + 8] != *b"EFI PART");
+    // LastUsableLBA reaches the new end.
+    let lu = u64::from_le_bytes(out[512 + 48..512 + 56].try_into().unwrap());
+    assert_eq!(lu, 96 * MIB / 512 - 34);
+    // Protective MBR covers the new disk.
+    let ee = u32::from_le_bytes(out[446 + 12..446 + 16].try_into().unwrap()) as u64;
+    assert_eq!(ee, 96 * MIB / 512 - 1);
+}
+
+#[test]
+fn gpt_to_smaller_target_that_fits() {
+    gpt_case(512, 64 * MIB, 41 * MIB, &[(MIB, 8 * MIB, BASIC), (9 * MIB, 31 * MIB, BASIC)]).unwrap();
+}
+
+#[test]
+fn gpt_smaller_target_that_does_not_fit_is_refused() {
+    let e = gpt_case(512, 64 * MIB, 40 * MIB, &[(MIB, 8 * MIB, BASIC), (9 * MIB, 31 * MIB, BASIC)]);
+    assert!(e.is_err(), "40 MiB has no room for the backup GPT after a partition ending at 40 MiB");
+}
+
+#[test]
+fn gpt_4kn_to_larger_target() {
+    let out = gpt_case(4096, 64 * MIB, 80 * MIB, &[(MIB, 8 * MIB, BASIC), (9 * MIB, 50 * MIB, BASIC)]).unwrap();
+    let lu = u64::from_le_bytes(out[4096 + 48..4096 + 56].try_into().unwrap());
+    assert_eq!(lu, 80 * MIB / 4096 - 1 - 4 - 1, "4Kn backup area is 4 entry sectors + header");
+}
+
+#[test]
+fn gpt_same_size_is_exact_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let disk = gpt_disk(32 * MIB, 512, &[(MIB, 30 * MIB, BASIC)], false);
+    let img = image_of(&disk, 512, dir.path());
+    let out = restore_to(&img, 32 * MIB, dir.path()).unwrap();
+    assert!(out == disk);
+}
+
+#[test]
+fn hybrid_mbr_and_dynamic_disks_refused_when_size_differs() {
+    let dir = tempfile::tempdir().unwrap();
+    let hyb = gpt_disk(32 * MIB, 512, &[(MIB, 8 * MIB, BASIC)], true);
+    let img = image_of(&hyb, 512, dir.path());
+    assert!(layout_of(&img).unwrap().plan(48 * MIB).is_err());
+    assert!(layout_of(&img).unwrap().plan(32 * MIB).is_ok());
+
+    let dir2 = tempfile::tempdir().unwrap();
+    let ldm = gpt_disk(32 * MIB, 512, &[(MIB, 8 * MIB, LDM_DATA)], false);
+    let img = image_of(&ldm, 512, dir2.path());
+    assert!(layout_of(&img).unwrap().plan(48 * MIB).is_err());
+
+    let dir3 = tempfile::tempdir().unwrap();
+    let dynm = mbr_disk(32 * MIB, &[(MIB, 8 * MIB, 0x42)]);
+    let img = image_of(&dynm, 512, dir3.path());
+    assert!(layout_of(&img).unwrap().plan(48 * MIB).is_err());
+}
+
+#[test]
+fn mbr_larger_and_smaller() {
+    let dir = tempfile::tempdir().unwrap();
+    let parts = [(MIB, 8 * MIB, 0x07u8), (9 * MIB, 20 * MIB, 0x07)];
+    let disk = mbr_disk(64 * MIB, &parts);
+    let img = image_of(&disk, 512, dir.path());
+    for target in [96 * MIB, 29 * MIB] {
+        let out = restore_to(&img, target, dir.path()).unwrap();
+        assert!(out[..29 * MIB as usize] == disk[..29 * MIB as usize], "target {target}");
+    }
+    assert!(restore_to(&img, 28 * MIB, dir.path()).is_err());
+}

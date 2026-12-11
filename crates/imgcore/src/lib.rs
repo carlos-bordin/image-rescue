@@ -4,6 +4,7 @@
 pub mod codec;
 pub mod error;
 pub mod format;
+pub mod layout;
 pub mod reader;
 pub mod sector;
 pub mod source;

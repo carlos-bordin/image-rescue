@@ -1,0 +1,369 @@
+//! Restore layout engine: maps the imaged disk onto a target of a different size.
+//!
+//! Same size: identity, nothing rewritten. Different size: the bytes up to the end of the
+//! last partition keep their offsets, everything after (old backup GPT, slack) is dropped,
+//! and the partition-table sectors that depend on the disk size are rebuilt:
+//! GPT: protective MBR 0xEE size, primary header (AlternateLBA, LastUsableLBA, CRC) and a new
+//! backup entry array + header at the target's last LBA. MBR: nothing depends on the size.
+//! All GPT geometry (entry count/size, entry LBA, header size) is taken from the source header.
+
+use crate::error::{Error, Result};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Scheme {
+    Gpt,
+    Mbr,
+}
+
+#[derive(Clone, Debug)]
+pub struct Part {
+    /// 1-based slot in the table (GPT entry index + 1, MBR primary slot + 1).
+    pub number: u32,
+    pub offset: u64,
+    pub len: u64,
+    /// GPT type GUID as on-disk bytes, or MBR type byte in `[0]`.
+    pub type_raw: [u8; 16],
+}
+
+#[derive(Clone, Debug)]
+pub struct SourceLayout {
+    pub scheme: Scheme,
+    pub sector: u64,
+    pub disk_size: u64,
+    pub parts: Vec<Part>,
+    mbr: Vec<u8>,
+    /// GPT: primary header sector and entry array (whole sectors).
+    gpt_header: Vec<u8>,
+    gpt_entries: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Region {
+    pub src: u64,
+    pub len: u64,
+    pub dst: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct LayoutPlan {
+    pub target_size: u64,
+    /// Source ranges that are written, and where. Anything not covered is dropped.
+    pub regions: Vec<Region>,
+    /// Sectors written after the restore, over whatever the regions wrote.
+    pub overrides: Vec<(u64, Vec<u8>)>,
+    /// Partitions on the target (number, offset, len).
+    pub target_parts: Vec<(u32, u64, u64)>,
+    pub notes: Vec<String>,
+}
+
+fn le32(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+fn le64(b: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+}
+fn put32(b: &mut [u8], o: usize, v: u32) {
+    b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+}
+fn put64(b: &mut [u8], o: usize, v: u64) {
+    b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+/// GUID text -> on-disk (mixed-endian) bytes.
+pub fn guid_bytes(s: &str) -> [u8; 16] {
+    let h: String = s.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    let x = |i: usize| u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).unwrap();
+    let mut b = [0u8; 16];
+    for (dst, src) in [(0, 3), (1, 2), (2, 1), (3, 0), (4, 5), (5, 4), (6, 7), (7, 6)] {
+        b[dst] = x(src);
+    }
+    for (i, v) in b.iter_mut().enumerate().skip(8) {
+        *v = x(i);
+    }
+    b
+}
+
+const LDM_METADATA: &str = "5808C8AA-7E8F-42E0-85D2-E1E90434CFB3";
+const LDM_DATA: &str = "AF9B60A0-1431-4F62-BC68-3311714A69AD";
+const GPT_SIG: &[u8; 8] = b"EFI PART";
+
+fn header_crc(h: &[u8], size: usize) -> u32 {
+    let mut c = h[..size].to_vec();
+    put32(&mut c, 16, 0);
+    crc32fast::hash(&c)
+}
+
+fn bad(msg: impl Into<String>) -> Error {
+    Error::Format(msg.into())
+}
+
+impl SourceLayout {
+    /// Parses the partition table. `read(offset, len)` returns source-disk bytes.
+    pub fn parse(
+        sector: u64,
+        disk_size: u64,
+        read: &mut dyn FnMut(u64, usize) -> Result<Vec<u8>>,
+    ) -> Result<SourceLayout> {
+        if !(512..=4096).contains(&sector) || !sector.is_power_of_two() || disk_size % sector != 0 {
+            return Err(bad("unsupported sector size / disk size"));
+        }
+        let mbr = read(0, sector as usize)?;
+        if mbr[510] != 0x55 || mbr[511] != 0xAA {
+            return Err(bad("no partition table (MBR signature missing)"));
+        }
+        let has_ee = (0..4).any(|i| mbr[446 + 16 * i + 4] == 0xEE);
+        if !has_ee {
+            let mut parts = Vec::new();
+            for i in 0..4 {
+                let e = &mbr[446 + 16 * i..446 + 16 * (i + 1)];
+                let (ty, start, count) = (e[4], le32(e, 8) as u64, le32(e, 12) as u64);
+                if ty == 0 || count == 0 {
+                    continue;
+                }
+                let mut t = [0u8; 16];
+                t[0] = ty;
+                parts.push(Part { number: i as u32 + 1, offset: start * sector, len: count * sector, type_raw: t });
+            }
+            return Ok(SourceLayout {
+                scheme: Scheme::Mbr,
+                sector,
+                disk_size,
+                parts,
+                mbr,
+                gpt_header: Vec::new(),
+                gpt_entries: Vec::new(),
+            });
+        }
+        let h = read(sector, sector as usize)?;
+        if &h[0..8] != GPT_SIG {
+            return Err(bad("protective MBR but no GPT header at LBA 1"));
+        }
+        let hsize = le32(&h, 12) as usize;
+        if !(92..=sector as usize).contains(&hsize) || le32(&h, 16) != header_crc(&h, hsize) {
+            return Err(bad("primary GPT header is invalid (size or CRC)"));
+        }
+        if le64(&h, 24) != 1 {
+            return Err(bad("primary GPT header MyLBA is not 1"));
+        }
+        let entry_lba = le64(&h, 72);
+        let n = le32(&h, 80) as u64;
+        let esz = le32(&h, 84) as u64;
+        if esz < 128 || esz % 8 != 0 || n == 0 || n > 4096 {
+            return Err(bad("unsupported GPT entry geometry"));
+        }
+        let es = (n * esz).div_ceil(sector);
+        let entries = read(entry_lba * sector, (es * sector) as usize)?;
+        if crc32fast::hash(&entries[..(n * esz) as usize]) != le32(&h, 88) {
+            return Err(bad("GPT partition entry array CRC mismatch"));
+        }
+        let mut parts = Vec::new();
+        for i in 0..n {
+            let e = &entries[(i * esz) as usize..((i + 1) * esz) as usize];
+            if e[0..16].iter().all(|&b| b == 0) {
+                continue;
+            }
+            let (first, last) = (le64(e, 32), le64(e, 40));
+            if last < first {
+                return Err(bad(format!("GPT entry {} has last < first", i + 1)));
+            }
+            parts.push(Part {
+                number: i as u32 + 1,
+                offset: first * sector,
+                len: (last - first + 1) * sector,
+                type_raw: e[0..16].try_into().unwrap(),
+            });
+        }
+        Ok(SourceLayout { scheme: Scheme::Gpt, sector, disk_size, parts, mbr, gpt_header: h, gpt_entries: entries })
+    }
+
+    fn parts_end(&self) -> u64 {
+        self.parts.iter().map(|p| p.offset + p.len).max().unwrap_or(0)
+    }
+
+    /// Plans the restore onto a target of `target_size` bytes.
+    pub fn plan(&self, target_size: u64) -> Result<LayoutPlan> {
+        let s = self.sector;
+        if target_size % s != 0 {
+            return Err(bad("target size is not a whole number of sectors"));
+        }
+        let target_parts: Vec<_> = self.parts.iter().map(|p| (p.number, p.offset, p.len)).collect();
+        if target_size == self.disk_size {
+            return Ok(LayoutPlan {
+                target_size,
+                regions: vec![Region { src: 0, len: self.disk_size, dst: 0 }],
+                overrides: Vec::new(),
+                target_parts,
+                notes: vec!["same size as the source disk: exact copy".into()],
+            });
+        }
+        let (ldm_m, ldm_d) = (guid_bytes(LDM_METADATA), guid_bytes(LDM_DATA));
+        let dynamic = self.parts.iter().any(|p| match self.scheme {
+            Scheme::Mbr => p.type_raw[0] == 0x42,
+            Scheme::Gpt => p.type_raw == ldm_m || p.type_raw == ldm_d,
+        });
+        if dynamic {
+            return Err(bad("dynamic disk (LDM): only a same-size target is supported"));
+        }
+        let end = self.parts_end();
+        let mut notes = Vec::new();
+        let grow = target_size > self.disk_size;
+        match self.scheme {
+            Scheme::Mbr => {
+                if end > target_size {
+                    return Err(bad(format!(
+                        "the partitions need {end} bytes, the target has {target_size}"
+                    )));
+                }
+                if target_size / s > u32::MAX as u64 + 1 {
+                    notes.push("MBR cannot address space beyond 2 TiB; it stays unused".into());
+                }
+                notes.push(format!(
+                    "{} target: partitions keep their offsets; {} of {} left unallocated",
+                    if grow { "larger" } else { "smaller" },
+                    target_size - end,
+                    target_size
+                ));
+                Ok(LayoutPlan {
+                    target_size,
+                    regions: vec![Region { src: 0, len: end, dst: 0 }],
+                    overrides: Vec::new(),
+                    target_parts,
+                    notes,
+                })
+            }
+            Scheme::Gpt => {
+                // Hybrid MBR (other slots in use next to 0xEE) is not rewritten safely.
+                for i in 0..4 {
+                    let ty = self.mbr[446 + 16 * i + 4];
+                    if ty != 0 && ty != 0xEE {
+                        return Err(bad("hybrid MBR next to the GPT: only a same-size target is supported"));
+                    }
+                }
+                let h = &self.gpt_header;
+                let hsize = le32(h, 12) as usize;
+                let entry_lba = le64(h, 72);
+                let n = le32(h, 80) as u64;
+                let esz = le32(h, 84) as u64;
+                let es = (n * esz).div_ceil(s);
+                let last_lba = target_size / s - 1;
+                let backup_entries = last_lba
+                    .checked_sub(es)
+                    .ok_or_else(|| bad("target too small for a GPT"))?;
+                let last_usable = backup_entries - 1;
+                let first_usable = le64(h, 40);
+                if end > (last_usable + 1) * s || first_usable > last_usable {
+                    return Err(bad(format!(
+                        "the partitions need {} bytes plus the backup GPT, the target has {target_size}",
+                        end
+                    )));
+                }
+                // Keep everything up to the end of the last partition, but never the source's
+                // backup GPT (on a source disk whose partitions reach LastUsableLBA it is after `end`).
+                let regions = vec![Region { src: 0, len: end, dst: 0 }];
+
+                let mut mbr = self.mbr.clone();
+                for i in 0..4 {
+                    let o = 446 + 16 * i;
+                    if mbr[o + 4] == 0xEE {
+                        put32(&mut mbr, o + 12, last_lba.min(u32::MAX as u64) as u32);
+                    }
+                }
+                let mut prim = h.clone();
+                put64(&mut prim, 32, last_lba); // AlternateLBA
+                put64(&mut prim, 48, last_usable); // LastUsableLBA
+                let c = header_crc(&prim, hsize);
+                put32(&mut prim, 16, c);
+
+                let mut back = prim.clone();
+                put64(&mut back, 24, last_lba); // MyLBA
+                put64(&mut back, 32, 1); // AlternateLBA
+                put64(&mut back, 72, backup_entries); // PartitionEntryLBA
+                let c = header_crc(&back, hsize);
+                put32(&mut back, 16, c);
+
+                let overrides = vec![
+                    (0, mbr),
+                    (s, prim),
+                    (entry_lba * s, self.gpt_entries.clone()),
+                    (backup_entries * s, self.gpt_entries.clone()),
+                    (last_lba * s, back),
+                ];
+                notes.push(format!(
+                    "{} target: partitions keep their offsets, backup GPT moved to LBA {last_lba}; {} left unallocated",
+                    if grow { "larger" } else { "smaller" },
+                    (last_usable + 1) * s - end
+                ));
+                Ok(LayoutPlan { target_size, regions, overrides, target_parts, notes })
+            }
+        }
+    }
+}
+
+/// Independent-of-the-planner sanity check of a GPT disk image in memory (used by tests and
+/// by the CLI on file targets): both headers valid, consistent, entries identical.
+pub fn check_gpt(disk: &[u8], sector: usize) -> std::result::Result<(), String> {
+    let last = disk.len() / sector - 1;
+    let ph = &disk[sector..2 * sector];
+    let bh = &disk[last * sector..(last + 1) * sector];
+    for (name, h, my, alt) in [("primary", ph, 1u64, last as u64), ("backup", bh, last as u64, 1)] {
+        if &h[0..8] != GPT_SIG {
+            return Err(format!("{name} header signature missing"));
+        }
+        let hs = le32(h, 12) as usize;
+        if le32(h, 16) != header_crc(h, hs) {
+            return Err(format!("{name} header CRC wrong"));
+        }
+        if le64(h, 24) != my || le64(h, 32) != alt {
+            return Err(format!("{name} header MyLBA/AlternateLBA wrong"));
+        }
+        let (el, n, esz) = (le64(h, 72) as usize, le32(h, 80) as usize, le32(h, 84) as usize);
+        let ent = &disk[el * sector..el * sector + n * esz];
+        if crc32fast::hash(ent) != le32(h, 88) {
+            return Err(format!("{name} entry array CRC wrong"));
+        }
+        if name == "backup" && le64(h, 48) as usize >= el {
+            return Err("LastUsableLBA overlaps the backup entries".into());
+        }
+    }
+    if ph[40..56] != bh[40..56] || ph[56..72] != bh[56..72] || ph[80..92] != bh[80..92] {
+        return Err("primary and backup headers disagree".into());
+    }
+    Ok(())
+}
+
+/// Applies a `LayoutPlan` in front of another sink: translates offsets through the regions,
+/// drops unmapped bytes, and writes the overrides before finishing.
+pub struct RemapSink<'a> {
+    inner: &'a mut dyn crate::reader::BlockSink,
+    regions: Vec<Region>,
+    overrides: Vec<(u64, Vec<u8>)>,
+}
+
+impl<'a> RemapSink<'a> {
+    pub fn new(inner: &'a mut dyn crate::reader::BlockSink, plan: &LayoutPlan) -> RemapSink<'a> {
+        let mut regions = plan.regions.clone();
+        regions.sort_by_key(|r| r.src);
+        RemapSink { inner, regions, overrides: plan.overrides.clone() }
+    }
+}
+
+impl crate::reader::BlockSink for RemapSink<'_> {
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        let end = offset + data.len() as u64;
+        for r in &self.regions {
+            let (s, e) = (offset.max(r.src), end.min(r.src + r.len));
+            if s < e {
+                let piece = &data[(s - offset) as usize..(e - offset) as usize];
+                self.inner.write_at(r.dst + (s - r.src), piece)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> std::io::Result<()> {
+        for (off, bytes) in &self.overrides {
+            self.inner.write_at(*off, bytes)?;
+        }
+        self.inner.finish()
+    }
+}

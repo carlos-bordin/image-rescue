@@ -113,6 +113,61 @@ impl Image {
         decode_index(&r.payload, self.footer.unique_chunks)
     }
 
+    /// Random-access read of source-disk bytes `[offset, offset+len)` from the image.
+    /// Zero and Unallocated ranges read as zeros. Decodes only the packs it needs.
+    pub fn read_disk_range(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let end = offset
+            .checked_add(len as u64)
+            .filter(|&e| e <= self.footer.disk_size)
+            .ok_or_else(|| Error::Format("read past the end of the imaged disk".into()))?;
+        let diskmap = self.diskmap()?;
+        let refs = self.stream_refs()?;
+        let index = self.index()?;
+        let placements = build_placements(&diskmap, &refs, &index.chunk_lens, self.footer.used_bytes)?;
+        let mut out = vec![0u8; len];
+        let wanted: Vec<&Placement> = placements
+            .iter()
+            .filter(|p| p.disk_offset < end && p.disk_offset + p.len as u64 > offset)
+            .collect();
+        let mut i = 0;
+        while i < wanted.len() {
+            let chunk = wanted[i].chunk_id;
+            let pi = index.packs.partition_point(|pk| pk.first_chunk_id <= chunk);
+            let pack = pi
+                .checked_sub(1)
+                .and_then(|k| index.packs.get(k))
+                .filter(|pk| chunk < pk.first_chunk_id + pk.chunk_count as u64)
+                .ok_or_else(|| Error::Corrupt(format!("chunk {chunk} is in no pack")))?;
+            let rec = self.record_at(pack.file_offset, KIND_PACK)?;
+            let pv = decode_pack(&rec.payload)?;
+            let data = codec::decompress(pv.head.codec, pv.compressed, pv.head.uncompressed_len as usize)?;
+            let mut starts = Vec::with_capacity(pv.table.len());
+            let mut at = 0usize;
+            for (_, l) in pv.table.iter() {
+                starts.push(at);
+                at += *l as usize;
+            }
+            let last = pack.first_chunk_id + pack.chunk_count as u64;
+            while i < wanted.len() && wanted[i].chunk_id < last {
+                let p = wanted[i];
+                let k = (p.chunk_id - pack.first_chunk_id) as usize;
+                let (h, clen) = &pv.table[k];
+                let c = &data[starts[k]..starts[k] + *clen as usize];
+                if blake3::hash(c).as_bytes() != h {
+                    return Err(Error::Corrupt(format!("chunk {} has the wrong BLAKE3", p.chunk_id)));
+                }
+                let piece = &c[p.inner as usize..(p.inner + p.len) as usize];
+                let s = p.disk_offset.max(offset);
+                let e = (p.disk_offset + p.len as u64).min(end);
+                let src = (s - p.disk_offset) as usize;
+                out[(s - offset) as usize..(e - offset) as usize]
+                    .copy_from_slice(&piece[src..src + (e - s) as usize]);
+                i += 1;
+            }
+        }
+        Ok(out)
+    }
+
     /// Reads the whole file sequentially and checks it. `uncached` bypasses the OS cache.
     pub fn verify(
         &self,

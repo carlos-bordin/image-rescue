@@ -350,3 +350,32 @@ fn all_zero_and_tiny_disks_work() {
     make(&disk, vec![ext(0, disk.len(), ExtentKind::Data)], &img2, &small_opts());
     assert_eq!(restore_into(&img2, disk.len(), 0, false), disk);
 }
+
+#[test]
+fn read_disk_range_matches_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("a.cimg");
+    let (disk, extents) = mixed_disk();
+    make(&disk, extents, &img, &small_opts());
+    let image = Image::open(&img).unwrap();
+    let mut r = Rng(5);
+    let mut ranges = vec![(0usize, 4096usize), (16 * MIB - 512, 512), (4 * MIB - 100, 300), (0, 16 * MIB)];
+    for _ in 0..40 {
+        let off = (r.next() % (16 * MIB as u64)) as usize;
+        let len = 1 + (r.next() % (300 * 1024)) as usize;
+        ranges.push((off, len.min(16 * MIB - off)));
+    }
+    for (off, len) in ranges {
+        let got = image.read_disk_range(off as u64, len).unwrap();
+        let mut want = disk[off..off + len].to_vec();
+        // Unallocated 6..8M reads as zeros.
+        for (i, b) in want.iter_mut().enumerate() {
+            let at = off + i;
+            if (6 * MIB..8 * MIB).contains(&at) {
+                *b = 0;
+            }
+        }
+        assert!(got == want, "range {off}+{len} differs");
+    }
+    assert!(image.read_disk_range(16 * MIB as u64 - 1, 2).is_err());
+}

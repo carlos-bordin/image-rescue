@@ -1,0 +1,10 @@
+target/
+*.cimg
+*.iso
+*.restored
+*.raw
+# Proprietary reference material, large; owner keeps these locally in docs/
+docs/MacriumRescue.iso
+docs/v8.0.6353_reflect_setup_free_x64.exe
+# REA session export (contains local paths)
+docs/research/evidence/

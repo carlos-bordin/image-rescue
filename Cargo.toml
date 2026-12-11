@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = ["crates/imgcore", "crates/cimg", "crates/wincore"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "UNLICENSED"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+

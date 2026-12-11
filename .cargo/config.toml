@@ -1,0 +1,3 @@
+# Static CRT: no vcredist / .NET needed on target machines or in WinPE.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

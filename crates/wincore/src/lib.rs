@@ -1,0 +1,10 @@
+//! Windows-specific layer: physical disks, volumes, NTFS queries, snapshots.
+#![cfg(windows)]
+
+pub mod analyze;
+pub mod disk;
+pub mod handle;
+pub mod ntfs;
+pub mod volume;
+pub mod vss;
+

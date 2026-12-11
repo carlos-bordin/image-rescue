@@ -1,0 +1,127 @@
+# Image Cloning Software - Design Agreement (v1)
+
+Status: CONFIRMED by the user on 2026-12-11 after a grilling session.
+This file is the source of truth. Findings from research (ADK, REA of Macrium) are appended in `docs/research/`.
+
+## 1. Goal
+
+A portable disk-imaging tool, similar in workflow to Macrium Reflect, that:
+1. Images the whole current disk into a single compact image file, using sector/cluster-aware trimming and dedup, keeping everything needed to rebuild the disk.
+2. Produces a rescue ISO (written to a pendrive with Rufus) that boots WinPE and restores an image onto another disk.
+
+## 2. Platform and stack
+
+- Language: Rust, native, static CRT. No .NET, no vcredist. One portable `.exe`.
+- GUI: plain Win32, shared between the Windows app and the WinPE restore tool. CLI also provided.
+- App runs on Windows 10 or later, x64 only. Needs admin. Reads the live system through a VSS snapshot.
+- Rescue environment: WinPE x64 only (no x86 WinPE), built from the Windows ADK. ADK version to be chosen after the Secure Boot signing check (see section 9).
+- Dev/test: Hyper-V Gen1 (BIOS) and Gen2 (UEFI + Secure Boot) VMs, plus real machines: Lenovo M920s and Dell OptiPlex 7020.
+
+## 3. Image format (own format, versioned)
+
+- Whole physical disk: partition table, EFI, MSR, Windows, recovery, layout of unallocated gaps.
+- Only used clusters stored. NTFS `$Bitmap` (and FAT/exFAT allocation tables) decide what is used. Free clusters skipped.
+- `pagefile.sys` and `hiberfil.sys` contents skipped; hibernation resume header cleared on restore so the machine boots fresh.
+- Unknown/unsupported filesystems: raw sector copy.
+- Content-defined chunk dedup + max-ratio compression. Codec (zstd long-window vs LZMA2) chosen by benchmarking a real image of the user's disk. Memory budget adaptive, up to about half of free RAM.
+- Integrity: BLAKE3 per chunk plus a whole-image hash. Image is read back and verified automatically after writing.
+- Always a single file. Never split. No encryption in v1.
+- Optional export: WIM of the Windows partition only (file level, for DISM use).
+- Format carries a version number so it can evolve.
+- Default preset is max ratio; a faster "balanced" preset exists. Time cost accepted (estimate 1-2 h for 150 GB on 6 cores).
+
+Supported disks: MBR and GPT; 512-byte and 4K logical sectors; NTFS/FAT16/FAT32/exFAT with smart handling; other filesystems raw.
+Detected and refused: dynamic disks, software RAID, Storage Spaces, Intel RST RAID volumes.
+BitLocker: volumes must be unlocked; image holds the decrypted view; restored volume is unencrypted with a warning first; locked volumes refused.
+
+## 4. Rescue media
+
+- Output is an ISO only. The user writes it to a USB stick with Rufus (defaults: MBR, BIOS+UEFI, FAT32). The tool has no USB writer in v1.
+- WinPE x64, boots on legacy BIOS and UEFI, compatible with Secure Boot (Microsoft-signed boot manager, unmodified).
+- `drivers\` folder on the stick loaded at boot with `drvload`. The ISO can be rebuilt with extra drivers for a specific machine. Boot diagnostics log saved.
+- Stick holds only WinPE. 16 GB and 64 GB sticks behave identically.
+- Images live on a separate USB-attached HDD/M.2 drive. Restore needs two USB ports. The restore tool discovers image drives itself.
+
+## 5. Restore rules
+
+- Image drive filesystem: NTFS or exFAT. FAT32 refused up front (file size limit).
+- Target size rule: accept any target that fits the source partition layout (end of last partition plus backup GPT area). A few MB smaller than the source disk is fine if the layout fits. No shrinking in v1; anything that does not fit is refused.
+- Larger target: extra space left unallocated by default. Option "Grow C:" moves the recovery partition to the new end and extends C: (WinRE re-registration risk to be verified). Backup GPT always rewritten at the new last sector.
+- Refused: logical sector size mismatch (512 vs 4K).
+- GPT<->MBR conversion when target firmware mode requires it, with a warning that BIOS mode drops Secure Boot.
+- After restore: automatic boot repair; optional offline driver injection from a user driver folder via DISM.
+- Pure exact clone: no sysprep, no rename, no identity changes. Activation is the user's responsibility.
+- Pre-restore warning if the image's Windows build may not run on the target hardware (e.g. Windows 11 on OptiPlex 7020, Haswell, no TPM 2.0).
+
+### Safety
+- Boot stick and image drive shown greyed out / locked, not selectable.
+- Disks show model, size, serial. No typed-serial confirmation.
+- Confirmation = summary screen of what will be overwritten + explicit click.
+- Full integrity pre-check of the image before touching the target.
+- Never wipe automatically. Restore log written to the image drive.
+
+## 6. Secure Boot strategy
+
+1. Same-mode restore copies the EFI partition byte-for-byte. Boot binaries are never edited, patched or re-signed.
+2. When boot files must be rebuilt, use `bcdboot` from the restored Windows' own signed files, and write the fallback `\EFI\BOOT\BOOTX64.EFI` from the same source. Firmware NVRAM entries live in the motherboard, not on disk.
+3. Verify Authenticode signatures and hashes of boot files after restore.
+4. Pre-restore check (UEFI-booted WinPE): read the target firmware Secure Boot `db`/`dbx`, compare with the signer of the image's `bootmgfw.efi` (2011 vs 2023 CA), warn but do not block.
+5. GPT->MBR conversion drops Secure Boot; warn before converting.
+6. Rescue ISO uses an unmodified Microsoft-signed boot manager; test with Secure Boot on (Gen2 VM, real machines). Possibly ship a 2023-CA-signed variant.
+
+## 7. Out of scope for v1
+
+Incremental/differential images, scheduling/retention, browsing an image or extracting single files, mounting as a drive letter, disk-to-disk clone without an image file, restoring to a disk too small for the layout (shrinking), Linux rescue fallback, encryption, x86/32-bit WinPE or 32-bit app.
+
+## 8. Test hardware and facts
+
+- Dev PC: i5-8500, 6 cores, 15.8 GB RAM, one 238 GB NVMe (GPT/UEFI): EFI 0.2 GB, MSR, C: 237 GB (149 GB used), Recovery 0.9 GB. Windows 11 build 26300. Hyper-V present.
+- Targets: Lenovo M920s (8th gen, UEFI), Dell OptiPlex 7020 (Haswell; Win11 unsupported). Both in UEFI/GPT mode.
+- Reference material: `docs/v8.0.6353_reflect_setup_free_x64.exe`, `docs/MacriumRescue.iso`. Rufus 4.15 is in the user's Downloads.
+- Toolchain (installed 2026-12-11 with user approval): Rust stable 1.100.1 (x86_64-pc-windows-msvc), Visual Studio 2022 Build Tools 17.14 (MSVC 14.44, Windows SDK 10.0.26100). Static CRT confirmed: test binary has no vcruntime/ucrt/msvcp imports.
+- Workspace: `Cargo.toml` at repo root, `crates/imgcore` (library: format, engine) and `crates/cimg` (CLI). `.cargo/config.toml` forces `+crt-static`.
+- Not installed yet: Windows ADK 10.1.26100.x + WinPE add-on (winget's package is 10.1.28000.x; see section 9), Hyper-V VM setup.
+
+## 9. Fact-checks and open decisions
+
+Resolved (see `docs/research/01-adk-and-secure-boot.md`):
+- ADK: use the Windows 11 ADK 10.1.26100.x + WinPE add-on, x64 only. `MakeWinPEMedia /bootex` (ADK 10.1.26100.2454 or later) builds 2023-signed media; the default is 2011-signed. The builder emits both variants. x86 WinPE exists only in the Windows 10 2004 add-on, so it is out (matches the x64-only decision).
+
+Decided 2026-12-11 (user):
+- **Rescue source: multiple.** ADK WinPE stays the default, and the builder also accepts other, newer bootable Windows images as a source (the build PC's local WinRE, and any compatible newer Windows boot image the user supplies). Source and its boot-manager signer are reported in the build summary. Exact list of supported sources is refined at ISO-builder time.
+- **Offline driver injection approved:** `dism /Add-Driver` at ISO build time for per-machine profiles, in addition to `drvload` from the stick's `drivers\` folder.
+- **Rust install approved** (winget). Visual Studio Build Tools and the ADK still need a separate go-ahead each.
+
+Still open:
+- Whether moving the recovery partition requires WinRE re-registration (test in a VM).
+- Real-hardware behavior of the 2023-signed media on the OptiPlex 7020 firmware.
+
+## 9b. Research-driven refinements (2026-12-11)
+
+**Signed off by the user 2026-12-11 (extends confirmed scope):**
+- Rescue drivers: offline `dism /Add-Driver` at ISO build time for per-machine hardware profiles, in addition to `drvload` from the stick's `drivers\` folder. (Macrium uses offline DISM and no drvload.)
+- Rescue source: ADK WinPE (default) plus other newer bootable Windows sources such as local WinRE. See section 9.
+
+**Implementation details (no sign-off needed):**
+- Rescue shell launched through `winpeshl.ini`.
+- ISO built with `oscdimg` from the user's installed ADK; ADK bits are not redistributed.
+- Used-cluster map: `FSCTL_GET_VOLUME_BITMAP` on the VSS snapshot; `FSCTL_GET_RETRIEVAL_POINTERS` for pagefile/hiberfil/swapfile extents.
+
+**Hypothesis to test, not a result:** Macrium's best compression looks deflate-class (zlib linked, no other codec strings), so our zstd/LZMA2 + dedup may compress better. The codec benchmark decides.
+
+**Possible later candidate:** auto-harvest the build PC's Wi-Fi/USB/storage drivers by PCI ID into the media (Macrium does this).
+
+**Outstanding for "similar to Macrium":** static analysis covered architecture, engine and builder only. The UI and workflow model still needs a runtime pass (install Reflect in a Hyper-V VM, document screens and flows). Schedule it before the GUI phase; it does not block engine work.
+
+## 10. Reverse-engineering policy (Macrium Reflect)
+
+Clean-room. Document behavior and architecture only. Static analysis first (installer and rescue ISO) with REA; runtime tracing only inside a VM. Do not copy decompiled code, do not read/write `.mrimg`, do not touch licensing. Personal/internal tool.
+
+## 10b. Status (2026-12-11)
+
+Done: `docs/FORMAT.md` v1.0 spec; `imgcore` (writer with parallel zstd packs + CDC dedup + zero-run detection, reader, 3-level verify, uncached verify, salvage, pack-ordered restore); `cimg` CLI on plain files; 11 passing tests; end-to-end 2 GiB real-data roundtrip SHA-256 identical (balanced: 2.84x, 97 MB/s). Release binary has no dynamic CRT. Presets: fast L3, balanced L9, max L17 (default), ultra L19 (see research/04).
+Next: Windows layer (elevated): raw disk source/sink, VSS snapshot, NTFS bitmap + pagefile/hiberfil extents, partition table analysis (needs admin session); then restore layout engine (GPT/MBR, larger disk, boot repair); ISO builder; GUI. Macrium runtime pass in VM before GUI.
+
+## 11. Build order
+
+Image engine -> restore engine -> ISO builder -> GUI. Implementation must run from an elevated session.

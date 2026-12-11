@@ -1,0 +1,84 @@
+use crate::error::{Error, Result};
+use crate::format::Codec;
+
+/// Compression settings for a pack. Defaults aim at maximum ratio; the benchmark
+/// phase decides the final numbers.
+#[derive(Clone, Debug)]
+pub struct Compression {
+    pub level: i32,
+    /// zstd window log (<= 27 so every decoder accepts it without opt-in).
+    pub window_log: u32,
+    pub long_distance: bool,
+}
+
+impl Compression {
+    /// Slowest, smallest (benchmark #1: ~13 MB/s on 6 cores, 3.16x on Windows files).
+    pub fn ultra() -> Self {
+        Compression {
+            level: 19,
+            window_log: 27,
+            long_distance: true,
+        }
+    }
+    /// Default: ~19 MB/s on 6 cores, 3.04x on Windows files.
+    pub fn max() -> Self {
+        Compression {
+            level: 17,
+            window_log: 27,
+            long_distance: true,
+        }
+    }
+    /// ~111 MB/s on 6 cores, 2.82x.
+    pub fn balanced() -> Self {
+        Compression {
+            level: 9,
+            window_log: 25,
+            long_distance: true,
+        }
+    }
+    /// For tests and tiny inputs.
+    pub fn fast() -> Self {
+        Compression {
+            level: 1,
+            window_log: 20,
+            long_distance: false,
+        }
+    }
+}
+
+/// Compresses one pack. Falls back to stored when compression does not help.
+pub fn compress(data: &[u8], c: &Compression) -> Result<(Codec, Vec<u8>)> {
+    use zstd::zstd_safe::CParameter;
+    let mut z = zstd::bulk::Compressor::new(c.level)?;
+    z.set_parameter(CParameter::WindowLog(c.window_log))?;
+    if c.long_distance {
+        z.set_parameter(CParameter::EnableLongDistanceMatching(true))?;
+    }
+    let out = z.compress(data)?;
+    if out.len() >= data.len() {
+        Ok((Codec::Stored, data.to_vec()))
+    } else {
+        Ok((Codec::Zstd, out))
+    }
+}
+
+pub fn decompress(codec: Codec, data: &[u8], uncompressed_len: usize) -> Result<Vec<u8>> {
+    match codec {
+        Codec::Stored => {
+            if data.len() != uncompressed_len {
+                return Err(Error::Corrupt("stored pack has the wrong length".into()));
+            }
+            Ok(data.to_vec())
+        }
+        Codec::Zstd => {
+            let mut d = zstd::bulk::Decompressor::new()?;
+            let out = d
+                .decompress(data, uncompressed_len)
+                .map_err(|e| Error::Corrupt(format!("zstd decompression failed: {e}")))?;
+            if out.len() != uncompressed_len {
+                return Err(Error::Corrupt("pack decompressed to the wrong length".into()));
+            }
+            Ok(out)
+        }
+    }
+}

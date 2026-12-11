@@ -12,7 +12,7 @@ pub enum Style {
     Raw,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Partition {
     pub number: u32,
     pub offset: u64,
@@ -24,7 +24,7 @@ pub struct Partition {
     pub name: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiskInfo {
     pub number: u32,
     pub size: u64,
@@ -86,7 +86,11 @@ fn u32le(b: &[u8], o: usize) -> u32 {
 pub fn query_disk(n: u32) -> io::Result<DiskInfo> {
     // The IOCTLs below are defined with FILE_READ_ACCESS; no data is read.
     let h = open(&disk_path(n), GENERIC_READ, 0)?;
+    query_handle(&h, n)
+}
 
+/// Queries an already open disk handle (used to re-check identity on the write handle).
+pub fn query_handle(h: &Handle, n: u32) -> io::Result<DiskInfo> {
     let mut len = [0u8; 8];
     ioctl(&h, IOCTL_DISK_GET_LENGTH_INFO, &[], &mut len)?;
     let size = u64::from_le_bytes(len);

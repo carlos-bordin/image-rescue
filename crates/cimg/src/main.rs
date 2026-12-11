@@ -261,6 +261,12 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             let img_path = PathBuf::from(pos[0]);
             let img = Image::open(&img_path)?;
             let n: u32 = pos[1].parse().map_err(|_| "disk number expected")?;
+            let go = flag(rest, "--yes");
+            // Verify first so check -> lock -> write happen back to back (disk numbers get reused).
+            if go && !flag(rest, "--skip-verify") {
+                let mut p = progress_printer("pre-check");
+                img.verify(VerifyLevel::Full, true, &mut p)?;
+            }
             let opts = wincore::target::CheckOptions {
                 allow_physical: flag(rest, "--allow-physical"),
                 allow_larger: flag(rest, "--allow-larger"),
@@ -298,33 +304,55 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 return Err("target refused, nothing was written".into());
             }
-            if !flag(rest, "--yes") {
+            if !go {
                 println!("EVERYTHING ON DISK {n} WILL BE OVERWRITTEN. Re-run with --yes to restore.");
                 return Ok(());
             }
-            if !flag(rest, "--skip-verify") {
-                let mut p = progress_printer("pre-check");
-                img.verify(VerifyLevel::Full, true, &mut p)?;
-            }
-            let dev = wincore::target::DiskTarget::open(&check)?;
-            let mut sink = imgcore::AlignedSink::new(dev, 8 << 20);
-            let mut p = progress_printer("restore");
-            let t0 = Instant::now();
-            let r = img.restore(
-                &mut sink,
-                &RestoreOptions {
-                    zero_unallocated: flag(rest, "--zero-unallocated"),
-                },
-                &mut p,
+            // Restore log next to the image (DESIGN.md section 5).
+            let log_path = PathBuf::from(format!("{}.restore.log", img_path.display()));
+            let mut log = std::fs::OpenOptions::new().create(true).append(true).open(&log_path)?;
+            let unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|t| t.as_secs())
+                .unwrap_or(0);
+            use std::io::Write as _;
+            writeln!(
+                log,
+                "[{unix}] restore {} -> disk {} ({} {} serial '{}', {} B, bus {}), args {:?}",
+                img_path.display(), d.number, d.vendor, d.model, d.serial, d.size, d.bus_name(), rest
             )?;
-            sink.into_device().close();
-            println!(
-                "restored {} data + {} zeros to disk {n} in {}",
-                fmt_bytes(r.data_bytes),
-                fmt_bytes(r.zero_bytes),
-                fmt_dur(t0.elapsed().as_secs_f64())
-            );
-            Ok(())
+            let t0 = Instant::now();
+            let result = (|| -> Result<imgcore::RestoreReport, Box<dyn std::error::Error>> {
+                let dev = wincore::target::DiskTarget::open(&check)?;
+                let mut sink = imgcore::AlignedSink::new(dev, 8 << 20);
+                let mut p = progress_printer("restore");
+                let r = img.restore(
+                    &mut sink,
+                    &RestoreOptions {
+                        zero_unallocated: flag(rest, "--zero-unallocated"),
+                    },
+                    &mut p,
+                )?;
+                sink.into_device().close();
+                Ok(r)
+            })();
+            match result {
+                Ok(r) => {
+                    let msg = format!(
+                        "restored {} data + {} zeros to disk {n} in {}",
+                        fmt_bytes(r.data_bytes),
+                        fmt_bytes(r.zero_bytes),
+                        fmt_dur(t0.elapsed().as_secs_f64())
+                    );
+                    writeln!(log, "[{unix}] OK: {msg}")?;
+                    println!("{msg}");
+                    Ok(())
+                }
+                Err(e) => {
+                    let _ = writeln!(log, "[{unix}] FAILED: {e}");
+                    Err(e)
+                }
+            }
         }
         "disks" => {
             if let Err(e) = wincore::disk::query_disk(0) {

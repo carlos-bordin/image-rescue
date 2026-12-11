@@ -4,7 +4,7 @@
 //! disk (refuse if any lock fails, never force) -> write -> flush -> IOCTL_DISK_UPDATE_PROPERTIES
 //! -> only then release the volume locks (else a volume could remount on the stale layout).
 
-use crate::disk::{disk_path, query_disk, DiskInfo};
+use crate::disk::{disk_path, query_disk, query_handle, DiskInfo};
 use crate::handle::*;
 use crate::volume::{all_volumes, volume_extents};
 use imgcore::SectorDevice;
@@ -172,11 +172,27 @@ pub fn check_target(
 
 /// A locked, writable physical disk. Implements `SectorDevice` for `imgcore::AlignedSink`.
 pub struct DiskTarget {
-    // Field order matters only for Drop; `close` sequences the shutdown explicitly.
+    // Drop closes `dev` before releasing `locks`.
     dev: Option<Handle>,
     locks: Vec<Handle>,
     size: u64,
     sector: usize,
+    flushed: bool,
+}
+
+impl Drop for DiskTarget {
+    /// On an aborted restore, still flush and re-read the layout before the locks go,
+    /// so half-written old volumes do not remount on the stale layout.
+    fn drop(&mut self) {
+        if let Some(h) = self.dev.take() {
+            if !self.flushed {
+                unsafe { FlushFileBuffers(h.0) };
+                let _ = ioctl(&h, IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut []);
+                eprintln!("warning: restore did not finish; the target disk is now inconsistent");
+            }
+        }
+        self.locks.clear();
+    }
 }
 
 impl DiskTarget {
@@ -187,6 +203,10 @@ impl DiskTarget {
             return Err(io_err("target check has refusals".into()));
         }
         let n = check.disk.number;
+        // Disk numbers are reused: make sure #n is still the disk that was checked.
+        if volumes_on_disk(n) != check.volumes {
+            return Err(io_err(format!("the volumes on disk {n} changed since the check; nothing was written")));
+        }
         let mut locks = Vec::new();
         for v in &check.volumes {
             let p = v.trim_end_matches('\\');
@@ -199,18 +219,25 @@ impl DiskTarget {
             locks.push(h);
         }
         let dev = open(&disk_path(n), GENERIC_READ | GENERIC_WRITE, FLAG_NO_BUFFERING | FLAG_WRITE_THROUGH)?;
+        // Re-query identity and layout on the very handle we will write through.
+        let now = query_handle(&dev, n)?;
+        if now != check.disk {
+            return Err(io_err(format!(
+                "disk {n} is not the disk that was checked (identity or layout changed); nothing was written"
+            )));
+        }
         Ok(DiskTarget {
             dev: Some(dev),
             locks,
             size: check.disk.size,
             sector: check.disk.sector_size as usize,
+            flushed: false,
         })
     }
 
     /// Closes the disk handle, then releases the volume locks (after `flush`).
-    pub fn close(mut self) {
-        self.dev.take();
-        self.locks.clear();
+    pub fn close(self) {
+        drop(self);
     }
 
     fn h(&self) -> io::Result<&Handle> {
@@ -246,6 +273,7 @@ impl SectorDevice for DiskTarget {
             return Err(last_error());
         }
         ioctl(h, IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut [])?;
+        self.flushed = true;
         Ok(())
     }
 }

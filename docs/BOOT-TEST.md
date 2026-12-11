@@ -10,7 +10,7 @@ Needs: elevated PowerShell, Hyper-V enabled, free space of about used-data (imag
 used-data again (VHDX). Copy `target\release\cimg.exe` (static, no runtime needed).
 
 1. BitLocker must be off: `manage-bde -status C:` shows "Fully Decrypted" (the backup refuses otherwise).
-2. `.\cimg.exe disks`: note the system disk number `S`, its exact size in bytes and sector size.
+2. `.\cimg.exe disks`: note the system disk number `S` and its sector size; exact size in bytes: `(Get-Disk S).Size`.
 3. Backup (image on another drive if possible):
    `.\cimg.exe backup S D:\sys.cimg --preset balanced`. It ends with "verified: full check passed".
 4. Target VHDX with the same size (New-VHD needs a multiple of 1 MiB; if the disk size is not,

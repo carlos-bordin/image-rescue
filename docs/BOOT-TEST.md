@@ -40,7 +40,7 @@ Report back: does it reach the login screen? Any boot repair / chkdsk on first b
 `D:\sys.cimg.restore.log`, the outputs of steps 3 and 6, and the source disk layout from step 2.
 Cleanup: `Remove-VM cimg-boot -Force`, delete `restore.vhdx` and `sys.cimg`.
 
-## Optional: grow C: (needs a cimg.exe from the commit that added `--grow` or later)
+## Optional: grow C: (needs a cimg.exe from commit `880bd32` or later)
 
 Same as above, but make the VHDX in step 4 at least 20 GB larger than the source disk and in
 step 6 add `--grow <number of the C: partition>` (the dry run in step 5 lists the partitions; on a

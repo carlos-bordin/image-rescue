@@ -1,0 +1,39 @@
+# Collects what the test machine needs into one small folder (a handful of files instead of
+# the whole source tree with its 700+ MB build folder):
+#   dist\ImageRescue-<commit>\  ImageRescue.exe, cimg.exe, BOOT-TEST.md, VERSION.txt, rescue ISOs (if built)
+# Copies the release build as is; nothing is rebuilt or changed.
+# Usage (from the repo): powershell -ExecutionPolicy Bypass -File tools\make-kit.ps1 [-IsoDir <folder with ImageRescue-*.iso>]
+param([string]$IsoDir = "")
+
+$ErrorActionPreference = 'Stop'
+$repo = Split-Path -Parent $PSScriptRoot
+$rel = Join-Path $repo 'target\release'
+foreach ($f in 'ImageRescue.exe', 'cimg.exe') {
+    if (-not (Test-Path (Join-Path $rel $f))) { throw "$f not found in $rel. Build first: cargo build --release" }
+}
+$commit = (git -C $repo rev-parse --short HEAD).Trim()
+$dirty = if (git -C $repo status --porcelain -- crates Cargo.toml Cargo.lock) { '-modified' } else { '' }
+$kit = Join-Path $repo "dist\ImageRescue-$commit$dirty"
+if (Test-Path $kit) { Remove-Item $kit -Recurse -Force }
+New-Item -ItemType Directory -Force $kit | Out-Null
+
+Copy-Item (Join-Path $rel 'ImageRescue.exe'), (Join-Path $rel 'cimg.exe') $kit
+Copy-Item (Join-Path $repo 'docs\BOOT-TEST.md') $kit
+if ($IsoDir) {
+    Get-ChildItem $IsoDir -Filter 'ImageRescue-*.iso' | Copy-Item -Destination $kit
+}
+$exe = Get-Item (Join-Path $kit 'ImageRescue.exe')
+@"
+Image Rescue test kit
+commit:  $commit$dirty
+built:   $($exe.LastWriteTime.ToString('yyyy-MM-dd HH:mm'))
+sha256 ImageRescue.exe: $((Get-FileHash $exe.FullName).Hash)
+
+Start: double-click ImageRescue.exe (accept the administrator prompt).
+Rescue USB: write ImageRescue-2011.iso with Rufus (ISO Image mode), or make one with "Create rescue ISO...".
+Test steps: BOOT-TEST.md
+"@ | Set-Content -Encoding utf8 (Join-Path $kit 'VERSION.txt')
+
+$files = Get-ChildItem $kit
+"kit: $kit"
+$files | ForEach-Object { "  {0,-24} {1,8:N1} MB" -f $_.Name, ($_.Length / 1MB) }

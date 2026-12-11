@@ -1,0 +1,647 @@
+//! Image Rescue GUI: disk list, backup, verify, restore (with confirmation), test virtual disks.
+//! All disk work goes through `wincore::jobs` (same safety sequence as the CLI).
+#![windows_subsystem = "windows"]
+
+mod dialogs;
+mod w;
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use w::*;
+use wincore::disk::DiskInfo;
+use wincore::jobs::{fmt_bytes, fmt_dur, JobUi, Stage};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::{COLOR_BTNFACE, HBRUSH, HFONT};
+use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED};
+use windows_sys::Win32::UI::Controls::{NMHDR, InitCommonControlsEx, ICC_LISTVIEW_CLASSES, ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, PBM_SETPOS};
+use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+pub const APP_TITLE: &str = "Image Rescue";
+
+const ID_LIST: i32 = 100;
+const ID_REFRESH: i32 = 101;
+const ID_BACKUP: i32 = 102;
+const ID_VERIFY: i32 = 103;
+const ID_RESTORE: i32 = 104;
+const ID_NEWVHD: i32 = 105;
+const ID_DETACH: i32 = 106;
+const ID_CANCEL: i32 = 107;
+const ID_PRESET: i32 = 108;
+
+const WM_JOB_PROGRESS: u32 = WM_APP + 1;
+const WM_JOB_MESSAGE: u32 = WM_APP + 2;
+const WM_JOB_DONE: u32 = WM_APP + 3;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JobKind {
+    Backup,
+    Verify,
+    Restore,
+}
+
+struct DiskRow {
+    info: DiskInfo,
+    status: String,
+}
+
+struct Ctl {
+    title: HWND,
+    list: HWND,
+    refresh: HWND,
+    backup: HWND,
+    verify: HWND,
+    restore: HWND,
+    newvhd: HWND,
+    detach: HWND,
+    preset_label: HWND,
+    preset: HWND,
+    bar: HWND,
+    cancel: HWND,
+    status: HWND,
+    log: HWND,
+}
+
+struct Running {
+    kind: JobKind,
+    cancel: Arc<AtomicBool>,
+    stage: Option<Stage>,
+    stage_start: Instant,
+    close_after: bool,
+}
+
+struct App {
+    hwnd: HWND,
+    c: Ctl,
+    disks: Vec<DiskRow>,
+    job: Option<Running>,
+    scale: f32,
+    font: HFONT,
+    mono: HFONT,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` on the app state if it is not already borrowed (re-entrancy from modal loops).
+fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|a| a.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
+}
+
+pub fn log_line(text: &str) {
+    with_app(|a| append_line(a.c.log, text));
+}
+
+// ---------------------------------------------------------------- job bridge
+
+/// JobUi implementation that posts to the main window (called on the worker thread).
+struct GuiUi {
+    hwnd: isize,
+    cancel: Arc<AtomicBool>,
+    last: Mutex<(Option<Stage>, Instant)>,
+}
+
+impl JobUi for GuiUi {
+    fn progress(&self, stage: Stage, done: u64, total: u64) {
+        {
+            let mut l = self.last.lock().unwrap();
+            if l.0 == Some(stage) && l.1.elapsed().as_millis() < 150 && done != total {
+                return;
+            }
+            *l = (Some(stage), Instant::now());
+        }
+        let b = Box::new((stage, done, total));
+        unsafe { PostMessageW(self.hwnd as HWND, WM_JOB_PROGRESS, 0, Box::into_raw(b) as isize) };
+    }
+    fn message(&self, text: &str) {
+        let b = Box::new(text.to_string());
+        unsafe { PostMessageW(self.hwnd as HWND, WM_JOB_MESSAGE, 0, Box::into_raw(b) as isize) };
+    }
+    fn cancel_flag(&self) -> Arc<AtomicBool> {
+        self.cancel.clone()
+    }
+}
+
+type JobFn = Box<dyn FnOnce(&GuiUi) -> Result<String, String> + Send>;
+
+fn start_job(kind: JobKind, what: &str, f: JobFn) {
+    let Some((hwnd, cancel)) = with_app(|a| {
+        if a.job.is_some() {
+            return None;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        a.job = Some(Running { kind, cancel: cancel.clone(), stage: None, stage_start: Instant::now(), close_after: false });
+        append_line(a.c.log, "");
+        append_line(a.c.log, &format!("=== {what}"));
+        set_text(a.c.status, what);
+        send(a.c.bar, PBM_SETPOS, 0, 0);
+        Some((a.hwnd as isize, cancel))
+    })
+    .flatten() else {
+        return;
+    };
+    update_buttons();
+    std::thread::spawn(move || {
+        unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
+        let ui = GuiUi { hwnd, cancel, last: Mutex::new((None, Instant::now())) };
+        let r = f(&ui);
+        unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+        let b = Box::new((kind, r));
+        unsafe { PostMessageW(hwnd as HWND, WM_JOB_DONE, 0, Box::into_raw(b) as isize) };
+    });
+}
+
+fn on_progress(stage: Stage, done: u64, total: u64) {
+    with_app(|a| {
+        let Some(j) = &mut a.job else { return };
+        if j.stage != Some(stage) {
+            j.stage = Some(stage);
+            j.stage_start = Instant::now();
+        }
+        let pos = if total > 0 { (done as u128 * 1000 / total as u128) as usize } else { 0 };
+        send(a.c.bar, PBM_SETPOS, pos, 0);
+        let el = j.stage_start.elapsed().as_secs_f64().max(0.001);
+        let text = match stage {
+            Stage::Plan => "Planning (taking a VSS snapshot, reading the NTFS bitmaps)...".to_string(),
+            Stage::Grow => "Extending the partition...".to_string(),
+            _ => {
+                let rate = done as f64 / el;
+                let eta = if done > 0 && total > done { fmt_dur((total - done) as f64 / rate) } else { "calculating...".into() };
+                format!(
+                    "{}: {:.1}%   {} of {}   {}/s   elapsed {}   remaining {}",
+                    match stage {
+                        Stage::Backup => "Backing up",
+                        Stage::Verify => "Verifying",
+                        _ => "Restoring",
+                    },
+                    done as f64 * 100.0 / total.max(1) as f64,
+                    fmt_bytes(done),
+                    fmt_bytes(total),
+                    fmt_bytes(rate as u64),
+                    fmt_dur(el),
+                    eta
+                )
+            }
+        };
+        set_text(a.c.status, &text);
+    });
+}
+
+fn on_done(kind: JobKind, r: Result<String, String>) {
+    let (hwnd, close) = with_app(|a| {
+        let close = a.job.as_ref().map(|j| j.close_after).unwrap_or(false);
+        a.job = None;
+        send(a.c.bar, PBM_SETPOS, if r.is_ok() { 1000 } else { 0 }, 0);
+        match &r {
+            Ok(s) => {
+                append_line(a.c.log, &format!("DONE: {s}"));
+                set_text(a.c.status, &format!("Done: {}", s.lines().next().unwrap_or("")));
+            }
+            Err(e) => {
+                append_line(a.c.log, &format!("FAILED: {e}"));
+                set_text(a.c.status, &format!("Failed: {}", e.lines().next().unwrap_or("")));
+            }
+        }
+        (a.hwnd, close)
+    })
+    .unwrap_or((null_hwnd(), false));
+    update_buttons();
+    if close {
+        unsafe { DestroyWindow(hwnd) };
+        return;
+    }
+    if kind == JobKind::Restore {
+        refresh_disks();
+    }
+    match r {
+        Ok(s) => info(hwnd, &s),
+        Err(e) => error(hwnd, &e),
+    }
+}
+
+// ---------------------------------------------------------------- disks
+
+fn disk_status(d: &DiskInfo, protected: &std::collections::BTreeMap<u32, Vec<String>>) -> String {
+    if let Some(why) = protected.get(&d.number) {
+        return format!("Protected: holds the {}", why.join(", "));
+    }
+    if d.bus_type == wincore::target::BUS_FILE_BACKED_VIRTUAL {
+        "Virtual disk (VHD/VHDX): can be a restore target".into()
+    } else {
+        "Physical disk: backup only (restore to physical disks is disabled)".into()
+    }
+}
+
+fn refresh_disks() {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let (prot, _) = wincore::target::protected_disks(&exe);
+    let rows: Vec<DiskRow> = wincore::disk::list_disks()
+        .into_iter()
+        .map(|info| {
+            let status = disk_status(&info, &prot);
+            DiskRow { info, status }
+        })
+        .collect();
+    with_app(|a| {
+        lv_clear(a.c.list);
+        for r in &rows {
+            let d = &r.info;
+            let parts: Vec<String> = d.partitions.iter().map(|p| fmt_bytes(p.len)).collect();
+            lv_add(
+                a.c.list,
+                &[
+                    format!("{}", d.number),
+                    format!("{} {}", d.vendor, d.model).trim().to_string(),
+                    d.bus_name().to_string(),
+                    fmt_bytes(d.size),
+                    if d.partitions.is_empty() { format!("empty, {} B sectors", d.sector_size) } else { format!("{:?}, {} B sectors", d.style, d.sector_size) },
+                    if parts.is_empty() { "none".into() } else { format!("{}: {}", parts.len(), parts.join(", ")) },
+                    r.status.clone(),
+                ],
+            );
+        }
+        a.disks = rows;
+    });
+    update_buttons();
+}
+
+fn selected_disk() -> Option<DiskInfo> {
+    with_app(|a| lv_selected(a.c.list).and_then(|i| a.disks.get(i)).map(|r| r.info.clone())).flatten()
+}
+
+fn update_buttons() {
+    with_app(|a| {
+        let busy = a.job.is_some();
+        let sel = lv_selected(a.c.list).and_then(|i| a.disks.get(i));
+        let virt = sel.map(|r| r.status.starts_with("Virtual")).unwrap_or(false);
+        enable(a.c.refresh, !busy);
+        enable(a.c.backup, !busy && sel.is_some());
+        enable(a.c.verify, !busy);
+        enable(a.c.restore, !busy && virt);
+        enable(a.c.newvhd, !busy);
+        enable(a.c.detach, !busy);
+        enable(a.c.preset, !busy);
+        enable(a.c.cancel, busy);
+    });
+}
+
+// ---------------------------------------------------------------- actions
+
+const IMG_FILTER: &[(&str, &str)] = &[("Disk images (*.cimg)", "*.cimg"), ("All files", "*.*")];
+
+fn act_backup(hwnd: HWND) {
+    let Some(d) = selected_disk() else { return };
+    let preset = with_app(|a| combo_sel(a.c.preset)).unwrap_or(2);
+    let presets = [wincore::jobs::Preset::Fast, wincore::jobs::Preset::Balanced, wincore::jobs::Preset::Max, wincore::jobs::Preset::Ultra];
+    let names = ["Fast", "Balanced", "Maximum", "Ultra"];
+    let suggested = format!("disk{}-{}.cimg", d.number, date_stamp());
+    let Some(out) = file_dialog(hwnd, true, "Save the disk image as", IMG_FILTER, "cimg", &suggested) else { return };
+    let msg = format!(
+        "Back up disk {} ({} {}, {}) to\n{}\n\nCompression: {}. The disk is only read (a VSS snapshot is used for NTFS volumes). \
+         The image is verified afterwards.\n\nThe image file should not be on the disk being backed up if you plan to restore over that disk later.",
+        d.number, d.vendor, d.model, fmt_bytes(d.size), out.display(), names[preset.min(3)]
+    );
+    if !confirm(hwnd, &msg) {
+        return;
+    }
+    let p = presets[preset.min(3)];
+    let n = d.number;
+    start_job(
+        JobKind::Backup,
+        &format!("Back up disk {n} to {}", out.display()),
+        Box::new(move |ui| {
+            let r = wincore::jobs::backup(n, &out, &wincore::jobs::BackupOptions { preset: p, snapshot: true, verify: true }, ui)?;
+            Ok(format!(
+                "Backup finished and verified: {} of data stored in {} ({:.2}x) in {}.\n{}",
+                fmt_bytes(r.data_bytes),
+                fmt_bytes(r.file_bytes),
+                r.data_bytes as f64 / r.file_bytes.max(1) as f64,
+                fmt_dur(r.seconds),
+                out.display()
+            ))
+        }),
+    );
+}
+
+fn act_verify(hwnd: HWND) {
+    let Some(img) = file_dialog(hwnd, false, "Choose an image to verify", IMG_FILTER, "cimg", "") else { return };
+    start_job(
+        JobKind::Verify,
+        &format!("Verify {}", img.display()),
+        Box::new(move |ui| {
+            wincore::jobs::verify(&img, ui)?;
+            Ok(format!("The image is intact: {}", img.display()))
+        }),
+    );
+}
+
+fn act_restore(hwnd: HWND) {
+    let Some(d) = selected_disk() else { return };
+    let Some(img) = file_dialog(hwnd, false, "Choose the image to restore", IMG_FILTER, "cimg", "") else { return };
+    let Some((prep, verify_first)) = dialogs::confirm_restore(hwnd, &img, d.number) else {
+        log_line("restore cancelled at the confirmation screen; nothing was written");
+        return;
+    };
+    let n = d.number;
+    start_job(
+        JobKind::Restore,
+        &format!("Restore {} to disk {n}", img.display()),
+        Box::new(move |ui| {
+            let r = wincore::jobs::restore_to_disk(&prep, verify_first, false, ui)?;
+            let mut s = format!(
+                "Restore finished: {} written to disk {n} in {}.",
+                fmt_bytes(r.data_bytes + r.zero_bytes),
+                fmt_dur(r.seconds)
+            );
+            if let Some(g) = r.grow {
+                s.push_str(&format!("\nGrow: {g}"));
+            }
+            s.push_str(&format!("\nA log was written to {}.restore.log", prep.image_path.display()));
+            Ok(s)
+        }),
+    );
+}
+
+fn act_newvhd(hwnd: HWND) {
+    let Some(n) = dialogs::new_test_disk(hwnd) else { return };
+    refresh_disks();
+    with_app(|a| {
+        if let Some(i) = a.disks.iter().position(|r| r.info.number == n) {
+            let mut it: windows_sys::Win32::UI::Controls::LVITEMW = unsafe { std::mem::zeroed() };
+            it.stateMask = windows_sys::Win32::UI::Controls::LVIS_SELECTED | windows_sys::Win32::UI::Controls::LVIS_FOCUSED;
+            it.state = it.stateMask;
+            send(a.c.list, windows_sys::Win32::UI::Controls::LVM_SETITEMSTATE, i, &it as *const _ as isize);
+        }
+    });
+    update_buttons();
+}
+
+fn act_detach(hwnd: HWND) {
+    let Some(p) = file_dialog(hwnd, false, "Choose the test virtual disk to detach", &[("Virtual disks (*.vhdx)", "*.vhdx")], "vhdx", "") else { return };
+    match wincore::vhd::detach(&p) {
+        Ok(()) => {
+            log_line(&format!("detached {}", p.display()));
+            refresh_disks();
+            info(hwnd, &format!("Detached {}.\nIt can now be used by a Hyper-V virtual machine.", p.display()));
+        }
+        Err(e) => error(hwnd, &format!("Could not detach {}:\n{e}", p.display())),
+    }
+}
+
+fn act_cancel(hwnd: HWND) {
+    let kind = with_app(|a| a.job.as_ref().map(|j| j.kind)).flatten();
+    let Some(kind) = kind else { return };
+    if kind == JobKind::Verify {
+        info(hwnd, "Verification cannot be interrupted; it finishes on its own (it only reads).");
+        return;
+    }
+    let msg = if kind == JobKind::Restore {
+        "Cancel the restore?\n\nThe target disk will be left incomplete and unusable until it is restored again."
+    } else {
+        "Cancel the backup? The unfinished image file is deleted."
+    };
+    if confirm(hwnd, msg) {
+        with_app(|a| {
+            if let Some(j) = &a.job {
+                j.cancel.store(true, Ordering::Relaxed);
+                append_line(a.c.log, "cancelling...");
+            }
+        });
+    }
+}
+
+fn date_stamp() -> String {
+    let st = unsafe {
+        let mut t: windows_sys::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t);
+        t
+    };
+    format!("{:04}{:02}{:02}-{:02}{:02}", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute)
+}
+
+// ---------------------------------------------------------------- window
+
+fn layout(a: &App) {
+    let mut rc: RECT = unsafe { std::mem::zeroed() };
+    unsafe { GetClientRect(a.hwnd, &mut rc) };
+    let s = a.scale;
+    let px = |v: f32| (v * s) as i32;
+    let (w, h) = (rc.right, rc.bottom);
+    let m = px(10.0);
+    let bh = px(28.0);
+    place(a.c.title, m, m, w - 2 * m, px(20.0));
+    let list_top = m + px(24.0);
+    let list_h = ((h as f32) * 0.36) as i32;
+    place(a.c.list, m, list_top, w - 2 * m, list_h);
+    let mut y = list_top + list_h + px(8.0);
+    let mut x = m;
+    for (b, bw) in [(a.c.refresh, 80.0), (a.c.backup, 130.0), (a.c.verify, 110.0), (a.c.restore, 165.0), (a.c.newvhd, 150.0), (a.c.detach, 150.0)] {
+        place(b, x, y, px(bw), bh);
+        x += px(bw) + px(6.0);
+    }
+    let cw = px(110.0);
+    place(a.c.preset, w - m - cw, y + px(2.0), cw, px(200.0));
+    place(a.c.preset_label, w - m - cw - px(90.0), y + px(6.0), px(86.0), px(20.0));
+    y += bh + px(10.0);
+    let cbw = px(90.0);
+    place(a.c.bar, m, y, w - 3 * m - cbw, px(22.0));
+    place(a.c.cancel, w - m - cbw, y - px(3.0), cbw, bh);
+    y += px(28.0);
+    place(a.c.status, m, y, w - 2 * m, px(20.0));
+    y += px(24.0);
+    place(a.c.log, m, y, w - 2 * m, h - y - m);
+}
+
+fn create_controls(hwnd: HWND) {
+    let scale = dpi_scale(hwnd);
+    let font = ui_font(scale);
+    let mono = mono_font(scale);
+    let c = Ctl {
+        title: label(hwnd, "Disks on this computer (select one, then choose an action):"),
+        list: lv_create(hwnd, ID_LIST),
+        refresh: button(hwnd, "Refresh", ID_REFRESH),
+        backup: button(hwnd, "Back up disk...", ID_BACKUP),
+        verify: button(hwnd, "Verify image...", ID_VERIFY),
+        restore: button(hwnd, "Restore image to disk...", ID_RESTORE),
+        newvhd: button(hwnd, "New test virtual disk...", ID_NEWVHD),
+        detach: button(hwnd, "Detach test virtual disk...", ID_DETACH),
+        preset_label: label(hwnd, "Compression:"),
+        preset: combo(hwnd, ID_PRESET),
+        bar: progress_bar(hwnd),
+        cancel: button(hwnd, "Cancel", ID_CANCEL),
+        status: label(hwnd, "Ready."),
+        log: edit(hwnd, "", 0, true),
+    };
+    let px = |v: f32| (v * scale) as i32;
+    lv_columns(c.list, &[("Disk", px(45.0)), ("Model", px(190.0)), ("Bus", px(110.0)), ("Size", px(85.0)), ("Layout", px(130.0)), ("Partitions", px(230.0)), ("Status", px(420.0))]);
+    combo_set(c.preset, &["Fast".into(), "Balanced".into(), "Maximum".into(), "Ultra".into()], 2);
+    set_font_all(hwnd, font);
+    send(c.log, WM_SETFONT, mono as usize, 1);
+    append_line(c.log, "Image Rescue - development build. Restores are only allowed onto virtual disks (VHD/VHDX).");
+    APP.with(|a| *a.borrow_mut() = Some(App { hwnd, c, disks: Vec::new(), job: None, scale, font, mono }));
+    with_app(|a| layout(a));
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_CREATE => {
+            create_controls(hwnd);
+            PostMessageW(hwnd, WM_APP + 10, 0, 0);
+            0
+        }
+        m if m == WM_APP + 10 => {
+            refresh_disks();
+            0
+        }
+        WM_SIZE => {
+            with_app(|a| layout(a));
+            0
+        }
+        WM_GETMINMAXINFO => {
+            let mm = &mut *(lp as *mut MINMAXINFO);
+            mm.ptMinTrackSize = POINT { x: 900, y: 560 };
+            0
+        }
+        WM_DPICHANGED => {
+            let r = &*(lp as *const RECT);
+            SetWindowPos(hwnd, null_hwnd(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            with_app(|a| {
+                a.scale = dpi_scale(hwnd);
+                a.font = ui_font(a.scale);
+                a.mono = mono_font(a.scale);
+                set_font_all(hwnd, a.font);
+                send(a.c.log, WM_SETFONT, a.mono as usize, 1);
+                layout(a);
+            });
+            0
+        }
+        WM_NOTIFY => {
+            let nm = &*(lp as *const NMHDR);
+            if nm.idFrom == ID_LIST as usize {
+                update_buttons();
+            }
+            0
+        }
+        WM_COMMAND => {
+            let id = (wp & 0xFFFF) as i32;
+            match id {
+                ID_REFRESH => refresh_disks(),
+                ID_BACKUP => act_backup(hwnd),
+                ID_VERIFY => act_verify(hwnd),
+                ID_RESTORE => act_restore(hwnd),
+                ID_NEWVHD => act_newvhd(hwnd),
+                ID_DETACH => act_detach(hwnd),
+                ID_CANCEL => act_cancel(hwnd),
+                _ => {}
+            }
+            0
+        }
+        WM_JOB_PROGRESS | WM_JOB_MESSAGE | WM_JOB_DONE => {
+            // If the state is busy (a modal box is up), try again shortly instead of dropping it.
+            let busy = APP.with(|a| a.try_borrow_mut().is_err());
+            if busy {
+                PostMessageW(hwnd, msg, wp, lp);
+                return 0;
+            }
+            match msg {
+                WM_JOB_PROGRESS => {
+                    let b = Box::from_raw(lp as *mut (Stage, u64, u64));
+                    on_progress(b.0, b.1, b.2);
+                }
+                WM_JOB_MESSAGE => {
+                    let b = Box::from_raw(lp as *mut String);
+                    log_line(&b);
+                }
+                _ => {
+                    let b = Box::from_raw(lp as *mut (JobKind, Result<String, String>));
+                    on_done(b.0, b.1);
+                }
+            }
+            0
+        }
+        WM_CLOSE => {
+            let kind = with_app(|a| a.job.as_ref().map(|j| j.kind)).flatten();
+            match kind {
+                None => {
+                    DestroyWindow(hwnd);
+                }
+                Some(JobKind::Verify) => info(hwnd, "Please wait for the verification to finish."),
+                Some(k) => {
+                    let msg = if k == JobKind::Restore {
+                        "A restore is running. Stop it and close?\n\nThe target disk will be left incomplete."
+                    } else {
+                        "A backup is running. Stop it and close? The unfinished image is deleted."
+                    };
+                    if confirm(hwnd, msg) {
+                        with_app(|a| {
+                            if let Some(j) = &mut a.job {
+                                j.cancel.store(true, Ordering::Relaxed);
+                                j.close_after = true;
+                            }
+                        });
+                    }
+                }
+            }
+            0
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+fn main() {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let icc = INITCOMMONCONTROLSEX {
+            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES,
+        };
+        InitCommonControlsEx(&icc);
+        let class = wide("ImageRescueMain");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wndproc),
+            hInstance: hinstance(),
+            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+            hbrBackground: (COLOR_BTNFACE + 1) as usize as HBRUSH,
+            lpszClassName: class.as_ptr(),
+            ..std::mem::zeroed()
+        };
+        RegisterClassExW(&wc);
+        dialogs::register();
+        let title = wide(APP_TITLE);
+        let hwnd = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            1280,
+            800,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinstance(),
+            std::ptr::null(),
+        );
+        // Size for the monitor's DPI.
+        let s = dpi_scale(hwnd);
+        SetWindowPos(hwnd, null_hwnd(), 0, 0, (1180.0 * s) as i32, (760.0 * s) as i32, SWP_NOMOVE | SWP_NOZORDER);
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            if IsDialogMessageW(hwnd, &msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+    let _ = PathBuf::new();
+}

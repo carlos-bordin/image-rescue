@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/imgcore", "crates/cimg", "crates/wincore"]
+members = ["crates/imgcore", "crates/cimg", "crates/wincore", "crates/gui"]
 
 [workspace.package]
 version = "0.1.0"

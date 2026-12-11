@@ -120,6 +120,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gui"
+version = "0.1.0"
+dependencies = [
+ "imgcore",
+ "wincore",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "imgcore"
 version = "0.1.0"
 dependencies = [

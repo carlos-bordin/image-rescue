@@ -288,7 +288,13 @@ impl SectorDevice for DiskTarget {
 /// After a restore with free space behind it: extends the partition at `offset` on disk `n`
 /// (and its filesystem) to the maximum, using the Windows Storage cmdlets.
 /// Returns a one-line result; `Err` explains why it was skipped.
-pub fn extend_partition(n: u32, offset: u64) -> Result<String, String> {
+pub fn extend_partition(expected: &DiskInfo, offset: u64) -> Result<String, String> {
+    let n = expected.number;
+    // Same guard as the restore: the number must still name the checked (virtual) disk.
+    let now = query_disk(n).map_err(|e| format!("cannot re-check disk {n}: {e}"))?;
+    if now.size != expected.size || now.bus_type != expected.bus_type || now.model != expected.model || now.serial != expected.serial {
+        return Err(format!("disk {n} is no longer the restored disk; not extending"));
+    }
     let script = format!(
         "$ErrorActionPreference='Stop'; Update-Disk -Number {n}; Start-Sleep -Seconds 2; \
          $d = Get-Disk -Number {n}; if ($d.IsOffline) {{ Write-Output \"OFFLINE $($d.OfflineReason)\"; exit 3 }}; \

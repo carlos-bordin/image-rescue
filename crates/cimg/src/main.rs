@@ -371,7 +371,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     println!("{msg}");
                     if let (Some(g), Some(p)) = (grow, &plan) {
                         let off = p.target_parts.iter().find(|t| t.0 == g).map(|t| t.1).unwrap_or(0);
-                        let line = match wincore::target::extend_partition(n, off) {
+                        let line = match wincore::target::extend_partition(&check.disk, off) {
                             Ok(s) => s,
                             Err(s) => format!("restore is complete, but grow was skipped: {s}"),
                         };

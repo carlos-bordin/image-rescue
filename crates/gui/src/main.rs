@@ -50,6 +50,7 @@ enum JobKind {
 struct DiskRow {
     info: DiskInfo,
     status: String,
+    restorable: bool,
 }
 
 struct Ctl {
@@ -234,14 +235,18 @@ fn on_done(kind: JobKind, r: Result<String, String>) {
 
 // ---------------------------------------------------------------- disks
 
-fn disk_status(d: &DiskInfo, protected: &std::collections::BTreeMap<u32, Vec<String>>) -> String {
+/// Status text and whether the disk may be offered as a restore target. Physical disks only
+/// in the rescue environment (WinPE); on a running Windows only virtual disks.
+fn disk_status(d: &DiskInfo, protected: &std::collections::BTreeMap<u32, Vec<String>>) -> (String, bool) {
     if let Some(why) = protected.get(&d.number) {
-        return format!("Protected: holds the {}", why.join(", "));
+        return (format!("Protected: holds the {}", why.join(", ")), false);
     }
     if d.bus_type == wincore::target::BUS_FILE_BACKED_VIRTUAL {
-        "Virtual disk (VHD/VHDX): can be a restore target".into()
+        ("Virtual disk (VHD/VHDX): can be a restore target".into(), true)
+    } else if wincore::pe::is_winpe() {
+        ("Can be a restore target (everything on it would be overwritten)".into(), true)
     } else {
-        "Physical disk: backup only (restore to physical disks is not enabled yet)".into()
+        ("Physical disk: backup only here (restore it from the rescue USB)".into(), false)
     }
 }
 
@@ -251,8 +256,8 @@ fn refresh_disks() {
     let rows: Vec<DiskRow> = wincore::disk::list_disks()
         .into_iter()
         .map(|info| {
-            let status = disk_status(&info, &prot);
-            DiskRow { info, status }
+            let (status, restorable) = disk_status(&info, &prot);
+            DiskRow { info, status, restorable }
         })
         .collect();
     with_app(|a| {
@@ -286,7 +291,7 @@ fn update_buttons() {
     with_app(|a| {
         let busy = a.job.is_some();
         let sel = lv_selected(a.c.list).and_then(|i| a.disks.get(i));
-        let virt = sel.map(|r| r.status.starts_with("Virtual")).unwrap_or(false);
+        let virt = sel.map(|r| r.restorable).unwrap_or(false);
         enable(a.c.refresh, !busy);
         enable(a.c.backup, !busy && sel.is_some());
         enable(a.c.verify, !busy);
@@ -538,9 +543,10 @@ fn create_controls(hwnd: HWND) {
     combo_set(c.preset, &["Fast".into(), "Balanced".into(), "Maximum".into(), "Ultra".into()], 2);
     set_font_all(hwnd, font);
     send(c.log, WM_SETFONT, mono as usize, 1);
-    append_line(c.log, "Image Rescue - development build. Restores are only allowed onto virtual disks (VHD/VHDX).");
     if wincore::pe::is_winpe() {
-        append_line(c.log, "Running in the rescue environment (Windows PE). Closing this window restarts the computer.");
+        append_line(c.log, "Image Rescue - development build, rescue environment (Windows PE). Restores onto real disks are allowed here; the disk number must be typed to confirm. Closing this window restarts the computer.");
+    } else {
+        append_line(c.log, "Image Rescue - development build. On a running Windows, restores are only allowed onto virtual disks (VHD/VHDX); restore real disks from the rescue USB.");
     }
     APP.with(|a| *a.borrow_mut() = Some(App { hwnd, c, disks: Vec::new(), job: None, scale, font, mono }));
     with_app(|a| layout(a));

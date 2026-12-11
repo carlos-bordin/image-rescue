@@ -17,6 +17,8 @@ const ID_CANCEL: i32 = 2;
 const ID_GROW: i32 = 300;
 const ID_BROWSE: i32 = 301;
 const ID_MATCH: i32 = 302;
+const ID_TYPED: i32 = 304;
+const EN_CHANGE: u32 = 0x0300;
 
 trait Dialog: Any {
     fn create(&mut self, h: HWND);
@@ -149,12 +151,20 @@ struct ConfirmRestore {
     grow_label: HWND,
     grow: HWND,
     verify: HWND,
+    /// Physical target (rescue environment only): the disk number must be typed to enable OK.
+    need_typed: bool,
+    typed_label: HWND,
+    typed: HWND,
     warn: HWND,
     ok: HWND,
     cancel: HWND,
 }
 
 impl ConfirmRestore {
+    fn typed_ok(&self) -> bool {
+        !self.need_typed || get_text(self.typed).trim() == self.disk.to_string()
+    }
+
     fn grow_choice(&self) -> Option<u32> {
         let i = combo_sel(self.grow);
         let ntfs: Vec<_> = self.parts.iter().filter(|p| p.3).collect();
@@ -167,9 +177,11 @@ impl ConfirmRestore {
 
     fn recompute(&mut self) {
         let grow = self.grow_choice();
-        let (text, ok) = match wincore::jobs::prepare_restore(&self.image, self.disk, grow, false) {
+        // Physical targets are allowed only in the rescue environment (WinPE).
+        let (text, ok) = match wincore::jobs::prepare_restore(&self.image, self.disk, grow, wincore::pe::is_winpe()) {
             Ok(p) => {
                 let ok = !p.refused();
+                self.need_typed = p.check.disk.bus_type != wincore::target::BUS_FILE_BACKED_VIRTUAL;
                 let t = p.summary().join("\r\n");
                 self.prep = Some(p);
                 (t, ok)
@@ -180,7 +192,12 @@ impl ConfirmRestore {
             }
         };
         set_text(self.summary, &text);
-        enable(self.ok, ok);
+        enable(self.typed, ok && self.need_typed);
+        set_text(
+            self.typed_label,
+            if self.need_typed { "This is a real disk. To confirm, type its disk number:" } else { "" },
+        );
+        enable(self.ok, ok && self.typed_ok());
         set_text(
             self.warn,
             &if ok {
@@ -213,6 +230,8 @@ impl Dialog for ConfirmRestore {
         combo_set(self.grow, &items, 0);
         enable(self.grow, !wincore::pe::is_winpe());
         self.verify = checkbox(h, "Check the whole image before writing (recommended)", 0, true);
+        self.typed_label = label(h, "");
+        self.typed = edit(h, "", ID_TYPED, false);
         self.warn = label(h, "");
         self.ok = button(h, &format!("Restore and overwrite disk {}", self.disk), ID_OK);
         self.cancel = button(h, "Cancel", ID_CANCEL);
@@ -228,7 +247,9 @@ impl Dialog for ConfirmRestore {
         place(self.summary, m, m + px(40.0), w - 2 * m, sum_bottom - (m + px(40.0)));
         place(self.grow_label, m, sum_bottom + px(8.0), w - 2 * m, px(20.0));
         place(self.grow, m, sum_bottom + px(28.0), px(420.0), px(200.0));
-        place(self.verify, m, sum_bottom + px(60.0), w - 2 * m, px(22.0));
+        place(self.verify, m, sum_bottom + px(60.0), (w - 2 * m) / 2, px(22.0));
+        place(self.typed_label, w / 2, sum_bottom + px(62.0), w / 2 - m - px(90.0), px(22.0));
+        place(self.typed, w - m - px(80.0), sum_bottom + px(58.0), px(80.0), px(24.0));
         place(self.warn, m, sum_bottom + px(88.0), w - 2 * m, px(22.0));
         place(self.cancel, w - m - px(100.0), bottom, px(100.0), px(30.0));
         place(self.ok, w - m - px(100.0) - px(8.0) - px(260.0), bottom, px(260.0), px(30.0));
@@ -236,11 +257,18 @@ impl Dialog for ConfirmRestore {
 
     fn command(&mut self, _h: HWND, id: i32, code: u32) -> bool {
         match id {
+            ID_TYPED if code == EN_CHANGE => {
+                enable(self.ok, self.prep.as_ref().is_some_and(|p| !p.refused()) && self.typed_ok());
+                false
+            }
             ID_GROW if code == CBN_SELCHANGE => {
                 self.recompute();
                 false
             }
             ID_OK => {
+                if !self.typed_ok() {
+                    return false;
+                }
                 if let Some(p) = self.prep.take() {
                     if !p.refused() {
                         self.result = Some((p, checked(self.verify)));
@@ -282,6 +310,9 @@ pub fn confirm_restore(owner: HWND, image: &Path, disk: u32) -> Option<(RestoreP
         grow_label: n,
         grow: n,
         verify: n,
+        need_typed: false,
+        typed_label: n,
+        typed: n,
         warn: n,
         ok: n,
         cancel: n,

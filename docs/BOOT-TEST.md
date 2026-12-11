@@ -1,49 +1,65 @@
 # Boot test (run by the owner on the test machine)
 
-Goal: image a live Windows system disk, restore it into a VHDX, boot that VHDX in a Hyper-V Gen2 VM.
-Nothing here writes to a physical disk: the only write target is a VHDX, and `restore-disk`
-refuses non-virtual disks unless `--allow-physical` is given (do not give it).
+Goal: back up a live Windows system disk, restore it into a virtual disk (VHDX) and boot that
+virtual disk in a Hyper-V virtual machine. Nothing here writes to a physical disk: the program
+only allows restores onto virtual disks, and physical disks are shown as "backup only".
 
-Getting the program there: copy `target\release\cimg.exe` (one file, no install, no runtime) to the test machine, e.g. on a USB stick, into a folder like `C:\cimg`. It is a command-line program: double-clicking it does nothing useful. Open Start, type PowerShell, right-click "Run as administrator", then `cd C:\cimg` and run `.\cimg.exe disks` as a first check. If Windows blocks it (copied from a download/network share): `Unblock-File .\cimg.exe`.
+Use `ImageRescue.exe` built from commit `6ca01ad` or later.
 
-Use a `cimg.exe` built from commit `9cf10fb` or later.
+## Before you start
 
-Needs: elevated PowerShell, Hyper-V enabled, free space of about used-data (image, ~0.4x) plus
-used-data again (VHDX). Copy `target\release\cimg.exe` (static, no runtime needed).
+- Windows 10/11 **Pro** (Hyper-V is not available on Home). Enable it once: Start, type
+  "Turn Windows features on or off", tick **Hyper-V**, OK, restart.
+- BitLocker must be off on the disk you back up: Start, type "Manage BitLocker"; C: must say
+  "BitLocker off". (The backup refuses BitLocker volumes.)
+- Free space on a second drive (call it D:) of about half the used space on C: for the image,
+  plus the used space on C: again for the virtual disk.
+- Copy `target\release\ImageRescue.exe` to the test machine (one file, no install), e.g. to
+  `D:\ImageRescue\`. If Windows says it was downloaded from the internet: right-click it,
+  Properties, tick **Unblock**, OK.
 
-1. BitLocker must be off: `manage-bde -status C:` shows "Fully Decrypted" (the backup refuses otherwise).
-2. `.\cimg.exe disks`: note the system disk number `S` and its sector size; exact size in bytes: `(Get-Disk S).Size`.
-3. Backup (image on another drive if possible):
-   `.\cimg.exe backup S D:\sys.cimg --preset balanced`. It ends with "verified: full check passed".
-4. Target VHDX, same size or larger (New-VHD needs a multiple of 1 MiB: round the size up; a
-   larger target is fine, the backup GPT is moved to the new end):
-   ```
-   New-VHD -Path D:\restore.vhdx -SizeBytes <size> -Dynamic -LogicalSectorSizeBytes <512|4096>
-   Mount-VHD D:\restore.vhdx
-   $n = (Get-VHD D:\restore.vhdx).DiskNumber
-   ```
-5. Dry run, read the summary: it must say `Msft Virtual Disk [FileBackedVirtual]`:
-   `.\cimg.exe restore-disk D:\sys.cimg $n`
-6. Restore: `.\cimg.exe restore-disk D:\sys.cimg $n --yes` (verifies the image first, then writes).
-7. `Dismount-VHD D:\restore.vhdx` right away. Do not bring that disk online on the host
-   (it carries the host disk's GPT GUID; Windows would rewrite it).
-8. VM:
-   ```
-   New-VM -Name cimg-boot -Generation 2 -MemoryStartupBytes 4GB -VHDPath D:\restore.vhdx
-   Set-VMFirmware cimg-boot -SecureBootTemplate MicrosoftWindows
-   Set-VMKeyProtector cimg-boot -NewLocalKeyProtector; Enable-VMTPM cimg-boot
-   Set-VMProcessor cimg-boot -Count 2
-   Start-VM cimg-boot; vmconnect localhost cimg-boot
-   ```
+## Steps
 
-Report back: does it reach the login screen? Any boot repair / chkdsk on first boot?
-`D:\sys.cimg.restore.log`, the outputs of steps 3 and 6, and the source disk layout from step 2.
-Cleanup: `Remove-VM cimg-boot -Force`, delete `restore.vhdx` and `sys.cimg`.
+1. Double-click `ImageRescue.exe` and accept the administrator prompt. The window lists the disks;
+   the one holding Windows says "Protected: holds the running Windows...".
+2. Select the Windows disk, leave Compression at **Maximum** (or pick **Balanced** to go faster),
+   click **Back up disk...** and save as `D:\sys.cimg`. Confirm. Wait until it says
+   "Backup finished and verified".
+3. Click **New test virtual disk...**:
+   - Virtual disk file: `D:\restore.vhdx` (type it, or use Browse...).
+   - Click **Same size as an image...** and pick `D:\sys.cimg` (fills in the size and sector size).
+     For the optional grow test below, then add 20 to "Size in GiB".
+   - Click **Create and attach**. A new row appears: "Msft Virtual Disk ... FileBackedVirtual ...
+     Virtual disk (VHD/VHDX): can be a restore target". It is selected automatically.
+4. With that virtual disk selected, click **Restore image to disk...** and pick `D:\sys.cimg`.
+   Read the confirmation screen: the target line must say `Msft Virtual Disk [FileBackedVirtual]`.
+   Keep "Check whole image before writing (recommended)" ticked and click **Restore and overwrite disk N**.
+   Wait for "Restore finished".
+5. Click **Detach test virtual disk...** and pick `D:\restore.vhdx` right away. Do not open the
+   restored disk in Explorer or Disk Management before detaching.
+6. Create the virtual machine (Start, type **Hyper-V Manager**):
+   - Action, New, Virtual Machine. Name: `cimg-boot`.
+   - **Generation 2**. Memory 4096 MB. Network: "Default Switch" (or none).
+   - Connect Virtual Hard Disk: **Use an existing virtual hard disk**, `D:\restore.vhdx`. Finish.
+   - Right-click `cimg-boot`, Settings:
+     - Security: Secure Boot on, template **Microsoft Windows**; tick **Enable Trusted Platform Module**.
+     - Processor: 2 virtual processors. OK.
+   - Right-click `cimg-boot`, Connect, Start.
 
-## Optional: grow C: (needs a cimg.exe from commit `880bd32` or later)
+## Report back
 
-Same as above, but make the VHDX in step 4 at least 20 GB larger than the source disk and in
-step 6 add `--grow <number of the C: partition>` (the dry run in step 5 lists the partitions; on a
-standard Windows 11 install C: is partition 3). The recovery partition moves to the end and C: is
-extended. After booting the VM, report the output of `reagentc /info` (run as administrator): it
-should say "Windows RE status: Enabled".
+- Does it reach the login screen? Any "Repairing disk errors" or boot repair on first boot?
+- The log file `D:\sys.cimg.restore.log`, and a copy of the log pane (select all, copy) from
+  steps 2 and 4.
+
+## Optional: grow C:
+
+Same as above, but in step 3 make the virtual disk at least 20 GB larger than the image, and in
+step 4 choose the C: partition under "After restoring, grow partition into free space" (on a standard Windows 11 install it is
+partition 3, the large NTFS one). The recovery partition moves to the end and C: is extended.
+After the virtual machine boots, open Terminal (Admin) and run `reagentc /info`; report what it
+says for "Windows RE status" (expected: Enabled).
+
+## Cleanup
+
+In Hyper-V Manager: turn off and delete `cimg-boot`. Then delete `D:\restore.vhdx` and `D:\sys.cimg`.

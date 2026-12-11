@@ -223,12 +223,7 @@ impl Dialog for ConfirmRestore {
         for p in self.parts.iter().filter(|p| p.3) {
             items.push(format!("Partition {} (NTFS, {}, at {})", p.0, fmt_bytes(p.2), fmt_bytes(p.1)));
         }
-        if wincore::pe::is_winpe() {
-            // Grow runs PowerShell Resize-Partition, which this WinPE does not have.
-            items = vec!["Not available in the rescue environment yet".to_string()];
-        }
         combo_set(self.grow, &items, 0);
-        enable(self.grow, !wincore::pe::is_winpe());
         self.verify = checkbox(h, "Check the whole image before writing (recommended)", 0, true);
         self.typed_label = label(h, "");
         self.typed = edit(h, "", ID_TYPED, false);

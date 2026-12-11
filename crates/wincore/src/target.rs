@@ -286,45 +286,102 @@ impl SectorDevice for DiskTarget {
     }
 }
 
+const IOCTL_DISK_GET_DRIVE_LAYOUT_EX: u32 = 0x0007_0050;
+const IOCTL_DISK_GROW_PARTITION: u32 = 0x0007_C0D0;
+const FSCTL_EXTEND_VOLUME: u32 = 0x0009_00F0;
+const MIB: u64 = 1 << 20;
+
+/// End of the GPT usable area (`StartingUsableOffset + UsableLength`), or None if not GPT.
+fn gpt_usable_end(h: &Handle) -> Option<u64> {
+    use windows_sys::Win32::System::Ioctl::{DRIVE_LAYOUT_INFORMATION_EX, PARTITION_STYLE_GPT};
+    let mut buf = vec![0u8; 64 * 1024];
+    ioctl(h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut buf).ok()?;
+    let li = unsafe { &*(buf.as_ptr() as *const DRIVE_LAYOUT_INFORMATION_EX) };
+    if li.PartitionStyle as i32 != PARTITION_STYLE_GPT as i32 {
+        return None;
+    }
+    let g = unsafe { &li.Anonymous.Gpt };
+    Some(g.StartingUsableOffset as u64 + g.UsableLength as u64)
+}
+
+/// The mounted volume (GUID path, no trailing backslash) whose extent starts at `offset` on
+/// disk `n`. Waits up to ~10 s: right after a restore Windows is still remounting.
+fn volume_at(n: u32, offset: u64) -> Option<String> {
+    for _ in 0..20 {
+        for (guid, ext) in all_volumes() {
+            if let Ok(v) = ext {
+                if v.iter().any(|e| e.disk == n && e.offset == offset) {
+                    return Some(guid.trim_end_matches('\\').to_string());
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    None
+}
+
 /// After a restore with free space behind it: extends the partition at `offset` on disk `n`
-/// (and its filesystem) to the maximum, using the Windows Storage cmdlets.
+/// up to the next partition (or the end of the usable area), 1 MiB-aligned, then extends its
+/// NTFS filesystem. Native calls only (IOCTL_DISK_GROW_PARTITION + FSCTL_EXTEND_VOLUME, as
+/// diskpart does), so it works in WinPE without PowerShell.
 /// Returns a one-line result; `Err` explains why it was skipped.
 pub fn extend_partition(expected: &DiskInfo, offset: u64) -> Result<String, String> {
     let n = expected.number;
-    // Same guard as the restore: the number must still name the checked (virtual) disk.
+    // Same guard as the restore: the number must still name the checked disk.
     let now = query_disk(n).map_err(|e| format!("cannot re-check disk {n}: {e}"))?;
     if now.size != expected.size || now.bus_type != expected.bus_type || now.model != expected.model || now.serial != expected.serial {
         return Err(format!("disk {n} is no longer the restored disk; not extending"));
     }
-    let script = format!(
-        "$ErrorActionPreference='Stop'; Update-Disk -Number {n}; Start-Sleep -Seconds 2; \
-         $d = Get-Disk -Number {n}; if ($d.IsOffline) {{ Write-Output \"OFFLINE $($d.OfflineReason)\"; exit 3 }}; \
-         $p = Get-Partition -DiskNumber {n} | Where-Object Offset -eq {offset}; \
-         if (-not $p) {{ Write-Output 'NOPART'; exit 2 }}; \
-         $m = (Get-PartitionSupportedSize -InputObject $p).SizeMax; \
-         if ($m -le $p.Size) {{ Write-Output \"NOROOM $($p.Size)\"; exit 0 }}; \
-         $old = $p.Size; Resize-Partition -InputObject $p -Size $m; Write-Output \"OK $old $m\""
-    );
-    let out = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
-        .output()
-        .map_err(|e| format!("cannot run PowerShell: {e}"))?;
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    let manual = format!(
-        "extend it later: Resize-Partition -DiskNumber {n} -Offset {offset} (or Disk Management > Extend Volume)"
-    );
-    match out.status.code() {
-        Some(0) if text.starts_with("OK ") => {
-            let v: Vec<&str> = text.split_whitespace().collect();
-            Ok(format!("partition at {offset} extended from {} to {} bytes", v[1], v[2]))
-        }
-        Some(0) => Ok(format!("partition at {offset} already uses all free space ({text})")),
-        Some(3) => Err(format!(
-            "disk {n} is offline ({}), probably a disk-ID collision with the source disk still attached; {manual}",
-            text.trim_start_matches("OFFLINE ")
-        )),
-        Some(2) => Err(format!("no partition at offset {offset} on disk {n}; {manual}")),
-        _ => Err(format!("extend failed: {text} {err}; {manual}")),
+    let manual = format!("extend it later in Disk Management (Extend Volume) or with diskpart (disk {n}, partition at {offset})");
+    let part = now
+        .partitions
+        .iter()
+        .find(|p| p.offset == offset)
+        .cloned()
+        .ok_or_else(|| format!("no partition at offset {offset} on disk {n}; {manual}"))?;
+    let cur_end = part.offset + part.len;
+    let h = open(&disk_path(n), GENERIC_READ | GENERIC_WRITE, 0).map_err(|e| format!("cannot open disk {n}: {e}; {manual}"))?;
+    let limit = now
+        .partitions
+        .iter()
+        .filter(|p| p.offset > part.offset)
+        .map(|p| p.offset)
+        .min()
+        .or_else(|| gpt_usable_end(&h))
+        .unwrap_or(now.size);
+    let new_end = limit / MIB * MIB;
+    if new_end <= cur_end {
+        return Ok(format!("partition at {offset} already uses all free space"));
     }
+    // Find the filesystem first: if the volume is not mounted (offline disk, e.g. a disk-ID
+    // collision), change nothing rather than leave a grown partition with a small filesystem.
+    let vol = volume_at(n, offset).ok_or_else(|| {
+        format!("the volume of the partition at {offset} on disk {n} is not mounted (disk offline?); {manual}")
+    })?;
+    let grow = new_end - cur_end;
+    let mut input = [0u8; 16]; // DISK_GROW_PARTITION { u32 PartitionNumber; (pad); i64 BytesToGrow }
+    input[0..4].copy_from_slice(&part.number.to_le_bytes());
+    input[8..16].copy_from_slice(&(grow as i64).to_le_bytes());
+    ioctl(&h, IOCTL_DISK_GROW_PARTITION, &input, &mut [])
+        .map_err(|e| format!("growing partition {} failed: {e}; {manual}", part.number))?;
+    let _ = ioctl(&h, IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut []);
+    drop(h);
+    // NTFS: the new size in sectors of the volume.
+    let sectors = (new_end - part.offset) / expected.sector_size as u64;
+    let mut last = None;
+    for _ in 0..10 {
+        let r = open(&vol, GENERIC_READ | GENERIC_WRITE, 0)
+            .and_then(|vh| ioctl(&vh, FSCTL_EXTEND_VOLUME, &(sectors as i64).to_le_bytes(), &mut []));
+        match r {
+            Ok(_) => {
+                return Ok(format!("partition at {offset} extended from {} to {} bytes", part.len, new_end - part.offset));
+            }
+            Err(e) => last = Some(e),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    Err(format!(
+        "the partition was grown but the filesystem could not be extended: {}; {manual}",
+        last.map(|e| e.to_string()).unwrap_or_default()
+    ))
 }

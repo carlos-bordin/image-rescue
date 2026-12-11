@@ -6,6 +6,8 @@ pub mod disk;
 pub mod handle;
 pub mod jobs;
 pub mod ntfs;
+pub mod pe;
+pub mod rescue;
 pub mod target;
 pub mod volume;
 pub mod vhd;

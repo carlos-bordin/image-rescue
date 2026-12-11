@@ -1,0 +1,98 @@
+//! Rescue environment (WinPE) helpers: detection, the boot stick marker, drivers folder.
+
+use crate::handle::wide;
+use crate::volume::all_volumes;
+use std::path::{Path, PathBuf};
+use std::ptr::null_mut;
+use windows_sys::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ};
+
+/// File the ISO builder puts in the media root. Any disk holding a volume with this file is
+/// treated as the rescue stick and protected from restores (also outside WinPE).
+pub const MEDIA_MARKER: &str = "ImageRescue-media.txt";
+
+/// True only inside WinPE: the `MiniNT` key exists and the system drive is X: (the RAM disk).
+/// Both are required, so a desktop Windows can never be taken for WinPE.
+pub fn is_winpe() -> bool {
+    let sysdrive = std::env::var("SystemDrive").unwrap_or_default();
+    if !sysdrive.eq_ignore_ascii_case("X:") {
+        return false;
+    }
+    let key = wide("SYSTEM\\CurrentControlSet\\Control\\MiniNT");
+    let mut h: HKEY = null_mut();
+    let rc = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, key.as_ptr(), 0, KEY_READ, &mut h) };
+    if rc == 0 {
+        unsafe { RegCloseKey(h) };
+        true
+    } else {
+        false
+    }
+}
+
+/// Disks holding a volume with the rescue-media marker in its root.
+pub fn media_disks() -> Vec<u32> {
+    let mut out = Vec::new();
+    for (guid, ext) in all_volumes() {
+        let Ok(ext) = ext else { continue };
+        let marker = format!("{}{}", guid, MEDIA_MARKER);
+        if Path::new(&marker).is_file() {
+            out.extend(ext.iter().map(|e| e.disk));
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Drive roots (`C:\` ...) that exist.
+fn drive_roots() -> Vec<PathBuf> {
+    let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+    (0..26u8)
+        .filter(|i| mask & (1 << i) != 0)
+        .map(|i| PathBuf::from(format!("{}:\\", (b'A' + i) as char)))
+        .collect()
+}
+
+fn find_infs(dir: &Path, out: &mut Vec<PathBuf>, depth: u32) {
+    if depth > 6 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            find_infs(&p, out, depth + 1);
+        } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("inf")) {
+            out.push(p);
+        }
+    }
+}
+
+/// In WinPE: load every driver (`*.inf`, any depth) from a `drivers` folder in the root of
+/// any drive, with `drvload`. Returns one line per driver for the log.
+pub fn load_drivers() -> Vec<String> {
+    let mut lines = Vec::new();
+    for root in drive_roots() {
+        if root.to_string_lossy().eq_ignore_ascii_case("X:\\") {
+            continue;
+        }
+        let dir = root.join("drivers");
+        if !dir.is_dir() {
+            continue;
+        }
+        let mut infs = Vec::new();
+        find_infs(&dir, &mut infs, 0);
+        for inf in infs {
+            let r = std::process::Command::new("drvload.exe").arg(&inf).output();
+            lines.push(match r {
+                Ok(o) if o.status.success() => format!("driver loaded: {}", inf.display()),
+                Ok(o) => format!(
+                    "driver NOT loaded ({}): {}",
+                    o.status.code().unwrap_or(-1),
+                    inf.display()
+                ),
+                Err(e) => format!("driver NOT loaded ({e}): {}", inf.display()),
+            });
+        }
+    }
+    lines
+}

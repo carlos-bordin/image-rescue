@@ -19,6 +19,7 @@ USAGE:
   cimg salvage <image.cimg>
   cimg vhd-create <path.vhdx> <bytes> [--sector 512|4096]   (test target, attached)
   cimg vhd-detach <path.vhdx>
+  cimg rescue-iso <out.iso> [--bootex] [--drivers <folder>]   (WinPE rescue ISO; needs the ADK)
   cimg restore-disk <image.cimg> <disk#> [--yes] [--grow PART#] [--allow-physical]
                                         [--zero-unallocated] [--skip-verify]
 
@@ -50,7 +51,7 @@ fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 }
 
 fn positional(args: &[String]) -> Vec<&String> {
-    let value_flags = ["--preset", "--threads", "--pack-mib", "--cdc", "--level", "--window-log", "--target-size", "--grow", "--sector"];
+    let value_flags = ["--preset", "--threads", "--pack-mib", "--cdc", "--level", "--window-log", "--target-size", "--grow", "--sector", "--drivers"];
     let mut out = Vec::new();
     let mut skip = false;
     for a in args {
@@ -396,6 +397,25 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             println!("created and attached as disk {n}");
             Ok(())
         }
+        "rescue-iso" => {
+            // cimg rescue-iso <out.iso> [--bootex] [--drivers <folder>]
+            if pos.len() != 1 {
+                return Err(USAGE.into());
+            }
+            let exe = std::env::current_exe()?;
+            let opts = wincore::rescue::RescueOptions {
+                out: std::path::PathBuf::from(pos[0]),
+                bootex: flag(rest, "--bootex"),
+                drivers: opt(rest, "--drivers").map(std::path::PathBuf::from),
+                exe_dir: exe.parent().unwrap_or(std::path::Path::new(".")).to_path_buf(),
+            };
+            let r = wincore::rescue::build_iso(&opts, &CliUi::new())?;
+            for l in &r.summary {
+                println!("  {l}");
+            }
+            println!("rescue ISO written: {} ({}) in {}", opts.out.display(), wincore::jobs::fmt_bytes(r.iso_bytes), wincore::jobs::fmt_dur(r.seconds));
+            Ok(())
+        }
         "vhd-detach" => {
             if pos.len() != 1 {
                 return Err(USAGE.into());
@@ -470,7 +490,7 @@ impl CliUi {
 
 impl wincore::jobs::JobUi for CliUi {
     fn progress(&self, stage: wincore::jobs::Stage, done: u64, total: u64) {
-        if stage == wincore::jobs::Stage::Plan || stage == wincore::jobs::Stage::Grow {
+        if matches!(stage, wincore::jobs::Stage::Plan | wincore::jobs::Stage::Grow | wincore::jobs::Stage::Rescue) {
             return;
         }
         let mut g = self.printer.lock().unwrap();

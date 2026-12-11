@@ -206,7 +206,12 @@ impl Dialog for ConfirmRestore {
         for p in self.parts.iter().filter(|p| p.3) {
             items.push(format!("Partition {} (NTFS, {}, at {})", p.0, fmt_bytes(p.2), fmt_bytes(p.1)));
         }
+        if wincore::pe::is_winpe() {
+            // Grow runs PowerShell Resize-Partition, which this WinPE does not have.
+            items = vec!["Not available in the rescue environment yet".to_string()];
+        }
         combo_set(self.grow, &items, 0);
+        enable(self.grow, !wincore::pe::is_winpe());
         self.verify = checkbox(h, "Check the whole image before writing (recommended)", 0, true);
         self.warn = label(h, "");
         self.ok = button(h, &format!("Restore and overwrite disk {}", self.disk), ID_OK);
@@ -436,4 +441,135 @@ pub fn new_test_disk(owner: HWND) -> Option<u32> {
     };
     let any = run_modal(owner, "New test virtual disk", 760.0, 330.0, Box::new(d));
     any.downcast::<NewDisk>().ok().and_then(|c| c.result)
+}
+
+// ---------------------------------------------------------------- rescue ISO options
+
+const ID_DRIVERS: i32 = 303;
+
+struct RescueIso {
+    result: Option<wincore::rescue::RescueOptions>,
+    l_path: HWND,
+    path: HWND,
+    browse: HWND,
+    l_drv: HWND,
+    drivers: HWND,
+    drv_browse: HWND,
+    bootex: HWND,
+    note: HWND,
+    ok: HWND,
+    cancel: HWND,
+}
+
+impl Dialog for RescueIso {
+    fn create(&mut self, h: HWND) {
+        self.l_path = label(h, "Save the ISO as:");
+        let def = std::env::var("PUBLIC").map(|p| format!("{p}\\Documents\\ImageRescue.iso")).unwrap_or_default();
+        self.path = edit(h, &def, 0, false);
+        self.browse = button(h, "Browse...", ID_BROWSE);
+        self.l_drv = label(h, "Extra drivers (optional):");
+        self.drivers = edit(h, "", 0, false);
+        self.drv_browse = button(h, "Choose...", ID_DRIVERS);
+        self.bootex = checkbox(h, "Use boot files signed with the 2023 Microsoft certificate (only for PCs whose firmware trusts it)", 0, false);
+        self.note = label(
+            h,
+            "The ISO holds Windows PE (from the Windows ADK installed on this computer) with Image Rescue, which starts \
+             automatically. Write it to a USB stick with Rufus (default settings). It boots on UEFI (Secure Boot on or off) \
+             and legacy BIOS PCs.\n\nExtra drivers: a folder with .inf drivers (for example storage or USB drivers a PC \
+             needs) is built into the image. Drivers can also be copied later into the drivers folder on the USB stick.\n\n\
+             Building takes about a minute.",
+        );
+        self.ok = button(h, "Create ISO", ID_OK);
+        self.cancel = button(h, "Cancel", ID_CANCEL);
+    }
+
+    fn layout(&self, w: i32, h: i32, s: f32) {
+        let px = |v: f32| (v * s) as i32;
+        let m = px(12.0);
+        let lw = px(170.0);
+        place(self.l_path, m, m + px(4.0), lw, px(20.0));
+        place(self.path, m + lw, m, w - 3 * m - lw - px(100.0), px(24.0));
+        place(self.browse, w - m - px(100.0), m - px(1.0), px(100.0), px(27.0));
+        let y = m + px(40.0);
+        place(self.l_drv, m, y + px(4.0), lw, px(20.0));
+        place(self.drivers, m + lw, y, w - 3 * m - lw - px(100.0), px(24.0));
+        place(self.drv_browse, w - m - px(100.0), y - px(1.0), px(100.0), px(27.0));
+        let y = y + px(40.0);
+        place(self.bootex, m, y, w - 2 * m, px(24.0));
+        place(self.note, m, y + px(36.0), w - 2 * m, px(130.0));
+        place(self.cancel, w - m - px(100.0), h - m - px(30.0), px(100.0), px(30.0));
+        place(self.ok, w - m - px(100.0) - px(8.0) - px(140.0), h - m - px(30.0), px(140.0), px(30.0));
+    }
+
+    fn command(&mut self, h: HWND, id: i32, _code: u32) -> bool {
+        match id {
+            ID_BROWSE => {
+                if let Some(p) = file_dialog(h, true, "Save the rescue ISO as", &[("ISO images (*.iso)", "*.iso")], "iso", &get_text(self.path)) {
+                    set_text(self.path, &p.to_string_lossy());
+                }
+                false
+            }
+            ID_DRIVERS => {
+                // No folder picker in plain Win32: pick any .inf, its folder (and subfolders) is used.
+                let f = [("Driver files (*.inf)", "*.inf")];
+                if let Some(p) = file_dialog(h, false, "Pick any .inf file in the drivers folder", &f, "inf", "") {
+                    if let Some(dir) = p.parent() {
+                        set_text(self.drivers, &dir.to_string_lossy());
+                    }
+                }
+                false
+            }
+            ID_OK => {
+                let out = PathBuf::from(get_text(self.path).trim());
+                if !out.extension().is_some_and(|x| x.eq_ignore_ascii_case("iso")) {
+                    error(h, "The file name must end in .iso.");
+                    return false;
+                }
+                let drv = get_text(self.drivers).trim().to_string();
+                let drivers = if drv.is_empty() { None } else { Some(PathBuf::from(drv)) };
+                if let Some(d) = &drivers {
+                    if !d.is_dir() {
+                        error(h, "The drivers folder does not exist.");
+                        return false;
+                    }
+                }
+                if out.exists() && !confirm(h, &format!("{} exists. Replace it?", out.display())) {
+                    return false;
+                }
+                let exe = std::env::current_exe().unwrap_or_default();
+                self.result = Some(wincore::rescue::RescueOptions {
+                    out,
+                    bootex: checked(self.bootex),
+                    drivers,
+                    exe_dir: exe.parent().map(Path::to_path_buf).unwrap_or_default(),
+                });
+                true
+            }
+            ID_CANCEL => true,
+            _ => false,
+        }
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+pub fn rescue_iso(owner: HWND) -> Option<wincore::rescue::RescueOptions> {
+    let n = null_hwnd();
+    let d = RescueIso {
+        result: None,
+        l_path: n,
+        path: n,
+        browse: n,
+        l_drv: n,
+        drivers: n,
+        drv_browse: n,
+        bootex: n,
+        note: n,
+        ok: n,
+        cancel: n,
+    };
+    let any = run_modal(owner, "Create rescue ISO", 760.0, 380.0, Box::new(d));
+    any.downcast::<RescueIso>().ok().and_then(|c| c.result)
 }

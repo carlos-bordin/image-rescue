@@ -33,7 +33,7 @@ Use `ImageRescue.exe` built from commit `6ca01ad` or later.
      Virtual disk (VHD/VHDX): can be a restore target". It is selected automatically.
 4. With that virtual disk selected, click **Restore image to disk...** and pick `D:\sys.cimg`.
    Read the confirmation screen: the target line must say `Msft Virtual Disk [FileBackedVirtual]`.
-   Keep "Check whole image before writing (recommended)" ticked and click **Restore and overwrite disk N**.
+   Keep "Check the whole image before writing (recommended)" ticked and click **Restore and overwrite disk N**.
    Wait for "Restore finished".
 5. Click **Detach test virtual disk...** and pick `D:\restore.vhdx` right away. Do not open the
    restored disk in Explorer or Disk Management before detaching.
@@ -55,7 +55,7 @@ Use `ImageRescue.exe` built from commit `6ca01ad` or later.
 ## Optional: grow C:
 
 Same as above, but in step 3 make the virtual disk at least 20 GB larger than the image, and in
-step 4 choose the C: partition under "After restoring, grow partition into free space" (on a standard Windows 11 install it is
+step 4 choose the C: partition under "After restoring, grow this partition into the free space" (on a standard Windows 11 install it is
 partition 3, the large NTFS one). The recovery partition moves to the end and C: is extended.
 After the virtual machine boots, open Terminal (Admin) and run `reagentc /info`; report what it
 says for "Windows RE status" (expected: Enabled).

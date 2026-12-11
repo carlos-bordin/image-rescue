@@ -103,7 +103,8 @@ pub fn protected_disks(image: &Path) -> (BTreeMap<u32, Vec<String>>, Vec<String>
             Err(e) => add("system (boot) partition", Err(e)),
         }
     }
-    // TODO(ISO): in WinPE also protect the boot stick (boot source from the WinPE registry).
+    // The rescue stick (found by its marker file), in WinPE and on a desktop alike.
+    add("rescue media", Ok(crate::pe::media_disks()));
     (out, problems)
 }
 

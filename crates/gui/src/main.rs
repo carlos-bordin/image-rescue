@@ -332,14 +332,20 @@ fn act_backup(hwnd: HWND) {
         &format!("Back up disk {n} to {}", out.display()),
         Box::new(move |ui| {
             let r = wincore::jobs::backup(n, &out, &wincore::jobs::BackupOptions { preset: p, snapshot: !pe, verify: true }, ui)?;
-            Ok(format!(
+            let mut s = format!(
                 "Backup finished and verified: {} of data stored in {} ({:.2}x) in {}.\n{}",
                 fmt_bytes(r.data_bytes),
                 fmt_bytes(r.file_bytes),
                 r.data_bytes as f64 / r.file_bytes.max(1) as f64,
                 fmt_dur(r.seconds),
                 out.display()
-            ))
+            );
+            // Warnings that change what the image is (e.g. BitLocker stored decrypted) belong in the result box.
+            for w in r.plan_lines.iter().filter(|l| l.contains("BitLocker") && l.starts_with("warning:")) {
+                s.push_str("\n\n");
+                s.push_str(w.trim_start_matches("warning: "));
+            }
+            Ok(s)
         }),
     );
 }

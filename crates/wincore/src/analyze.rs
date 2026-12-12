@@ -58,10 +58,37 @@ struct Range {
     base: u64, // backend offset = disk offset - base
 }
 
+/// Where a range of the disk image comes from.
+enum Backend {
+    Disk(RawDisk),
+    /// Synthesized bytes: zeros except the given patches (offset, bytes), backend-local.
+    Mem(Vec<(u64, Vec<u8>)>),
+}
+
+impl Backend {
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        match self {
+            Backend::Disk(d) => d.read_at(offset, buf),
+            Backend::Mem(patches) => {
+                buf.fill(0);
+                let end = offset + buf.len() as u64;
+                for (po, pb) in patches.iter() {
+                    let pe = po + pb.len() as u64;
+                    let (s, e) = (offset.max(*po), end.min(pe));
+                    if s < e {
+                        buf[(s - offset) as usize..(e - offset) as usize].copy_from_slice(&pb[(s - po) as usize..(e - po) as usize]);
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 pub struct CompositeSource {
     size: u64,
     ranges: Vec<Range>,
-    backends: Vec<RawDisk>,
+    backends: Vec<Backend>,
 }
 
 impl CompositeSource {
@@ -105,6 +132,25 @@ impl BlockSource for CompositeSource {
         }
         Ok(())
     }
+}
+
+/// Tail of a BitLocker partition past the snapshot's readable end (`vol_bytes`), as plain
+/// NTFS would have it: zeros, plus the NTFS backup boot sector (a copy of sector 0 of the
+/// decrypted volume) at sector `TotalSectors`, if that falls inside the tail.
+fn bitlocker_tail(vol: &mut RawDisk, vol_bytes: u64, part_len: u64, sector: u32) -> io::Result<Backend> {
+    let mut boot = vec![0u8; sector as usize];
+    vol.read_at(0, &mut boot)?;
+    if &boot[3..11] != b"NTFS    " {
+        return Err(io::Error::other("BitLocker volume: the decrypted volume is not NTFS"));
+    }
+    let bps = u16::from_le_bytes([boot[0x0B], boot[0x0C]]) as u64;
+    let total = u64::from_le_bytes(boot[0x28..0x30].try_into().unwrap());
+    let backup_at = total * bps; // volume-relative
+    let mut patches = Vec::new();
+    if bps == sector as u64 && backup_at >= vol_bytes && backup_at + bps <= part_len {
+        patches.push((backup_at - vol_bytes, boot));
+    }
+    Ok(Backend::Mem(patches))
 }
 
 // ---------------------------------------------------------------- extent list helpers
@@ -202,10 +248,10 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions) -> io::Result<Plan> {
             Ok(()) => detect_fs(&b),
             Err(_) => "unknown",
         };
-        if name == "BitLocker" {
-            // The snapshot gives plaintext, the raw disk ciphertext: a mixed image would verify but be wrong.
+        if name == "BitLocker" && !opts.snapshot {
+            // Without a snapshot only the raw ciphertext is reachable.
             return Err(io::Error::other(format!(
-                "partition {} is BitLocker-encrypted; decrypt it (manage-bde -off) before imaging",
+                "partition {} is BitLocker-encrypted. Back up this disk from the running Windows (where the drive is unlocked), not from the rescue USB",
                 p.number
             )));
         }
@@ -215,6 +261,25 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions) -> io::Result<Plan> {
     // Map partitions to volumes and snapshot the NTFS ones.
     let volumes: Vec<_> = list_volumes().into_iter().filter(|v| v.disk == disk.number).collect();
     let vol_of = |p: &crate::disk::Partition| volumes.iter().find(|v| v.offset == p.offset && v.len == p.len);
+    // A BitLocker volume must be unlocked: then its volume device shows plain NTFS.
+    for (p, f) in disk.partitions.iter().zip(&fs) {
+        if *f != "BitLocker" {
+            continue;
+        }
+        let unlocked = vol_of(p).is_some_and(|v| {
+            let path = v.guid_path.trim_end_matches('\\');
+            let mut b = vec![0u8; sector as usize];
+            RawDisk::open_path(path, sector as u64, sector)
+                .and_then(|mut d| d.read_at(0, &mut b))
+                .is_ok_and(|_| &b[3..11] == b"NTFS    ")
+        });
+        if !unlocked {
+            return Err(io::Error::other(format!(
+                "partition {} is BitLocker-encrypted and locked. Unlock it in Windows (double-click the drive in File Explorer and enter its password or recovery key), then try again",
+                p.number
+            )));
+        }
+    }
     let mut snap_devices: Vec<Option<String>> = vec![None; disk.partitions.len()];
     let mut snapshot: Option<SnapshotSet> = None;
     if opts.snapshot {
@@ -222,7 +287,7 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions) -> io::Result<Plan> {
             .partitions
             .iter()
             .zip(&fs)
-            .filter(|(_, f)| **f == "NTFS")
+            .filter(|(_, f)| **f == "NTFS" || **f == "BitLocker")
             .filter_map(|(p, _)| vol_of(p).map(|v| v.guid_path.clone()))
             .collect();
         if !wanted.is_empty() {
@@ -258,7 +323,7 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions) -> io::Result<Plan> {
     }
 
     let mut notes = Vec::new();
-    let mut backends: Vec<RawDisk> = vec![physical];
+    let mut backends: Vec<Backend> = vec![Backend::Disk(physical)];
     let mut ranges: Vec<Range> = Vec::new();
     let mut at = 0u64;
     for (i, p) in disk.partitions.iter().enumerate() {
@@ -274,7 +339,15 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions) -> io::Result<Plan> {
             stored_bytes: p.len,
             excluded_bytes: 0,
         };
-        if fs[i] == "NTFS" {
+        let bitlocker = fs[i] == "BitLocker";
+        if bitlocker && snap_devices[i].is_none() {
+            // Every byte must come from the decrypted view; the raw disk has only ciphertext.
+            return Err(io::Error::other(format!(
+                "partition {} is BitLocker-encrypted and could not be snapshotted; unlock the drive in Windows and try again",
+                p.number
+            )));
+        }
+        if fs[i] == "NTFS" || bitlocker {
             // Volume handle: snapshot device when we have one, else the live volume.
             let (vol_path, snap) = match &snap_devices[i] {
                 Some(d) => (d.clone(), true),
@@ -307,8 +380,13 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions) -> io::Result<Plan> {
                         // The volume device ends at total_sectors; the NTFS backup boot sector
                         // beyond it is not readable through the snapshot, so it comes from the disk.
                         let vol_bytes = (vol_bytes / sector as u64 * sector as u64).min(p.len);
-                        let rd = RawDisk::open_path(&vol_path, vol_bytes, sector)?;
-                        backends.push(rd);
+                        let mut rd = RawDisk::open_path(&vol_path, vol_bytes, sector)?;
+                        let tail_backend = if bitlocker && vol_bytes < p.len {
+                            Some(bitlocker_tail(&mut rd, vol_bytes, p.len, sector)?)
+                        } else {
+                            None
+                        };
+                        backends.push(Backend::Disk(rd));
                         ranges.push(Range {
                             start: p.offset,
                             len: vol_bytes,
@@ -316,12 +394,22 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions) -> io::Result<Plan> {
                             base: p.offset,
                         });
                         if vol_bytes < p.len {
-                            ranges.push(Range {
-                                start: p.offset + vol_bytes,
-                                len: p.len - vol_bytes,
-                                backend: 0,
-                                base: 0,
-                            });
+                            // NTFS: the raw disk tail. BitLocker: a rebuilt tail (the raw one is ciphertext).
+                            let (backend, base) = match tail_backend {
+                                Some(t) => {
+                                    backends.push(t);
+                                    (backends.len() - 1, p.offset + vol_bytes)
+                                }
+                                None => (0, 0),
+                            };
+                            ranges.push(Range { start: p.offset + vol_bytes, len: p.len - vol_bytes, backend, base });
+                        }
+                        if bitlocker {
+                            note.fs = "BitLocker (stored decrypted)".into();
+                            warnings.push(format!(
+                                "partition {} is BitLocker-encrypted: it is stored DECRYPTED, so keep the image file safe. After a restore BitLocker is off on that partition; turn it on again in Windows.",
+                                p.number
+                            ));
                         }
                     } else {
                         ranges.push(Range { start: p.offset, len: p.len, backend: 0, base: 0 });

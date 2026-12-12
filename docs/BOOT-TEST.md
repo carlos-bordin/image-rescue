@@ -10,8 +10,10 @@ Use `ImageRescue.exe` built from commit `6ca01ad` or later.
 
 - Windows 10/11 **Pro** (Hyper-V is not available on Home). Enable it once: Start, type
   "Turn Windows features on or off", tick **Hyper-V**, OK, restart.
-- BitLocker must be off on the disk you back up: Start, type "Manage BitLocker"; C: must say
-  "BitLocker off". (The backup refuses BitLocker volumes.)
+- BitLocker: back up from the running Windows (where the drive is unlocked), not from the rescue USB.
+  The image then holds the data DECRYPTED (keep it safe), and after a restore BitLocker is off on
+  that partition: turn it on again in Windows afterwards. From the rescue USB, BitLocker volumes
+  are refused.
 - Free space on a second drive (call it D:) of about half the used space on C: for the image,
   plus the used space on C: again for the virtual disk.
 - Copy `target\release\ImageRescue.exe` to the test machine (one file, no install), e.g. to

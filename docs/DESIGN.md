@@ -65,6 +65,7 @@ BitLocker: volumes must be unlocked; image holds the decrypted view; restored vo
 - Same gate as restore: `check_target` (image file's disk and system disks protected; desktop = VHD only; WinPE = physical allowed with typed disk number), fresh re-check must match the confirmed one, then `DiskTarget::open` (lock, dismount, identity on the write handle). The partition table is written through that handle (IOCTL_DISK_CREATE_DISK + SET_DRIVE_LAYOUT_EX), never `diskpart clean`.
 - The ESP is created as basic data (so it can get a temporary letter for format + bcdboot) and retyped to ESP at the end.
 - Firmware boot menu: on the desktop and for virtual disks bcdboot runs with `/nofirmwaresync` (host NVRAM never changes; verified by comparing `bcdedit /enum firmware`). In WinPE onto a physical disk it adds the Windows Boot Manager entry, like Windows Setup.
+- Boot file family: off-target (desktop, VHD) bcdboot runs `/offline` so it installs the image's 2011-signed boot manager instead of choosing by the host's Secure Boot DB; onto the machine's own disk in WinPE bcdboot chooses for that machine.
 
 ## 6. Secure Boot strategy
 

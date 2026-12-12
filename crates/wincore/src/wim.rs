@@ -249,6 +249,13 @@ fn dism_apply(wim: &Path, index: u32, dir: &str, ui: &dyn JobUi) -> Result<(), S
         .spawn()
         .map_err(|e| format!("cannot run dism: {e}"))?;
     let mut out = child.stdout.take().unwrap();
+    // Drain stderr on its own thread so a chatty dism can never block on a full pipe.
+    let mut errp = child.stderr.take().unwrap();
+    let err_reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = errp.read_to_string(&mut s);
+        s
+    });
     let mut all = String::new();
     let mut buf = [0u8; 4096];
     let cancel = ui.cancel_flag();
@@ -289,10 +296,7 @@ fn dism_apply(wim: &Path, index: u32, dir: &str, ui: &dyn JobUi) -> Result<(), S
         return Err(CANCELLED.into());
     }
     if !status.success() {
-        let mut err = String::new();
-        if let Some(mut e) = child.stderr.take() {
-            let _ = e.read_to_string(&mut err);
-        }
+        let err = err_reader.join().unwrap_or_default();
         let text = all + &err;
         let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty() && !l.contains('%')).map(str::trim).collect();
         return Err(format!(
@@ -353,10 +357,13 @@ pub fn apply_to_disk(prep: &ApplyPrep, ui: &dyn JobUi) -> Result<String, String>
         ui.message("installing the boot files (bcdboot)...");
         let sd = s.drive();
         let mut args = vec![windir.as_str(), "/s", sd.as_str(), "/f", "UEFI"];
-        // Never touch this computer's own firmware boot menu, except in the rescue environment
-        // where the target is this computer's disk (like Windows Setup does).
+        // Only in the rescue environment onto a real disk is the target this computer's own disk
+        // (like Windows Setup). Otherwise: never touch this computer's firmware boot menu, and do
+        // not let bcdboot pick boot files by this computer's Secure Boot DB (it chose the
+        // 2023-signed EFI_EX files here): /offline without /bootex = the 2011-signed files, which
+        // every Secure Boot machine accepts, same default as the rescue ISO.
         if !crate::pe::is_winpe() || fresh.check.disk.bus_type == BUS_FILE_BACKED_VIRTUAL {
-            args.push("/nofirmwaresync");
+            args.extend(["/nofirmwaresync", "/offline"]);
         }
         run("bcdboot.exe", &args).map_err(|e| format!("installing the boot files: {e}"))?;
         "boot files installed (UEFI)".to_string()

@@ -27,6 +27,7 @@ pub enum Stage {
     Restore,
     Grow,
     Rescue,
+    Apply,
 }
 
 impl Stage {
@@ -38,6 +39,7 @@ impl Stage {
             Stage::Restore => "restore",
             Stage::Grow => "grow",
             Stage::Rescue => "rescue ISO",
+            Stage::Apply => "apply",
         }
     }
 }

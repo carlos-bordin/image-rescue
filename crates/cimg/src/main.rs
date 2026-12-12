@@ -20,6 +20,8 @@ USAGE:
   cimg vhd-create <path.vhdx> <bytes> [--sector 512|4096]   (test target, attached)
   cimg vhd-detach <path.vhdx>
   cimg rescue-iso <out.iso> [--bootex] [--drivers <folder>]   (WinPE rescue ISO; needs the ADK)
+  cimg wim-info <file.wim|.esd>
+  cimg wim-apply <file.wim|.esd> <index> <disk#> [--yes] [--allow-physical]   (erase disk, UEFI/GPT, apply, bcdboot; dry run without --yes)
   cimg restore-disk <image.cimg> <disk#> [--yes] [--grow PART#] [--allow-physical]
                                         [--zero-unallocated] [--skip-verify]
 
@@ -397,6 +399,36 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             println!("created and attached as disk {n}");
             Ok(())
         }
+        "wim-info" => {
+            if pos.len() != 1 {
+                return Err(USAGE.into());
+            }
+            for i in wincore::wim::list_images(std::path::Path::new(pos[0]))? {
+                println!("  index {}: {} ({})  {}", i.index, i.name, wincore::jobs::fmt_bytes(i.size), i.description);
+            }
+            Ok(())
+        }
+        "wim-apply" => {
+            if pos.len() != 3 {
+                return Err(USAGE.into());
+            }
+            let index: u32 = pos[1].parse().map_err(|_| "index must be a number")?;
+            let n: u32 = pos[2].parse().map_err(|_| "disk number expected")?;
+            let prep = wincore::wim::prepare_apply(std::path::Path::new(pos[0]), index, n, flag(rest, "--allow-physical"))?;
+            for l in prep.summary() {
+                println!("{l}");
+            }
+            if prep.refused() {
+                return Err("target refused; nothing was written".into());
+            }
+            if !flag(rest, "--yes") {
+                println!("dry run: nothing was written. Add --yes to erase disk {n} and apply.");
+                return Ok(());
+            }
+            let msg = wincore::wim::apply_to_disk(&prep, &CliUi::new())?;
+            println!("{msg}");
+            Ok(())
+        }
         "rescue-iso" => {
             // cimg rescue-iso <out.iso> [--bootex] [--drivers <folder>]
             if pos.len() != 1 {
@@ -490,7 +522,7 @@ impl CliUi {
 
 impl wincore::jobs::JobUi for CliUi {
     fn progress(&self, stage: wincore::jobs::Stage, done: u64, total: u64) {
-        if matches!(stage, wincore::jobs::Stage::Plan | wincore::jobs::Stage::Grow | wincore::jobs::Stage::Rescue) {
+        if matches!(stage, wincore::jobs::Stage::Plan | wincore::jobs::Stage::Grow | wincore::jobs::Stage::Rescue | wincore::jobs::Stage::Apply) {
             return;
         }
         let mut g = self.printer.lock().unwrap();

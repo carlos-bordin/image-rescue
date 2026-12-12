@@ -1,0 +1,383 @@
+//! Apply a Windows image file (.wim / .esd) onto a whole disk: new GPT (EFI system, MSR,
+//! Windows), format, `dism /Apply-Image`, then `bcdboot` to make it bootable (UEFI).
+//!
+//! The disk goes through the same guard as a restore: `check_target` (protected disks,
+//! virtual-only unless allowed), the user's confirmation, a fresh re-check that must match,
+//! then `DiskTarget::open` (lock + dismount + identity check on the write handle).
+
+use crate::disk::{query_disk, DiskInfo};
+use crate::handle::wide;
+use crate::jobs::{fmt_bytes, JobUi, Stage};
+use crate::target::{check_target, set_gpt_type, volume_at, CheckOptions, DiskTarget, TargetCheck, BUS_FILE_BACKED_VIRTUAL};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Instant;
+use windows_sys::core::GUID;
+
+const MIB: u64 = 1 << 20;
+const ESP_BYTES: u64 = 260 * MIB; // FAT32 minimum on 4Kn disks
+const MSR_BYTES: u64 = 16 * MIB;
+const ESP_TYPE: GUID = GUID::from_u128(0xC12A7328_F81F_11D2_BA4B_00A0C93EC93B);
+const MSR_TYPE: GUID = GUID::from_u128(0xE3C9E316_0B5C_4DB8_817D_F92DF00215AE);
+const DATA_TYPE: GUID = GUID::from_u128(0xEBD0A0A2_B9E5_4433_87C0_68B6B72699C7);
+const CANCELLED: &str = "cancelled by the user; the target disk is incomplete and will not boot";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WimImage {
+    pub index: u32,
+    pub name: String,
+    pub description: String,
+    /// Expanded size of the files, bytes.
+    pub size: u64,
+}
+
+fn system32(exe: &str) -> PathBuf {
+    PathBuf::from(std::env::var("SystemRoot").unwrap_or("C:\\Windows".into())).join("System32").join(exe)
+}
+
+fn run(exe: &str, args: &[&str]) -> Result<String, String> {
+    let o = Command::new(system32(exe)).args(args).output().map_err(|e| format!("cannot run {exe}: {e}"))?;
+    let text = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
+    if o.status.success() {
+        Ok(text)
+    } else {
+        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty() && !l.contains('%')).collect();
+        Err(format!(
+            "{exe} failed (exit code {}):\n{}",
+            o.status.code().unwrap_or(-1),
+            lines[lines.len().saturating_sub(6)..].join("\n")
+        ))
+    }
+}
+
+/// Images in a .wim/.esd file (index, name, description, size).
+pub fn list_images(wim: &Path) -> Result<Vec<WimImage>, String> {
+    let ext = wim.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    if ext == "swm" {
+        return Err("split images (.swm) are not supported yet; join them into one .wim first".into());
+    }
+    if !wim.is_file() {
+        return Err(format!("{} not found", wim.display()));
+    }
+    let out = run("dism.exe", &["/English", "/Get-WimInfo", &format!("/WimFile:{}", wim.display())])?;
+    let mut v: Vec<WimImage> = Vec::new();
+    for l in out.lines() {
+        let l = l.trim();
+        let val = |k: &str| l.strip_prefix(k).map(|s| s.trim().to_string());
+        if let Some(i) = val("Index :") {
+            v.push(WimImage { index: i.parse().unwrap_or(0), name: String::new(), description: String::new(), size: 0 });
+        } else if let Some(last) = v.last_mut() {
+            if let Some(n) = val("Name :") {
+                last.name = n;
+            } else if let Some(d) = val("Description :") {
+                last.description = d;
+            } else if let Some(s) = val("Size :") {
+                last.size = s.chars().filter(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0);
+            }
+        }
+    }
+    if v.is_empty() {
+        return Err(format!("no images found in {}", wim.display()));
+    }
+    Ok(v)
+}
+
+/// (offset, length, type, name) of the new partitions for a disk of `size` bytes.
+fn layout_for(size: u64) -> Vec<(u64, u64, GUID, &'static str)> {
+    let esp = MIB;
+    let msr = esp + ESP_BYTES;
+    let win = msr + MSR_BYTES;
+    // Leave the last MiB for the backup GPT (needs 33 sectors) and alignment.
+    let end = (size / MIB).saturating_sub(1) * MIB;
+    vec![
+        // Created as basic data so it can get a drive letter for format + bcdboot; turned into
+        // the EFI system partition at the end (Windows does not mount ESPs).
+        (esp, ESP_BYTES, DATA_TYPE, "EFI system partition"),
+        (msr, MSR_BYTES, MSR_TYPE, "Microsoft reserved partition"),
+        (win, end.saturating_sub(win), DATA_TYPE, "Basic data partition"),
+    ]
+}
+
+pub struct ApplyPrep {
+    pub wim: PathBuf,
+    pub image: WimImage,
+    pub check: TargetCheck,
+    pub allow_physical: bool,
+    pub layout: Vec<(u64, u64, GUID, &'static str)>,
+}
+
+impl ApplyPrep {
+    pub fn refused(&self) -> bool {
+        !self.check.refusals.is_empty()
+    }
+
+    pub fn summary(&self) -> Vec<String> {
+        let d = &self.check.disk;
+        let mut v = vec![
+            format!(
+                "Target: disk {} - {} {} [{}], {} ({} B sectors), currently {}",
+                d.number,
+                d.vendor,
+                d.model,
+                d.bus_name(),
+                fmt_bytes(d.size),
+                d.sector_size,
+                if d.partitions.is_empty() { "empty".to_string() } else { format!("{} partitions", d.partitions.len()) }
+            ),
+            format!(
+                "Image: {} (index {}), {} of files, from {}",
+                self.image.name,
+                self.image.index,
+                fmt_bytes(self.image.size),
+                self.wim.display()
+            ),
+            "New layout (UEFI, GPT):".into(),
+            format!("  1  EFI system partition  {}  FAT32", fmt_bytes(self.layout[0].1)),
+            format!("  2  Microsoft reserved    {}", fmt_bytes(self.layout[1].1)),
+            format!("  3  Windows               {}  NTFS", fmt_bytes(self.layout[2].1)),
+            "Then: apply the image to partition 3 and install the boot files (bcdboot) on partition 1.".into(),
+        ];
+        for w in &self.check.warnings {
+            v.push(format!("note: {w}"));
+        }
+        for r in &self.check.refusals {
+            v.push(format!("REFUSED: {r}"));
+        }
+        v
+    }
+}
+
+/// Read-only: checks disk `disk` as a target for image `index` of `wim`.
+pub fn prepare_apply(wim: &Path, index: u32, disk: u32, allow_physical: bool) -> Result<ApplyPrep, String> {
+    let image = list_images(wim)?
+        .into_iter()
+        .find(|i| i.index == index)
+        .ok_or_else(|| format!("image index {index} not found in {}", wim.display()))?;
+    let d0 = query_disk(disk).map_err(|e| format!("cannot read disk {disk}: {e}"))?;
+    let need = image.size + image.size / 10 + (1 << 30);
+    let mut fits = |size: u64| -> Result<Vec<String>, String> {
+        let l = layout_for(size);
+        if l[2].1 < need {
+            return Err(format!(
+                "the disk is too small: the Windows partition would be {}, the image needs about {}",
+                fmt_bytes(l[2].1),
+                fmt_bytes(need)
+            ));
+        }
+        Ok(vec![format!("everything on disk {disk} is erased")])
+    };
+    let check = check_target(disk, wim, d0.sector_size, &mut fits, &CheckOptions { allow_physical })
+        .map_err(|e| format!("cannot check disk {disk}: {e}"))?;
+    let layout = layout_for(check.disk.size);
+    Ok(ApplyPrep { wim: wim.to_path_buf(), image, check, allow_physical, layout })
+}
+
+fn free_letter() -> Option<char> {
+    let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+    // From the end, away from the letters Windows hands out first.
+    (b'G'..=b'Y').rev().find(|i| mask & (1 << (i - b'A')) == 0).map(|i| i as char)
+}
+
+/// A drive letter for a volume: the one Windows already gave it, or a temporary one that is
+/// removed on drop.
+struct TempLetter(char, bool);
+
+impl TempLetter {
+    fn mount(volume: &str) -> Result<TempLetter, String> {
+        use windows_sys::Win32::Storage::FileSystem::SetVolumeMountPointW;
+        if let Some(l) = existing_letter(volume) {
+            return Ok(TempLetter(l, false));
+        }
+        let l = free_letter().ok_or("no free drive letter")?;
+        let mp = wide(&format!("{l}:\\"));
+        let vol = wide(&format!("{}\\", volume.trim_end_matches('\\')));
+        if unsafe { SetVolumeMountPointW(mp.as_ptr(), vol.as_ptr()) } == 0 {
+            return Err(format!("cannot assign {l}: to the new volume: {}", std::io::Error::last_os_error()));
+        }
+        Ok(TempLetter(l, true))
+    }
+    fn root(&self) -> String {
+        format!("{}:\\", self.0)
+    }
+    fn drive(&self) -> String {
+        format!("{}:", self.0)
+    }
+}
+
+impl Drop for TempLetter {
+    fn drop(&mut self) {
+        if !self.1 {
+            return;
+        }
+        let mp = wide(&self.root());
+        unsafe { windows_sys::Win32::Storage::FileSystem::DeleteVolumeMountPointW(mp.as_ptr()) };
+    }
+}
+
+/// The drive letter a volume already has, if any.
+fn existing_letter(volume: &str) -> Option<char> {
+    use windows_sys::Win32::Storage::FileSystem::GetVolumePathNamesForVolumeNameW;
+    let vol = wide(&format!("{}\\", volume.trim_end_matches('\\')));
+    let mut buf = [0u16; 1024];
+    let mut len = 0u32;
+    if unsafe { GetVolumePathNamesForVolumeNameW(vol.as_ptr(), buf.as_mut_ptr(), buf.len() as u32, &mut len) } == 0 {
+        return None;
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+        .split('\0')
+        .find(|p| p.len() == 3 && p.ends_with(":\\"))
+        .and_then(|p| p.chars().next())
+}
+
+fn same_disk(a: &DiskInfo, b: &DiskInfo) -> bool {
+    a.size == b.size && a.bus_type == b.bus_type && a.model == b.model && a.serial == b.serial && a.sector_size == b.sector_size
+}
+
+/// Runs `dism /Apply-Image`, reporting its percentage; kills it on cancel.
+fn dism_apply(wim: &Path, index: u32, dir: &str, ui: &dyn JobUi) -> Result<(), String> {
+    let mut child = Command::new(system32("dism.exe"))
+        .args([
+            "/English",
+            "/Apply-Image",
+            &format!("/ImageFile:{}", wim.display()),
+            &format!("/Index:{index}"),
+            &format!("/ApplyDir:{dir}"),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run dism: {e}"))?;
+    let mut out = child.stdout.take().unwrap();
+    let mut all = String::new();
+    let mut buf = [0u8; 4096];
+    let cancel = ui.cancel_flag();
+    // Read on this thread; a watcher thread kills dism if the user cancels.
+    let pid = child.id();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_w = done.clone();
+    let watch = std::thread::spawn(move || loop {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = Command::new(system32("taskkill.exe")).args(["/PID", &pid.to_string(), "/T", "/F"]).output();
+            return;
+        }
+        if done_w.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    });
+    loop {
+        let n = out.read(&mut buf).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        let chunk = String::from_utf8_lossy(&buf[..n]).to_string();
+        all.push_str(&chunk);
+        // Progress looks like "[====   45.0%   ]"; take the last percentage seen.
+        if let Some(p) = chunk.rfind('%') {
+            let head = &chunk[..p];
+            let start = head.rfind(|c: char| !(c.is_ascii_digit() || c == '.')).map(|i| i + 1).unwrap_or(0);
+            if let Ok(pct) = head[start..].parse::<f64>() {
+                ui.progress(Stage::Apply, (pct * 10.0) as u64, 1000);
+            }
+        }
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = watch.join();
+    if ui.cancelled() {
+        return Err(CANCELLED.into());
+    }
+    if !status.success() {
+        let mut err = String::new();
+        if let Some(mut e) = child.stderr.take() {
+            let _ = e.read_to_string(&mut err);
+        }
+        let text = all + &err;
+        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty() && !l.contains('%')).map(str::trim).collect();
+        return Err(format!(
+            "applying the image failed (dism exit code {}):\n{}",
+            status.code().unwrap_or(-1),
+            lines[lines.len().saturating_sub(6)..].join("\n")
+        ));
+    }
+    Ok(())
+}
+
+/// Erases disk `prep.check.disk`, lays out UEFI/GPT, applies the image and installs boot files.
+/// Returns a summary for the user.
+pub fn apply_to_disk(prep: &ApplyPrep, ui: &dyn JobUi) -> Result<String, String> {
+    let t0 = Instant::now();
+    let n = prep.check.disk.number;
+    // Fresh check: must match what the user confirmed.
+    let fresh = prepare_apply(&prep.wim, prep.image.index, n, prep.allow_physical)?;
+    if fresh.refused() {
+        return Err(format!("disk {n} is now refused:\n{}", fresh.check.refusals.join("\n")));
+    }
+    if fresh.check.disk != prep.check.disk || fresh.check.volumes != prep.check.volumes || fresh.image != prep.image {
+        return Err(format!("disk {n} or the image changed since you confirmed; nothing was written"));
+    }
+    ui.progress(Stage::Apply, 0, 1000);
+    ui.message(&format!("writing a new partition table to disk {n}..."));
+    let mut t = DiskTarget::open(&fresh.check).map_err(|e| format!("{e}; nothing was written"))?;
+    t.write_new_gpt(&fresh.layout).map_err(|e| format!("disk {n}: {e}"))?;
+    t.close();
+    if ui.cancelled() {
+        return Err(CANCELLED.into());
+    }
+
+    // The new volumes, by disk and offset; then the same identity check before formatting.
+    let (esp_off, win_off) = (fresh.layout[0].0, fresh.layout[2].0);
+    let esp_vol = volume_at(n, esp_off).ok_or("the new EFI system partition did not appear")?;
+    let win_vol = volume_at(n, win_off).ok_or("the new Windows partition did not appear")?;
+    let now = query_disk(n).map_err(|e| format!("cannot re-check disk {n}: {e}"))?;
+    let offs: Vec<u64> = now.partitions.iter().map(|p| p.offset).collect();
+    if !same_disk(&now, &fresh.check.disk) || offs != vec![esp_off, fresh.layout[1].0, win_off] {
+        return Err(format!("disk {n} does not look like the disk just partitioned; stopping before formatting"));
+    }
+    let s = TempLetter::mount(&esp_vol)?;
+    let w = TempLetter::mount(&win_vol)?;
+    ui.message(&format!("formatting the EFI system partition (FAT32) as {}...", s.drive()));
+    run("format.com", &[&s.drive(), "/FS:FAT32", "/Q", "/Y", "/V:SYSTEM"]).map_err(|e| format!("formatting the EFI system partition: {e}"))?;
+    ui.message(&format!("formatting the Windows partition (NTFS) as {}...", w.drive()));
+    run("format.com", &[&w.drive(), "/FS:NTFS", "/Q", "/Y", "/V:Windows"]).map_err(|e| format!("formatting the Windows partition: {e}"))?;
+    if ui.cancelled() {
+        return Err(CANCELLED.into());
+    }
+
+    ui.message(&format!("applying {} (index {})...", prep.image.name, prep.image.index));
+    dism_apply(&prep.wim, prep.image.index, &w.root(), ui)?;
+
+    let windir = format!("{}Windows", w.root());
+    let boot = if Path::new(&format!("{windir}\\System32\\config\\SYSTEM")).is_file() {
+        ui.message("installing the boot files (bcdboot)...");
+        let sd = s.drive();
+        let mut args = vec![windir.as_str(), "/s", sd.as_str(), "/f", "UEFI"];
+        // Never touch this computer's own firmware boot menu, except in the rescue environment
+        // where the target is this computer's disk (like Windows Setup does).
+        if !crate::pe::is_winpe() || fresh.check.disk.bus_type == BUS_FILE_BACKED_VIRTUAL {
+            args.push("/nofirmwaresync");
+        }
+        run("bcdboot.exe", &args).map_err(|e| format!("installing the boot files: {e}"))?;
+        "boot files installed (UEFI)".to_string()
+    } else {
+        "the image has no Windows folder, so no boot files were installed (data image?)".to_string()
+    };
+    drop(w);
+    drop(s);
+    // Windows may have given the (then basic data) ESP a letter of its own: an ESP has none.
+    if let Some(l) = existing_letter(&esp_vol) {
+        let mp = wide(&format!("{l}:\\"));
+        unsafe { windows_sys::Win32::Storage::FileSystem::DeleteVolumeMountPointW(mp.as_ptr()) };
+    }
+    ui.message("marking partition 1 as the EFI system partition...");
+    set_gpt_type(&fresh.check.disk, esp_off, ESP_TYPE)?;
+    ui.progress(Stage::Apply, 1000, 1000);
+    Ok(format!(
+        "Applied {} (index {}) to disk {n} in {}.\n{}.",
+        prep.image.name,
+        prep.image.index,
+        crate::jobs::fmt_dur(t0.elapsed().as_secs_f64()),
+        boot
+    ))
+}

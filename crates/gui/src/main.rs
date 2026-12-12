@@ -33,6 +33,7 @@ const ID_CANCEL: i32 = 107;
 const ID_PRESET: i32 = 108;
 /// "Create rescue ISO..." on Windows, "Command prompt" in WinPE.
 const ID_TOOL: i32 = 109;
+const ID_APPLY: i32 = 110;
 
 const WM_JOB_PROGRESS: u32 = WM_APP + 1;
 const WM_JOB_MESSAGE: u32 = WM_APP + 2;
@@ -45,6 +46,7 @@ enum JobKind {
     Restore,
     Rescue,
     Drivers,
+    Apply,
 }
 
 struct DiskRow {
@@ -60,6 +62,7 @@ struct Ctl {
     backup: HWND,
     verify: HWND,
     restore: HWND,
+    apply: HWND,
     newvhd: HWND,
     detach: HWND,
     tool: HWND,
@@ -174,6 +177,7 @@ fn on_progress(stage: Stage, done: u64, total: u64) {
         let text = match stage {
             Stage::Plan => "Planning (taking a VSS snapshot, reading the NTFS bitmaps)...".to_string(),
             Stage::Grow => "Extending the partition...".to_string(),
+            Stage::Apply => format!("Applying the Windows image: {:.1}%   elapsed {}", done as f64 / 10.0, fmt_dur(j.stage_start.elapsed().as_secs_f64())),
             Stage::Rescue => format!("Building the rescue ISO: step {} of {}...", (done + 1).min(total), total),
             _ => {
                 let rate = done as f64 / el;
@@ -221,7 +225,7 @@ fn on_done(kind: JobKind, r: Result<String, String>) {
         unsafe { DestroyWindow(hwnd) };
         return;
     }
-    if kind == JobKind::Restore || kind == JobKind::Drivers {
+    if kind == JobKind::Restore || kind == JobKind::Drivers || kind == JobKind::Apply {
         refresh_disks();
     }
     if kind == JobKind::Drivers {
@@ -296,6 +300,7 @@ fn update_buttons() {
         enable(a.c.backup, !busy && sel.is_some());
         enable(a.c.verify, !busy);
         enable(a.c.restore, !busy && virt);
+        enable(a.c.apply, !busy && virt);
         enable(a.c.newvhd, !busy);
         enable(a.c.detach, !busy);
         enable(a.c.tool, !busy);
@@ -389,6 +394,20 @@ fn act_restore(hwnd: HWND) {
     );
 }
 
+fn act_apply(hwnd: HWND) {
+    let Some(d) = selected_disk() else { return };
+    let Some(prep) = dialogs::apply_wim(hwnd, d.number) else {
+        log_line("apply cancelled at the confirmation screen; nothing was written");
+        return;
+    };
+    let n = d.number;
+    start_job(
+        JobKind::Apply,
+        &format!("Apply {} (index {}) to disk {n}", prep.wim.display(), prep.image.index),
+        Box::new(move |ui| wincore::wim::apply_to_disk(&prep, ui)),
+    );
+}
+
 fn act_newvhd(hwnd: HWND) {
     let Some(n) = dialogs::new_test_disk(hwnd) else { return };
     refresh_disks();
@@ -429,6 +448,8 @@ fn act_cancel(hwnd: HWND) {
         "Cancel the restore?\n\nThe target disk will be left incomplete and unusable until it is restored again."
     } else if kind == JobKind::Rescue {
         "Stop building the rescue ISO?"
+    } else if kind == JobKind::Apply {
+        "Cancel applying the image?\n\nThe target disk will be left incomplete and will not boot."
     } else {
         "Cancel the backup? The unfinished image file is deleted."
     };
@@ -506,7 +527,7 @@ fn layout(a: &App) {
     place(a.c.list, m, list_top, w - 2 * m, list_h);
     let mut y = list_top + list_h + px(8.0);
     let mut x = m;
-    for (b, bw) in [(a.c.refresh, 80.0), (a.c.backup, 120.0), (a.c.verify, 110.0), (a.c.restore, 165.0), (a.c.newvhd, 150.0), (a.c.detach, 160.0), (a.c.tool, 140.0)] {
+    for (b, bw) in [(a.c.refresh, 80.0), (a.c.backup, 120.0), (a.c.verify, 110.0), (a.c.restore, 165.0), (a.c.apply, 160.0), (a.c.newvhd, 150.0), (a.c.detach, 160.0), (a.c.tool, 140.0)] {
         place(b, x, y, px(bw), bh);
         x += px(bw) + px(6.0);
     }
@@ -534,6 +555,7 @@ fn create_controls(hwnd: HWND) {
         backup: button(hwnd, "Back up disk...", ID_BACKUP),
         verify: button(hwnd, "Verify image...", ID_VERIFY),
         restore: button(hwnd, "Restore image to disk...", ID_RESTORE),
+        apply: button(hwnd, "Apply Windows image...", ID_APPLY),
         newvhd: button(hwnd, "New test virtual disk...", ID_NEWVHD),
         detach: button(hwnd, "Detach test virtual disk...", ID_DETACH),
         tool: button(hwnd, if wincore::pe::is_winpe() { "Command prompt" } else { "Create rescue ISO..." }, ID_TOOL),
@@ -578,7 +600,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_GETMINMAXINFO => {
             let mm = &mut *(lp as *mut MINMAXINFO);
-            mm.ptMinTrackSize = POINT { x: 1100, y: 560 };
+            mm.ptMinTrackSize = POINT { x: 1300, y: 560 };
             0
         }
         WM_DPICHANGED => {
@@ -610,6 +632,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 ID_RESTORE => act_restore(hwnd),
                 ID_NEWVHD => act_newvhd(hwnd),
                 ID_DETACH => act_detach(hwnd),
+                ID_APPLY => act_apply(hwnd),
                 ID_TOOL => act_tool(hwnd),
                 ID_CANCEL => act_cancel(hwnd),
                 _ => {}
@@ -651,6 +674,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some(k) => {
                     let msg = if k == JobKind::Restore {
                         "A restore is running. Stop it and close?\n\nThe target disk will be left incomplete."
+                    } else if k == JobKind::Apply {
+                        "A Windows image is being applied. Stop it and close?\n\nThe target disk will be left incomplete."
                     } else if k == JobKind::Rescue {
                         "The rescue ISO is being built. Stop it and close?"
                     } else {
@@ -714,7 +739,7 @@ fn main() {
         );
         // Size for the monitor's DPI.
         let s = dpi_scale(hwnd);
-        SetWindowPos(hwnd, null_hwnd(), 0, 0, (1260.0 * s) as i32, (760.0 * s) as i32, SWP_NOMOVE | SWP_NOZORDER);
+        SetWindowPos(hwnd, null_hwnd(), 0, 0, (1400.0 * s) as i32, (760.0 * s) as i32, SWP_NOMOVE | SWP_NOZORDER);
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             if IsDialogMessageW(hwnd, &msg) == 0 {

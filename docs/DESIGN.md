@@ -60,6 +60,12 @@ BitLocker: volumes must be unlocked; image holds the decrypted view; restored vo
 - Full integrity pre-check of the image before touching the target.
 - Never wipe automatically. Restore log written to the image drive.
 
+### Apply a Windows image (.wim / .esd) (added 2026-12-11, owner request)
+- Second write path besides `.cimg` restore: erase a whole disk, create a UEFI/GPT layout (EFI system 260 MiB FAT32, MSR 16 MiB, Windows NTFS rest, 1 MiB aligned), `dism /Apply-Image` the chosen index, then `bcdboot <W>\Windows /s <S> /f UEFI` (only if the image has `Windows\System32\config\SYSTEM`). v1: UEFI/GPT only, `.swm` refused, no driver injection yet.
+- Same gate as restore: `check_target` (image file's disk and system disks protected; desktop = VHD only; WinPE = physical allowed with typed disk number), fresh re-check must match the confirmed one, then `DiskTarget::open` (lock, dismount, identity on the write handle). The partition table is written through that handle (IOCTL_DISK_CREATE_DISK + SET_DRIVE_LAYOUT_EX), never `diskpart clean`.
+- The ESP is created as basic data (so it can get a temporary letter for format + bcdboot) and retyped to ESP at the end.
+- Firmware boot menu: on the desktop and for virtual disks bcdboot runs with `/nofirmwaresync` (host NVRAM never changes; verified by comparing `bcdedit /enum firmware`). In WinPE onto a physical disk it adds the Windows Boot Manager entry, like Windows Setup.
+
 ## 6. Secure Boot strategy
 
 1. Same-mode restore copies the EFI partition byte-for-byte. Boot binaries are never edited, patched or re-signed.
@@ -120,6 +126,7 @@ Clean-room. Document behavior and architecture only. Static analysis first (inst
 ## 10b. Status (2026-12-11)
 
 Done: `docs/FORMAT.md` v1.0 spec; `imgcore` (writer with parallel zstd packs + CDC dedup + zero-run detection, reader, 3-level verify, uncached verify, salvage, pack-ordered restore, `AlignedSink` sector-aligned write combiner); `wincore` (disks, volumes, NTFS bitmap, VSS, planner, restore target with safety checks and volume locking); `cimg` CLI incl. `backup` and `restore-disk`; 17 passing tests. Full VSS backup of a live system disk verified (147 GiB -> 61.8 GiB). Raw-disk restore verified on VHDs: byte-identical to the file-restore reference, chkdsk clean; refusals verified for physical disks, the system disk, 4Kn targets and volumes that cannot be locked.
+WIM apply (2026-12-11): `cimg wim-info` / `wim-apply`, GUI "Apply Windows image...", verified on a scratch VHDX with the ADK winpe.wim (17,276 files present with identical sizes, hash sample identical, chkdsk clean on both volumes, BCD loader on the Windows partition, host firmware entries unchanged). Owner test: `docs/WIM-TEST.md`.
 Next: restore layout engine (target larger/smaller, backup GPT relocation, GPT/MBR, boot repair, driver injection); boot test of a restored system image in a Hyper-V VM; ISO builder; GUI. Macrium runtime pass in VM before GUI.
 
 ## 11. Build order

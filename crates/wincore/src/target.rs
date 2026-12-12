@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::ptr::null_mut;
+use windows_sys::core::GUID;
 use windows_sys::Win32::Storage::FileSystem::{
     FlushFileBuffers, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
 };
@@ -248,6 +249,67 @@ impl DiskTarget {
         drop(self);
     }
 
+    /// Replaces the partition table with a new, empty-disk GPT holding `parts`
+    /// (offset, length, type GUID, name), all 1 MiB-aligned. The first MiB of every new
+    /// partition is zeroed first so no old filesystem remounts on it. Then flushes and makes
+    /// Windows re-read the layout while the old volumes are still locked.
+    pub fn write_new_gpt(&mut self, parts: &[(u64, u64, GUID, &str)]) -> io::Result<()> {
+        use windows_sys::Win32::System::Ioctl::*;
+        for (off, len, _, _) in parts {
+            if off % MIB != 0 || len % MIB != 0 || off + len > self.size {
+                return Err(io_err(format!("bad partition {off}+{len}")));
+            }
+            let mut z = AlignedBuf::new(MIB as usize);
+            self.write_sectors(*off, z.as_mut_slice())?;
+        }
+        let h = self.h()?;
+        let mut create: CREATE_DISK = unsafe { std::mem::zeroed() };
+        create.PartitionStyle = PARTITION_STYLE_GPT;
+        create.Anonymous.Gpt = CREATE_DISK_GPT { DiskId: new_guid(), MaxPartitionCount: 128 };
+        let cb = unsafe {
+            std::slice::from_raw_parts(&create as *const _ as *const u8, std::mem::size_of::<CREATE_DISK>())
+        };
+        ioctl(h, IOCTL_DISK_CREATE_DISK, cb, &mut []).map_err(|e| io_err(format!("creating the GPT failed: {e}")))?;
+        ioctl(h, IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut [])?;
+
+        // Read back the usable range CREATE_DISK chose, then set our entries.
+        let mut cur = vec![0u8; 64 * 1024];
+        ioctl(h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut cur)?;
+        let cur_li = unsafe { &*(cur.as_ptr() as *const DRIVE_LAYOUT_INFORMATION_EX) };
+        let gpt = unsafe { cur_li.Anonymous.Gpt };
+        let usable_end = gpt.StartingUsableOffset as u64 + gpt.UsableLength as u64;
+        for (off, len, _, _) in parts {
+            if *off < gpt.StartingUsableOffset as u64 || off + len > usable_end {
+                return Err(io_err(format!("partition {off}+{len} is outside the usable area")));
+            }
+        }
+        let hdr = std::mem::offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry);
+        let esz = std::mem::size_of::<PARTITION_INFORMATION_EX>();
+        let mut buf = vec![0u8; hdr + esz * parts.len().max(1)];
+        let li = unsafe { &mut *(buf.as_mut_ptr() as *mut DRIVE_LAYOUT_INFORMATION_EX) };
+        li.PartitionStyle = PARTITION_STYLE_GPT as u32;
+        li.PartitionCount = parts.len() as u32;
+        li.Anonymous.Gpt = gpt;
+        for (i, (off, len, ty, name)) in parts.iter().enumerate() {
+            let e = unsafe { &mut *(buf.as_mut_ptr().add(hdr + i * esz) as *mut PARTITION_INFORMATION_EX) };
+            e.PartitionStyle = PARTITION_STYLE_GPT;
+            e.StartingOffset = *off as i64;
+            e.PartitionLength = *len as i64;
+            e.PartitionNumber = i as u32 + 1;
+            e.RewritePartition = 1;
+            let mut g: PARTITION_INFORMATION_GPT = unsafe { std::mem::zeroed() };
+            g.PartitionType = *ty;
+            g.PartitionId = new_guid();
+            for (j, ch) in name.encode_utf16().take(35).enumerate() {
+                g.Name[j] = ch;
+            }
+            e.Anonymous.Gpt = g;
+        }
+        let h = self.h()?;
+        ioctl(h, IOCTL_DISK_SET_DRIVE_LAYOUT_EX, &buf, &mut []).map_err(|e| io_err(format!("writing the partition table failed: {e}")))?;
+        self.flush()
+    }
+
     fn h(&self) -> io::Result<&Handle> {
         self.dev.as_ref().ok_or_else(|| io_err("disk target is closed".into()))
     }
@@ -287,6 +349,61 @@ impl SectorDevice for DiskTarget {
 }
 
 const IOCTL_DISK_GET_DRIVE_LAYOUT_EX: u32 = 0x0007_0050;
+
+/// Changes the GPT type of the partition at `offset` on disk `expected.number` (identity
+/// re-checked first). Used to turn a freshly prepared FAT32 partition into the EFI system
+/// partition after it was formatted and given boot files (Windows does not mount ESPs).
+pub fn set_gpt_type(expected: &DiskInfo, offset: u64, ty: GUID) -> Result<(), String> {
+    use windows_sys::Win32::System::Ioctl::*;
+    let n = expected.number;
+    let now = query_disk(n).map_err(|e| format!("cannot re-check disk {n}: {e}"))?;
+    if now.size != expected.size || now.bus_type != expected.bus_type || now.model != expected.model || now.serial != expected.serial {
+        return Err(format!("disk {n} is no longer the target disk; not changing it"));
+    }
+    let h = open(&disk_path(n), GENERIC_READ | GENERIC_WRITE, 0).map_err(|e| format!("cannot open disk {n}: {e}"))?;
+    let mut cur = vec![0u8; 64 * 1024];
+    ioctl(&h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut cur).map_err(|e| e.to_string())?;
+    let li = unsafe { &*(cur.as_ptr() as *const DRIVE_LAYOUT_INFORMATION_EX) };
+    if li.PartitionStyle as i32 != PARTITION_STYLE_GPT as i32 {
+        return Err(format!("disk {n} is not GPT"));
+    }
+    let hdr = std::mem::offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry);
+    let esz = std::mem::size_of::<PARTITION_INFORMATION_EX>();
+    let count = li.PartitionCount as usize;
+    let mut buf = cur[..hdr + esz * count].to_vec();
+    let li2 = unsafe { &mut *(buf.as_mut_ptr() as *mut DRIVE_LAYOUT_INFORMATION_EX) };
+    let first = li2.PartitionEntry.as_mut_ptr();
+    let mut found = false;
+    for i in 0..count {
+        let p = unsafe { &mut *first.add(i) };
+        if p.StartingOffset as u64 == offset {
+            p.Anonymous.Gpt.PartitionType = ty;
+            found = true;
+        }
+        p.RewritePartition = 1;
+    }
+    if !found {
+        return Err(format!("no partition at offset {offset} on disk {n}"));
+    }
+    ioctl(&h, IOCTL_DISK_SET_DRIVE_LAYOUT_EX, &buf, &mut []).map_err(|e| format!("changing the partition type failed: {e}"))?;
+    let _ = ioctl(&h, IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut []);
+    Ok(())
+}
+
+/// A random (version 4) GUID.
+pub fn new_guid() -> GUID {
+    use std::hash::{BuildHasher, Hasher};
+    let mut words = [0u64; 2];
+    for (i, w) in words.iter_mut().enumerate() {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(i as u64);
+        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+        *w = h.finish();
+    }
+    let v = ((words[0] as u128) << 64 | words[1] as u128) & !(0xF000u128 << 64) | (0x4000u128 << 64);
+    let v = v & !(0xC000u128 << 48) | (0x8000u128 << 48);
+    GUID::from_u128(v)
+}
 const IOCTL_DISK_GROW_PARTITION: u32 = 0x0007_C0D0;
 const FSCTL_EXTEND_VOLUME: u32 = 0x0009_00F0;
 const MIB: u64 = 1 << 20;
@@ -306,7 +423,7 @@ fn gpt_usable_end(h: &Handle) -> Option<u64> {
 
 /// The mounted volume (GUID path, no trailing backslash) whose extent starts at `offset` on
 /// disk `n`. Waits up to ~10 s: right after a restore Windows is still remounting.
-fn volume_at(n: u32, offset: u64) -> Option<String> {
+pub fn volume_at(n: u32, offset: u64) -> Option<String> {
     for _ in 0..20 {
         for (guid, ext) in all_volumes() {
             if let Ok(v) = ext {

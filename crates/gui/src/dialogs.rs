@@ -193,6 +193,7 @@ impl ConfirmRestore {
         };
         set_text(self.summary, &text);
         enable(self.typed, ok && self.need_typed);
+        unsafe { ShowWindow(self.typed, if ok && self.need_typed { SW_SHOW } else { SW_HIDE }) };
         set_text(
             self.typed_label,
             if self.need_typed { "This is a real disk. To confirm, type its disk number:" } else { "" },
@@ -598,4 +599,190 @@ pub fn rescue_iso(owner: HWND) -> Option<wincore::rescue::RescueOptions> {
     };
     let any = run_modal(owner, "Create rescue ISO", 760.0, 380.0, Box::new(d));
     any.downcast::<RescueIso>().ok().and_then(|c| c.result)
+}
+
+// ---------------------------------------------------------------- apply a Windows image (.wim)
+
+const ID_EDITION: i32 = 305;
+
+struct ApplyWim {
+    disk: u32,
+    wim: Option<PathBuf>,
+    images: Vec<wincore::wim::WimImage>,
+    prep: Option<wincore::wim::ApplyPrep>,
+    result: Option<wincore::wim::ApplyPrep>,
+    need_typed: bool,
+    l_file: HWND,
+    file: HWND,
+    browse: HWND,
+    l_edition: HWND,
+    edition: HWND,
+    summary: HWND,
+    typed_label: HWND,
+    typed: HWND,
+    warn: HWND,
+    ok: HWND,
+    cancel: HWND,
+}
+
+impl ApplyWim {
+    fn typed_ok(&self) -> bool {
+        !self.need_typed || get_text(self.typed).trim() == self.disk.to_string()
+    }
+
+    fn load(&mut self, h: HWND, p: PathBuf) {
+        set_text(self.file, &p.to_string_lossy());
+        match wincore::wim::list_images(&p) {
+            Ok(v) => {
+                let items: Vec<String> = v.iter().map(|i| format!("{}: {} ({})", i.index, i.name, fmt_bytes(i.size))).collect();
+                combo_set(self.edition, &items, 0);
+                self.images = v;
+                self.wim = Some(p);
+            }
+            Err(e) => {
+                error(h, &format!("Cannot read the image file:\n{e}"));
+                combo_set(self.edition, &[], 0);
+                self.images.clear();
+                self.wim = None;
+            }
+        }
+        self.recompute();
+    }
+
+    fn recompute(&mut self) {
+        self.prep = None;
+        let (text, ok) = match (&self.wim, self.images.get(combo_sel(self.edition))) {
+            (Some(w), Some(img)) => match wincore::wim::prepare_apply(w, img.index, self.disk, wincore::pe::is_winpe()) {
+                Ok(p) => {
+                    let ok = !p.refused();
+                    self.need_typed = p.check.disk.bus_type != wincore::target::BUS_FILE_BACKED_VIRTUAL;
+                    let t = p.summary().join("\r\n");
+                    self.prep = Some(p);
+                    (t, ok)
+                }
+                Err(e) => (format!("Cannot use disk {}:\r\n{e}", self.disk), false),
+            },
+            _ => ("Choose a .wim or .esd file.".to_string(), false),
+        };
+        set_text(self.summary, &text);
+        enable(self.typed, ok && self.need_typed);
+        set_text(self.typed_label, if ok && self.need_typed { "This is a real disk. To confirm, type its disk number:" } else { "" });
+        set_text(
+            self.warn,
+            &if ok {
+                format!("Everything currently on disk {} will be erased. This cannot be undone.", self.disk)
+            } else {
+                String::new()
+            },
+        );
+        enable(self.ok, ok && self.typed_ok());
+    }
+}
+
+impl Dialog for ApplyWim {
+    fn fonts(&mut self, s: f32) {
+        send(self.summary, WM_SETFONT, mono_font(s) as usize, 1);
+    }
+
+    fn create(&mut self, h: HWND) {
+        self.l_file = label(h, "Windows image (.wim / .esd):");
+        self.file = edit(h, "", 0, false);
+        self.browse = button(h, "Choose...", ID_BROWSE);
+        self.l_edition = label(h, "Edition / image:");
+        self.edition = combo(h, ID_EDITION);
+        self.summary = edit(h, "", 0, true);
+        self.typed_label = label(h, "");
+        self.typed = edit(h, "", ID_TYPED, false);
+        self.warn = label(h, "");
+        self.ok = button(h, &format!("Erase disk {} and apply", self.disk), ID_OK);
+        self.cancel = button(h, "Cancel", ID_CANCEL);
+        self.recompute();
+    }
+
+    fn layout(&self, w: i32, h: i32, s: f32) {
+        let px = |v: f32| (v * s) as i32;
+        let m = px(12.0);
+        let lw = px(190.0);
+        place(self.l_file, m, m + px(4.0), lw, px(20.0));
+        place(self.file, m + lw, m, w - 3 * m - lw - px(100.0), px(24.0));
+        place(self.browse, w - m - px(100.0), m - px(1.0), px(100.0), px(27.0));
+        let y = m + px(38.0);
+        place(self.l_edition, m, y + px(4.0), lw, px(20.0));
+        place(self.edition, m + lw, y, w - 2 * m - lw, px(300.0));
+        let top = y + px(38.0);
+        let bottom = h - m - px(30.0);
+        place(self.summary, m, top, w - 2 * m, bottom - px(70.0) - top);
+        place(self.typed_label, m, bottom - px(60.0), w - 2 * m - px(90.0), px(22.0));
+        place(self.typed, w - m - px(80.0), bottom - px(64.0), px(80.0), px(24.0));
+        place(self.warn, m, bottom - px(30.0), w - 2 * m, px(22.0));
+        place(self.cancel, w - m - px(100.0), bottom, px(100.0), px(30.0));
+        place(self.ok, w - m - px(100.0) - px(8.0) - px(220.0), bottom, px(220.0), px(30.0));
+    }
+
+    fn command(&mut self, h: HWND, id: i32, code: u32) -> bool {
+        match id {
+            ID_BROWSE => {
+                let f = [("Windows images (*.wim; *.esd)", "*.wim;*.esd"), ("All files", "*.*")];
+                if let Some(p) = file_dialog(h, false, "Choose a Windows image", &f, "wim", "") {
+                    self.load(h, p);
+                }
+                false
+            }
+            ID_EDITION if code == CBN_SELCHANGE => {
+                self.recompute();
+                false
+            }
+            ID_TYPED if code == EN_CHANGE => {
+                enable(self.ok, self.prep.as_ref().is_some_and(|p| !p.refused()) && self.typed_ok());
+                false
+            }
+            ID_OK => {
+                if !self.typed_ok() {
+                    return false;
+                }
+                match self.prep.take() {
+                    Some(p) if !p.refused() => {
+                        self.result = Some(p);
+                        true
+                    }
+                    other => {
+                        self.prep = other;
+                        false
+                    }
+                }
+            }
+            ID_CANCEL => true,
+            _ => false,
+        }
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+/// Choose a .wim/.esd and edition for disk `disk`, show the plan, confirm.
+pub fn apply_wim(owner: HWND, disk: u32) -> Option<wincore::wim::ApplyPrep> {
+    let n = null_hwnd();
+    let d = ApplyWim {
+        disk,
+        wim: None,
+        images: Vec::new(),
+        prep: None,
+        result: None,
+        need_typed: false,
+        l_file: n,
+        file: n,
+        browse: n,
+        l_edition: n,
+        edition: n,
+        summary: n,
+        typed_label: n,
+        typed: n,
+        warn: n,
+        ok: n,
+        cancel: n,
+    };
+    let any = run_modal(owner, "Apply a Windows image to a disk", 900.0, 560.0, Box::new(d));
+    any.downcast::<ApplyWim>().ok().and_then(|c| c.result)
 }

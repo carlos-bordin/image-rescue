@@ -32,7 +32,7 @@ so the owner decides.
 | Drivers of this PC in rescue media | auto-harvested (storage + network) | auto-harvested, on by default: present PCI/USB storage, network (not Wi-Fi) and USB controllers whose INF WinPE lacks, copied from the DriverStore, added with offline DISM; plus an optional drivers folder | have (2026-12-13) |
 | Network shares | "map network drive" in the rescue UI | "Network folder..." (GUI) / `net-map` (CLI): native WNet calls, works in WinPE; images on a share can be backed up to and restored from; a share of this PC is matched to its local disk by volume serial (protection still applies) | have (2026-12-13) |
 | Boot menu entry for rescue on the local disk | yes (WinRE/WinPE on the local disk) | no | missing |
-| Boot repair | "Fix Windows boot problems" (UEFI and BIOS) | `boot-repair`, UEFI/GPT only | partial (no BIOS/MBR) |
+| Boot repair | "Fix Windows boot problems" (UEFI and BIOS) | `boot-repair` / "Repair boot...": GPT -> bcdboot UEFI onto the ESP; MBR -> bcdboot BIOS onto the active (or Windows) partition, bootsect /nt60 /mbr, partition marked active | have (2026-12-13; BIOS repair boot-tested in a Gen1 VM) |
 | Restore to different hardware | ReDeploy (paid) | "New hardware...": DISM driver injection plus boot-start storage services | have (first version, untested on real hardware) |
 | Boot compatibility checks | no | rescue environment: before restore/clone the image's boot mode (UEFI/GPT vs BIOS/MBR) vs how this PC started; after restore/clone the restored Windows vs this PC's storage controllers (driver present, starts at boot), pointing to "New hardware..."; `cimg boot-check` | **better** (2026-12-13; Secure Boot signer check still open) |
 | Safety | disk picker | protected disks, a typed disk number for real disks in WinPE, fresh re-check before each write | **better** |
@@ -52,7 +52,7 @@ so the owner decides.
 3. DONE 2026-12-13 (without a format change: checks read the image layout and the restored Windows). **Windows info in the image** (build, firmware mode, boot manager signer), then **pre-restore
    warnings**: a UEFI/BIOS mismatch with the PC running the restore, a 2023-signed boot manager
    when the target may not trust it, and a pointer to "Repair boot" / "New hardware".
-4. **BIOS/MBR boot repair**: `bcdboot /f BIOS`, `bootsect /nt60`, active partition.
+4. DONE 2026-12-13. **BIOS/MBR boot repair**: `bcdboot /f BIOS`, `bootsect /nt60`, active partition.
 5. **Delta restore**: read the target, write only the blocks that differ. This builds on the
    read-back path.
 

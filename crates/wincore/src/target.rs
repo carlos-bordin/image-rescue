@@ -808,3 +808,64 @@ pub fn reset_partition_attributes(n: u32, count: usize) -> Vec<String> {
     }
     errs
 }
+
+/// MBR disk `n`: offset of the active (boot) partition, if any.
+pub fn mbr_active(n: u32) -> io::Result<Option<u64>> {
+    use windows_sys::Win32::System::Ioctl::*;
+    let h = open(&disk_path(n), GENERIC_READ, 0)?;
+    let mut cur = vec![0u8; 64 * 1024];
+    ioctl(&h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut cur)?;
+    let li = unsafe { &*(cur.as_ptr() as *const DRIVE_LAYOUT_INFORMATION_EX) };
+    if li.PartitionStyle as i32 != PARTITION_STYLE_MBR as i32 {
+        return Ok(None);
+    }
+    let first = li.PartitionEntry.as_ptr();
+    for i in 0..li.PartitionCount as usize {
+        let p = unsafe { &*first.add(i) };
+        if unsafe { p.Anonymous.Mbr.PartitionType } != 0 && unsafe { p.Anonymous.Mbr.BootIndicator } as u8 != 0 {
+            return Ok(Some(p.StartingOffset as u64));
+        }
+    }
+    Ok(None)
+}
+
+/// Marks the partition at `offset` as the only active one on MBR disk `expected.number`
+/// (re-checked first). Only the boot flags change.
+pub fn set_mbr_active(expected: &DiskInfo, offset: u64) -> Result<(), String> {
+    use windows_sys::Win32::System::Ioctl::*;
+    let n = expected.number;
+    let now = query_disk(n).map_err(|e| format!("cannot re-check disk {n}: {e}"))?;
+    if now.size != expected.size || now.bus_type != expected.bus_type || now.model != expected.model || now.serial != expected.serial {
+        return Err(format!("disk {n} is no longer the target disk; not changing it"));
+    }
+    let h = open(&disk_path(n), GENERIC_READ | GENERIC_WRITE, 0).map_err(|e| format!("cannot open disk {n}: {e}"))?;
+    let mut cur = vec![0u8; 64 * 1024];
+    ioctl(&h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut cur).map_err(|e| e.to_string())?;
+    let li = unsafe { &*(cur.as_ptr() as *const DRIVE_LAYOUT_INFORMATION_EX) };
+    if li.PartitionStyle as i32 != PARTITION_STYLE_MBR as i32 {
+        return Err(format!("disk {n} is not MBR"));
+    }
+    let hdr = std::mem::offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry);
+    let esz = std::mem::size_of::<PARTITION_INFORMATION_EX>();
+    let count = li.PartitionCount as usize;
+    let mut buf = cur[..hdr + esz * count].to_vec();
+    let li2 = unsafe { &mut *(buf.as_mut_ptr() as *mut DRIVE_LAYOUT_INFORMATION_EX) };
+    let first = li2.PartitionEntry.as_mut_ptr();
+    let mut found = false;
+    for i in 0..count {
+        let p = unsafe { &mut *first.add(i) };
+        if unsafe { p.Anonymous.Mbr.PartitionType } == 0 {
+            continue;
+        }
+        let on = p.StartingOffset as u64 == offset;
+        found |= on;
+        p.Anonymous.Mbr.BootIndicator = on as _;
+        p.RewritePartition = 1;
+    }
+    if !found {
+        return Err(format!("no partition at offset {offset} on disk {n}"));
+    }
+    ioctl(&h, IOCTL_DISK_SET_DRIVE_LAYOUT_EX, &buf, &mut []).map_err(|e| format!("marking the partition active failed: {e}"))?;
+    let _ = ioctl(&h, IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut []);
+    Ok(())
+}

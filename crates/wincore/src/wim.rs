@@ -434,8 +434,11 @@ pub fn apply_to_disk(prep: &ApplyPrep, ui: &dyn JobUi) -> Result<String, String>
 pub struct BootRepairPrep {
     pub check: TargetCheck,
     pub allow_physical: bool,
-    /// Offsets of the EFI system partition and the Windows partition.
+    /// Offsets of the system partition (EFI system partition on GPT; on MBR the active
+    /// partition, or the Windows partition) and the Windows partition.
     pub esp: Option<u64>,
+    /// MBR disk: legacy BIOS boot files + boot code.
+    pub bios: bool,
     pub windows: Option<u64>,
     pub problems: Vec<String>,
 }
@@ -449,7 +452,15 @@ impl BootRepairPrep {
         let d = &self.check.disk;
         let num = |off: Option<u64>| d.partitions.iter().find(|p| Some(p.offset) == off).map(|p| p.number).unwrap_or(0);
         let mut v = vec![format!("Disk {} - {} {} [{}], serial '{}', {}", d.number, d.vendor, d.model, d.bus_name(), d.serial, fmt_bytes(d.size))];
-        if let (Some(e), Some(w)) = (self.esp, self.windows) {
+        if let (Some(e), Some(w), true) = (self.esp, self.windows, self.bios) {
+            v.push(format!("Windows: partition {} (at {}); system partition: partition {} (at {})", num(Some(w)), w, num(Some(e)), e));
+            v.push(
+                "MBR disk (legacy BIOS boot): bcdboot rebuilds the boot files (BCD store, bootmgr) on the system partition from that Windows, \
+                 bootsect writes the Windows boot code into the disk's MBR and the system partition's boot sector, and the system partition \
+                 is marked active. Nothing else is written."
+                    .into(),
+            );
+        } else if let (Some(e), Some(w)) = (self.esp, self.windows) {
             v.push(format!("Windows: partition {} (at {}); EFI system partition: partition {} (at {})", num(Some(w)), w, num(Some(e)), e));
             v.push("bcdboot rebuilds the boot files (BCD store, boot manager, fallback BOOTX64.EFI) on the EFI system partition from that Windows. Nothing else is written.".into());
             v.push(if crate::pe::is_winpe() && d.bus_type != BUS_FILE_BACKED_VIRTUAL {
@@ -483,8 +494,35 @@ pub fn prepare_boot_repair(disk: u32, allow_physical: bool) -> Result<BootRepair
         .map_err(|e| format!("cannot check disk {disk}: {e}"))?;
     let mut problems = Vec::new();
     let d = &check.disk;
-    if !matches!(d.style, crate::disk::Style::Gpt) {
-        problems.push("only GPT (UEFI) disks can be repaired for now".into());
+    let bios = matches!(d.style, crate::disk::Style::Mbr);
+    if !bios && !matches!(d.style, crate::disk::Style::Gpt) {
+        problems.push("the disk has no partition table".into());
+    }
+    if bios {
+        if !check.refusals.is_empty() {
+            return Ok(BootRepairPrep { esp: None, bios, windows: None, problems, check, allow_physical });
+        }
+        let wins = windows_partitions(d);
+        let windows = match wins.as_slice() {
+            [one] => Some(*one),
+            [] => {
+                problems.push("no partition with a Windows folder (Windows\\System32\\config\\SYSTEM) on this disk".into());
+                None
+            }
+            _ => {
+                problems.push("more than one Windows installation on this disk; repair it with bcdboot by hand".into());
+                None
+            }
+        };
+        // The active partition holds the boot files ("System Reserved"), if it is a file system
+        // bcdboot can write (NTFS / FAT); otherwise the Windows partition becomes the system one.
+        let active = crate::target::mbr_active(disk).ok().flatten();
+        let fs_ok = |off: u64| d.partitions.iter().any(|p| p.offset == off && matches!(p.mbr_type, 0x07 | 0x06 | 0x0B | 0x0C | 0x0E));
+        let sys = match active {
+            Some(a) if fs_ok(a) => Some(a),
+            _ => windows,
+        };
+        return Ok(BootRepairPrep { check, allow_physical, esp: sys, bios, windows, problems });
     }
     let esps: Vec<u64> = d.partitions.iter().filter(|p| p.type_guid.eq_ignore_ascii_case(ESP_TYPE_STR)).map(|p| p.offset).collect();
     let esp = match esps.as_slice() {
@@ -500,7 +538,7 @@ pub fn prepare_boot_repair(disk: u32, allow_physical: bool) -> Result<BootRepair
     };
     // A refused disk (e.g. this computer's own) is not probed: no temporary drive letters there.
     if !check.refusals.is_empty() {
-        return Ok(BootRepairPrep { esp, windows: None, problems, check, allow_physical });
+        return Ok(BootRepairPrep { esp, bios, windows: None, problems, check, allow_physical });
     }
     let wins = windows_partitions(d);
     let windows = match wins.as_slice() {
@@ -514,7 +552,7 @@ pub fn prepare_boot_repair(disk: u32, allow_physical: bool) -> Result<BootRepair
             None
         }
     };
-    Ok(BootRepairPrep { check, allow_physical, esp, windows, problems })
+    Ok(BootRepairPrep { check, allow_physical, esp, bios, windows, problems })
 }
 
 /// Offsets of the partitions (GPT basic data, MBR NTFS) holding a Windows installation
@@ -529,6 +567,39 @@ pub(crate) fn windows_partitions(d: &DiskInfo) -> Vec<u64> {
         }
     }
     wins
+}
+
+/// MBR / legacy BIOS boot repair: bcdboot /f BIOS onto the system partition, bootsect /nt60
+/// (MBR + partition boot code), system partition marked active.
+fn repair_bios(d: &DiskInfo, sys: u64, win: u64, ui: &dyn JobUi) -> Result<String, String> {
+    let n = d.number;
+    ui.progress(Stage::Apply, 0, 4);
+    let sys_vol = volume_at(n, sys).ok_or("the system partition is not a volume")?;
+    let win_vol = volume_at(n, win).ok_or("the Windows partition is not a volume")?;
+    let w = TempLetter::mount(&win_vol)?;
+    let s = if sys == win { None } else { Some(TempLetter::mount(&sys_vol)?) };
+    let sd = s.as_ref().map(|s| s.drive()).unwrap_or_else(|| w.drive());
+    let windir = format!("{}Windows", w.root());
+    let args = [windir.as_str(), "/s", sd.as_str(), "/f", "BIOS"];
+    ui.message(&format!("bcdboot {}", args.join(" ")));
+    run("bcdboot.exe", &args).map_err(|e| format!("bcdboot failed: {e}"))?;
+    ui.progress(Stage::Apply, 1, 4);
+    let bootsect = ["/nt60", sd.as_str(), "/mbr", "/force"];
+    ui.message(&format!("bootsect {}", bootsect.join(" ")));
+    run("bootsect.exe", &bootsect).map_err(|e| format!("bootsect failed (the boot files are in place, the boot code is not): {e}"))?;
+    ui.progress(Stage::Apply, 2, 4);
+    drop(s);
+    drop(w);
+    let was_active = crate::target::mbr_active(n).ok().flatten() == Some(sys);
+    if !was_active {
+        ui.message("marking the system partition active...");
+        crate::target::set_mbr_active(d, sys)?;
+    }
+    ui.progress(Stage::Apply, 4, 4);
+    Ok(format!(
+        "Boot files rebuilt on disk {n} for legacy BIOS boot (bcdboot, bootsect /nt60 /mbr){}.",
+        if was_active { "" } else { "; the system partition is now the active partition" }
+    ))
 }
 
 /// Puts the ESP type back even when bcdboot fails halfway.
@@ -553,6 +624,9 @@ pub fn repair_boot(prep: &BootRepairPrep, ui: &dyn JobUi) -> Result<String, Stri
     }
     let (esp, win) = (fresh.esp.unwrap(), fresh.windows.unwrap());
     let d = &fresh.check.disk;
+    if fresh.bios {
+        return repair_bios(d, esp, win, ui);
+    }
     ui.progress(Stage::Apply, 0, 3);
     ui.message("giving the EFI system partition a temporary drive letter...");
     set_gpt_type(d, esp, DATA_TYPE)?;

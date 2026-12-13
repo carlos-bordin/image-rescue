@@ -27,7 +27,7 @@ USAGE:
   cimg import-mrimg <in.mrimg> <out.cimg> [--preset ..] [--no-verify]
   cimg wim-info <file.wim|.esd>
   cimg wim-apply <file.wim|.esd> <index> <disk#> [--yes] [--allow-physical]   (erase disk, UEFI/GPT, apply, bcdboot; dry run without --yes)
-  cimg boot-repair <disk#> [--yes] [--allow-physical]   (rebuild UEFI boot files with bcdboot; dry run without --yes)
+  cimg boot-repair <disk#> [--yes] [--allow-physical]   (rebuild the boot files: UEFI on GPT disks, legacy BIOS on MBR disks; dry run without --yes)
   cimg prepare-hw <disk#> [--drivers <folder>] [--yes] [--allow-physical]   (restored Windows onto other hardware: add drivers, storage drivers start at boot; dry run without --yes)
   cimg controllers   (this PC's firmware mode, storage controllers, driver packages for rescue media)
   cimg boot-check <disk#> [--allow-physical]   (read-only: would the Windows on that disk start on this PC's storage controllers?)

@@ -731,6 +731,12 @@ pub struct ExportReport {
 /// the same gated path as a restore onto a test virtual disk. With `browse`, the VHDX is then
 /// re-attached read-only so the volumes can be opened in Explorer; otherwise it is left
 /// detached (e.g. to boot it in Hyper-V). The only thing written is the new `.vhdx` file.
+/// Restores a confirmed `prep` onto a virtual disk just created (reads as zeros: Zero extents
+/// are skipped), no read-back. Used for temporary copies.
+pub(crate) fn restore_into_new_vhd(prep: &RestorePrep, ui: &dyn JobUi) -> JobResult<RestoreOutcome> {
+    restore_impl(prep, true, false, true, false, ui)
+}
+
 pub fn export_vhdx(image: &Path, out: &Path, browse: bool, ui: &dyn JobUi) -> JobResult<ExportReport> {
     if out.exists() {
         return Err(format!("{} already exists; choose a new file name", out.display()));

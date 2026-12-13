@@ -37,6 +37,8 @@ USAGE:
   cimg usb-write --build <disk#> [--bootex] [--drivers <folder>] [--no-pc-drivers] [--yes] [--no-data] [--allow-physical]   (same, but builds the rescue media from the Windows ADK first, no ISO)
   cimg restore-disk <image.cimg|.mrimg> <disk#> [--yes] [--grow PART#] [--allow-physical] [--no-readback]   (reads the disk back and compares unless --no-readback)
                                         [--zero-unallocated] [--skip-verify]
+                                        [--shrink <PART#|auto> [--work <folder>]]   (disk smaller than the image's layout: the NTFS
+                                        partition is shrunk by Windows in a temporary virtual disk, then copied over)
 
 Sources and targets are plain files for now (raw disk support comes with the
 elevated Windows layer). 'create' verifies the written image uncached unless
@@ -66,7 +68,7 @@ fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 }
 
 fn positional(args: &[String]) -> Vec<&String> {
-    let value_flags = ["--preset", "--threads", "--pack-mib", "--cdc", "--level", "--window-log", "--target-size", "--grow", "--sector", "--drivers"];
+    let value_flags = ["--preset", "--threads", "--pack-mib", "--cdc", "--level", "--window-log", "--target-size", "--grow", "--sector", "--drivers", "--shrink", "--work", "--user", "--password", "--letter"];
     let mut out = Vec::new();
     let mut skip = false;
     for a in args {
@@ -308,6 +310,29 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     return Ok(());
                 }
                 wincore::jobs::restore_mrimg(&prep, !flag(rest, "--skip-verify"), flag(rest, "--zero-unallocated"), !flag(rest, "--no-readback"), &ui)?;
+                return Ok(());
+            }
+            if let Some(sv) = opt(rest, "--shrink") {
+                // Target smaller than the image's layout: shrink a partition in a temporary copy.
+                let part = if sv == "auto" { None } else { Some(sv.parse().map_err(|_| "--shrink wants a partition number or auto")?) };
+                let work = opt(rest, "--work").map(std::path::PathBuf::from);
+                let prep = wincore::shrink::prepare_shrink_restore(&img_path, n, part, work.as_deref(), flag(rest, "--allow-physical"))?;
+                for l in prep.summary() {
+                    if l.starts_with("REFUSED") {
+                        eprintln!("{l}");
+                    } else {
+                        println!("{l}");
+                    }
+                }
+                if prep.refused() {
+                    return Err("refused, nothing was written".into());
+                }
+                if !go {
+                    println!("EVERYTHING ON DISK {n} WILL BE OVERWRITTEN. Re-run with --yes to restore.");
+                    return Ok(());
+                }
+                let (_, msg) = wincore::shrink::restore_shrink(&prep, !flag(rest, "--no-readback"), &ui)?;
+                println!("{msg}");
                 return Ok(());
             }
             // Verify first so check -> lock -> write happen back to back (disk numbers get reused).

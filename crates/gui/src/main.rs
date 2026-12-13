@@ -604,6 +604,28 @@ fn act_restore(hwnd: HWND) {
         );
         return;
     }
+    if wincore::shrink::needs_shrink(&img, d.number) {
+        // The layout does not fit: offer shrink on restore instead of a refused summary.
+        let Some((prep, readback)) = dialogs::shrink_restore(hwnd, &img, d.number) else {
+            log_line("restore cancelled at confirmation screen; nothing was written");
+            return;
+        };
+        let n = d.number;
+        start_job(
+            JobKind::Restore,
+            &format!("Restore {} to disk {n} (shrunk)", img.display()),
+            Box::new(move |ui| {
+                let (r, msg) = wincore::shrink::restore_shrink(&prep, readback, ui)?;
+                let mut s = format!("Restore finished: {} written to disk {n} in {}.\n{msg}.", fmt_bytes(r.data_bytes + r.zero_bytes), fmt_dur(r.seconds));
+                if let Some(g) = &r.grow {
+                    s.push_str(&format!("\nGrow: {g}"));
+                }
+                s.push_str(&readback_line(&r));
+                Ok(s)
+            }),
+        );
+        return;
+    }
     let Some((prep, verify_first, readback)) = dialogs::confirm_restore(hwnd, &img, d.number) else {
         log_line("restore cancelled at the confirmation screen; nothing was written");
         return;

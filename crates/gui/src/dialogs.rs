@@ -1023,6 +1023,114 @@ pub fn repair_boot(owner: HWND, disk: u32) -> Option<wincore::wim::BootRepairPre
     any.downcast::<RepairBoot>().ok().and_then(|c| c.result)
 }
 
+// ---------------------------------------------------------------- shrink on restore
+
+struct ShrinkRestore {
+    image: PathBuf,
+    disk: u32,
+    prep: Option<wincore::shrink::ShrinkPrep>,
+    result: Option<(wincore::shrink::ShrinkPrep, bool)>,
+    need_typed: bool,
+    summary: HWND,
+    readback: HWND,
+    typed_label: HWND,
+    typed: HWND,
+    ok: HWND,
+    cancel: HWND,
+}
+
+impl ShrinkRestore {
+    fn typed_ok(&self) -> bool {
+        !self.need_typed || get_text(self.typed).trim() == self.disk.to_string()
+    }
+    fn allowed(&self) -> bool {
+        self.prep.as_ref().is_some_and(|p| !p.refused())
+    }
+}
+
+impl Dialog for ShrinkRestore {
+    fn fonts(&mut self, s: f32) {
+        send(self.summary, WM_SETFONT, mono_font(s) as usize, 1);
+    }
+
+    fn create(&mut self, h: HWND) {
+        self.summary = edit(h, "", 0, true);
+        self.readback = checkbox(h, "Read the disk back afterwards and compare (recommended)", 0, true);
+        self.typed_label = label(h, "");
+        self.typed = edit(h, "", ID_TYPED, false);
+        self.ok = button(h, &format!("Shrink and restore to disk {}", self.disk), ID_OK);
+        self.cancel = button(h, "Cancel", ID_CANCEL);
+        let mut text = format!(
+            "Disk {} is smaller than the disk this image was made of, so the partitions do not fit as they are.\r\n\
+             The largest NTFS partition can be made smaller first, as Disk Management's \"Shrink volume\" does: \
+             Windows moves its files to the front, in a temporary copy. The image itself is not changed.\r\n\r\n",
+            self.disk
+        );
+        match wincore::shrink::prepare_shrink_restore(&self.image, self.disk, None, None, wincore::pe::is_winpe()) {
+            Ok(p) => {
+                self.need_typed = p.check.disk.bus_type != wincore::target::BUS_FILE_BACKED_VIRTUAL;
+                text.push_str(&p.summary().join("\r\n"));
+                if !p.refused() {
+                    text.push_str(&format!("\r\n\r\nEVERYTHING ON DISK {} WILL BE OVERWRITTEN (in the last step; until then it is not touched).", self.disk));
+                }
+                self.prep = Some(p);
+            }
+            Err(e) => text.push_str(&format!("Cannot use disk {}:\r\n{e}", self.disk)),
+        }
+        set_text(self.summary, &text);
+        let ok = self.allowed();
+        if !(ok && self.need_typed) {
+            unsafe { ShowWindow(self.typed, SW_HIDE) };
+        }
+        enable(self.typed, ok && self.need_typed);
+        set_text(self.typed_label, if ok && self.need_typed { "This is a real disk. To confirm, type its disk number:" } else { "" });
+        enable(self.ok, ok && self.typed_ok());
+    }
+
+    fn layout(&self, w: i32, h: i32, s: f32) {
+        let px = |v: f32| (v * s) as i32;
+        let m = px(12.0);
+        let bottom = h - m - px(30.0);
+        place(self.summary, m, m, w - 2 * m, bottom - px(72.0) - m);
+        place(self.readback, m, bottom - px(66.0), w - 2 * m, px(22.0));
+        place(self.typed_label, m, bottom - px(30.0), w - 2 * m - px(90.0), px(22.0));
+        place(self.typed, w - m - px(80.0), bottom - px(34.0), px(80.0), px(24.0));
+        place(self.cancel, w - m - px(100.0), bottom, px(100.0), px(30.0));
+        place(self.ok, w - m - px(100.0) - px(8.0) - px(260.0), bottom, px(260.0), px(30.0));
+    }
+
+    fn command(&mut self, _h: HWND, id: i32, code: u32) -> bool {
+        match id {
+            ID_TYPED if code == EN_CHANGE => {
+                enable(self.ok, self.allowed() && self.typed_ok());
+                false
+            }
+            ID_OK => {
+                if !self.allowed() || !self.typed_ok() {
+                    return false;
+                }
+                self.result = self.prep.take().map(|p| (p, checked(self.readback)));
+                true
+            }
+            ID_CANCEL => true,
+            _ => false,
+        }
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+/// Restore of `image` onto a disk too small for its layout: shows the shrink plan, confirms.
+/// Returns the plan and whether to read the disk back.
+pub fn shrink_restore(owner: HWND, image: &Path, disk: u32) -> Option<(wincore::shrink::ShrinkPrep, bool)> {
+    let n = null_hwnd();
+    let d = ShrinkRestore { image: image.to_path_buf(), disk, prep: None, result: None, need_typed: false, summary: n, readback: n, typed_label: n, typed: n, ok: n, cancel: n };
+    let any = run_modal(owner, "Restore onto a smaller disk", 860.0, 440.0, Box::new(d));
+    any.downcast::<ShrinkRestore>().ok().and_then(|c| c.result)
+}
+
 // ---------------------------------------------------------------- rescue USB
 
 const ID_DATA: i32 = 307;

@@ -11,6 +11,7 @@ pub mod pe;
 pub mod net;
 pub mod redeploy;
 pub mod rescue;
+pub mod shrink;
 pub mod target;
 pub mod volume;
 pub mod vhd;

@@ -1,13 +1,32 @@
 # Bring a Macrium Reflect image (.mrimg) into Image Rescue (run by the owner on the test machine)
 
-Image Rescue cannot read `.mrimg` files. Macrium Reflect itself restores the image into a
-virtual disk (VHDX file); Image Rescue then backs up that virtual disk into a `.cimg`, which it
-can restore onto any disk, including from the rescue USB.
+## A. Direct import (new, try this first)
+
+Image Rescue reads Macrium Reflect 8 full images directly and converts them into a `.cimg`.
+Macrium does not need to be installed. Nothing is written except the new `.cimg` file.
+
+1. Double-click `ImageRescue.exe`, accept the administrator prompt.
+2. Pick the compression on the right (Maximum is fine).
+3. **Import Macrium image...**, choose the `.mrimg` (e.g. `E:\Micros\PAP\...-00-00.mrimg`).
+   If it says the image cannot be imported (encrypted, incremental/differential, split into
+   several files, ...), use route B below and send me the message.
+4. Save as `D:\from-macrium.cimg` (any drive with enough free space; the dialog shows how much).
+   Read the summary (disk model, size, partitions), click OK. Every Macrium block is checked
+   against its MD5 on the way; the new image is verified at the end.
+5. Restore the `.cimg` as in section 4 below.
+
+From a command prompt the same is: `cimg mrimg-info <file.mrimg> --verify` (check only) and
+`cimg import-mrimg <file.mrimg> D:\from-macrium.cimg`.
+
+## B. Fallback: through a virtual disk (needs Macrium Reflect)
+
+Macrium Reflect itself restores the image into a virtual disk (VHDX file); Image Rescue then
+backs up that virtual disk into a `.cimg`, which it can restore onto any disk, including from
+the rescue USB.
 
 Needs: a running Windows with Macrium Reflect installed (the free v8 is fine), and free space on
 `D:` (or any data drive) for the data in the image, twice: once in the VHDX, once in the `.cimg`
-(compressed). No physical disk is written in steps 1-4.
-
+(compressed). No physical disk is written in steps 1-3.
 ## 1. Make an empty virtual disk
 
 1. Double-click `ImageRescue.exe`, accept the administrator prompt.
@@ -43,6 +62,6 @@ Needs: a running Windows with Macrium Reflect installed (the free v8 is fine), a
 
 ## Report back
 
-- Size of the `.mrimg` and of the `.cimg`, the times of the Macrium restore and of the backup.
+- Which route (A or B). Size of the `.mrimg` and of the `.cimg`, how long the import took.
 - Whether the restored disk boots.
 - A copy of the Image Rescue log pane (select all, copy).

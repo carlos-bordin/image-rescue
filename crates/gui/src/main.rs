@@ -34,6 +34,7 @@ const ID_PRESET: i32 = 108;
 /// "Create rescue ISO..." on Windows, "Command prompt" in WinPE.
 const ID_TOOL: i32 = 109;
 const ID_APPLY: i32 = 110;
+const ID_IMPORT: i32 = 111;
 
 const WM_JOB_PROGRESS: u32 = WM_APP + 1;
 const WM_JOB_MESSAGE: u32 = WM_APP + 2;
@@ -47,6 +48,7 @@ enum JobKind {
     Rescue,
     Drivers,
     Apply,
+    Import,
 }
 
 struct DiskRow {
@@ -63,6 +65,7 @@ struct Ctl {
     verify: HWND,
     restore: HWND,
     apply: HWND,
+    import: HWND,
     newvhd: HWND,
     detach: HWND,
     tool: HWND,
@@ -301,6 +304,7 @@ fn update_buttons() {
         enable(a.c.verify, !busy);
         enable(a.c.restore, !busy && virt);
         enable(a.c.apply, !busy && virt);
+        enable(a.c.import, !busy);
         enable(a.c.newvhd, !busy);
         enable(a.c.detach, !busy);
         enable(a.c.tool, !busy);
@@ -351,6 +355,48 @@ fn act_backup(hwnd: HWND) {
                 s.push_str(w.trim_start_matches("warning: "));
             }
             Ok(s)
+        }),
+    );
+}
+
+const MRIMG_FILTER: &[(&str, &str)] = &[("Macrium Reflect images (*.mrimg)", "*.mrimg"), ("All files", "*.*")];
+
+fn act_import(hwnd: HWND) {
+    let Some(input) = file_dialog(hwnd, false, "Choose a Macrium Reflect image (.mrimg)", MRIMG_FILTER, "mrimg", "") else { return };
+    let img = match imgcore::mrimg::MrImage::open(&input) {
+        Ok(i) => i,
+        Err(e) => {
+            info(hwnd, &format!("This Macrium image cannot be imported:\n\n{e}\n\nFallback: restore it with Macrium into a test virtual disk, then back that disk up here (see MACRIUM-IMPORT.md in the kit)."));
+            return;
+        }
+    };
+    let preset = with_app(|a| combo_sel(a.c.preset)).unwrap_or(2);
+    let presets = [wincore::jobs::Preset::Fast, wincore::jobs::Preset::Balanced, wincore::jobs::Preset::Max, wincore::jobs::Preset::Ultra];
+    let stem = input.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "macrium".into());
+    let Some(out) = file_dialog(hwnd, true, "Save the converted image as", IMG_FILTER, "cimg", &format!("{stem}.cimg")) else { return };
+    let mut msg = format!("Convert this Macrium image into an Image Rescue image?\n\n{}\n\n", wincore::jobs::mrimg_summary(&img).join("\n"));
+    msg.push_str(&format!(
+        "Output: {}\nNeeds up to {} of free space. The Macrium file is only read; every block is checked against its MD5, and the new image is verified afterwards. Then restore it with \"Restore image to disk...\".",
+        out.display(),
+        fmt_bytes(img.stored_bytes())
+    ));
+    if !confirm(hwnd, &msg) {
+        return;
+    }
+    let p = presets[preset.min(3)];
+    start_job(
+        JobKind::Import,
+        &format!("Import {} to {}", input.display(), out.display()),
+        Box::new(move |ui| {
+            let r = wincore::jobs::import_mrimg(&input, &out, p, true, ui)?;
+            Ok(format!(
+                "Import finished and verified: {} of data stored in {} ({:.2}x) in {}.\n{}",
+                fmt_bytes(r.data_bytes),
+                fmt_bytes(r.file_bytes),
+                r.data_bytes as f64 / r.file_bytes.max(1) as f64,
+                fmt_dur(r.seconds),
+                out.display()
+            ))
         }),
     );
 }
@@ -451,7 +497,7 @@ fn act_cancel(hwnd: HWND) {
     } else if kind == JobKind::Apply {
         "Cancel applying the image?\n\nThe target disk will be left incomplete and will not boot."
     } else {
-        "Cancel the backup? The unfinished image file is deleted."
+        if kind == JobKind::Import { "Cancel the import? The unfinished image file is deleted." } else { "Cancel the backup? The unfinished image file is deleted." }
     };
     if confirm(hwnd, msg) {
         with_app(|a| {
@@ -527,13 +573,21 @@ fn layout(a: &App) {
     place(a.c.list, m, list_top, w - 2 * m, list_h);
     let mut y = list_top + list_h + px(8.0);
     let mut x = m;
-    for (b, bw) in [(a.c.refresh, 80.0), (a.c.backup, 120.0), (a.c.verify, 110.0), (a.c.restore, 165.0), (a.c.apply, 160.0), (a.c.newvhd, 150.0), (a.c.detach, 160.0), (a.c.tool, 140.0)] {
+    // Row 1: disk actions; row 2: image files and tools.
+    for (b, bw) in [(a.c.refresh, 80.0), (a.c.backup, 120.0), (a.c.restore, 165.0), (a.c.apply, 160.0)] {
+        place(b, x, y, px(bw), bh);
+        x += px(bw) + px(6.0);
+    }
+    let y1 = y;
+    y += bh + px(6.0);
+    x = m;
+    for (b, bw) in [(a.c.verify, 110.0), (a.c.import, 170.0), (a.c.newvhd, 150.0), (a.c.detach, 160.0), (a.c.tool, 140.0)] {
         place(b, x, y, px(bw), bh);
         x += px(bw) + px(6.0);
     }
     let cw = px(110.0);
-    place(a.c.preset, w - m - cw, y + px(2.0), cw, px(200.0));
-    place(a.c.preset_label, w - m - cw - px(90.0), y + px(6.0), px(86.0), px(20.0));
+    place(a.c.preset, w - m - cw, y1 + px(2.0), cw, px(200.0));
+    place(a.c.preset_label, w - m - cw - px(90.0), y1 + px(6.0), px(86.0), px(20.0));
     y += bh + px(10.0);
     let cbw = px(90.0);
     place(a.c.bar, m, y, w - 3 * m - cbw, px(22.0));
@@ -556,6 +610,7 @@ fn create_controls(hwnd: HWND) {
         verify: button(hwnd, "Verify image...", ID_VERIFY),
         restore: button(hwnd, "Restore image to disk...", ID_RESTORE),
         apply: button(hwnd, "Apply Windows image...", ID_APPLY),
+        import: button(hwnd, "Import Macrium image...", ID_IMPORT),
         newvhd: button(hwnd, "New test virtual disk...", ID_NEWVHD),
         detach: button(hwnd, "Detach test virtual disk...", ID_DETACH),
         tool: button(hwnd, if wincore::pe::is_winpe() { "Command prompt" } else { "Create rescue ISO..." }, ID_TOOL),
@@ -633,6 +688,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 ID_NEWVHD => act_newvhd(hwnd),
                 ID_DETACH => act_detach(hwnd),
                 ID_APPLY => act_apply(hwnd),
+                ID_IMPORT => act_import(hwnd),
                 ID_TOOL => act_tool(hwnd),
                 ID_CANCEL => act_cancel(hwnd),
                 _ => {}

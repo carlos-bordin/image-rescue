@@ -29,6 +29,7 @@ pub enum Stage {
     Grow,
     Rescue,
     Apply,
+    Usb,
 }
 
 impl Stage {
@@ -41,6 +42,7 @@ impl Stage {
             Stage::Grow => "grow",
             Stage::Rescue => "rescue ISO",
             Stage::Apply => "apply",
+            Stage::Usb => "rescue USB",
         }
     }
 }

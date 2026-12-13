@@ -38,6 +38,7 @@ const ID_IMPORT: i32 = 111;
 const ID_BROWSE: i32 = 112;
 const ID_CLONE: i32 = 113;
 const ID_REPAIR: i32 = 114;
+const ID_USB: i32 = 115;
 
 const WM_JOB_PROGRESS: u32 = WM_APP + 1;
 const WM_JOB_MESSAGE: u32 = WM_APP + 2;
@@ -55,6 +56,7 @@ enum JobKind {
     Browse,
     Clone,
     Repair,
+    Usb,
 }
 
 struct DiskRow {
@@ -70,6 +72,7 @@ struct Ctl {
     backup: HWND,
     clone: HWND,
     repair: HWND,
+    usb: HWND,
     verify: HWND,
     restore: HWND,
     apply: HWND,
@@ -237,7 +240,7 @@ fn on_done(kind: JobKind, r: Result<String, String>) {
         unsafe { DestroyWindow(hwnd) };
         return;
     }
-    if kind == JobKind::Restore || kind == JobKind::Drivers || kind == JobKind::Apply {
+    if matches!(kind, JobKind::Restore | JobKind::Drivers | JobKind::Apply | JobKind::Clone | JobKind::Repair | JobKind::Usb) {
         refresh_disks();
     }
     if kind == JobKind::Drivers {
@@ -320,6 +323,7 @@ fn update_buttons() {
         enable(a.c.newvhd, !busy);
         enable(a.c.detach, !busy);
         enable(a.c.tool, !busy);
+        enable(a.c.usb, !busy);
         enable(a.c.preset, !busy);
         enable(a.c.cancel, busy);
     });
@@ -369,6 +373,32 @@ fn act_backup(hwnd: HWND) {
             Ok(s)
         }),
     );
+}
+
+fn act_usb(hwnd: HWND) {
+    // Only USB sticks/drives and memory cards (and test virtual disks) are offered.
+    let targets: Vec<(u32, String)> = with_app(|a| {
+        a.disks
+            .iter()
+            .filter(|r| [7, 12, 13, wincore::target::BUS_FILE_BACKED_VIRTUAL].contains(&r.info.bus_type))
+            .map(|r| {
+                let d = &r.info;
+                (d.number, format!("Disk {} - {} {} [{}], {}", d.number, d.vendor, d.model, d.bus_name(), fmt_bytes(d.size)))
+            })
+            .collect()
+    })
+    .unwrap_or_default();
+    if targets.is_empty() {
+        info(hwnd, "No USB stick found. Plug one in and click Refresh.");
+        return;
+    }
+    let iso = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("ImageRescue-rescue.iso"))).filter(|p| p.is_file());
+    let Some(prep) = dialogs::rescue_usb(hwnd, iso, targets) else {
+        log_line("rescue USB cancelled; nothing was written");
+        return;
+    };
+    let n = prep.check.disk.number;
+    start_job(JobKind::Usb, &format!("Create rescue USB on disk {n}"), Box::new(move |ui| wincore::usb::write_usb(&prep, ui)));
 }
 
 fn act_repair(_hwnd: HWND) {
@@ -603,7 +633,9 @@ fn act_cancel(hwnd: HWND) {
     if kind == JobKind::Drivers {
         return;
     }
-    let msg = if kind == JobKind::Clone {
+    let msg = if kind == JobKind::Usb {
+        "Stop writing the rescue USB?\n\nThe stick will be left incomplete until it is written again."
+    } else if kind == JobKind::Clone {
         "Cancel the clone?\n\nThe target disk will be left incomplete and unusable until it is cloned or restored again."
     } else if kind == JobKind::Restore {
         "Cancel the restore?\n\nThe target disk will be left incomplete and unusable until it is restored again."
@@ -639,7 +671,7 @@ fn act_tool(hwnd: HWND) {
         Box::new(move |ui| {
             let r = wincore::rescue::build_iso(&opts, ui)?;
             Ok(format!(
-                "Rescue ISO created: {} ({}) in {}.\n\n{}\n\nWrite it to a USB stick with Rufus (default settings).",
+                "Rescue ISO created: {} ({}) in {}.\n\n{}\n\nWrite it to a USB stick with \"Create rescue USB...\".",
                 opts.out.display(),
                 fmt_bytes(r.iso_bytes),
                 fmt_dur(r.seconds),
@@ -696,7 +728,7 @@ fn layout(a: &App) {
     let y1 = y;
     y += bh + px(6.0);
     x = m;
-    for (b, bw) in [(a.c.verify, 110.0), (a.c.browse, 120.0), (a.c.import, 170.0), (a.c.newvhd, 150.0), (a.c.detach, 160.0), (a.c.tool, 140.0)] {
+    for (b, bw) in [(a.c.verify, 110.0), (a.c.browse, 120.0), (a.c.import, 170.0), (a.c.newvhd, 150.0), (a.c.detach, 160.0), (a.c.tool, 140.0), (a.c.usb, 150.0)] {
         place(b, x, y, px(bw), bh);
         x += px(bw) + px(6.0);
     }
@@ -731,6 +763,7 @@ fn create_controls(hwnd: HWND) {
         import: button(hwnd, "Import Macrium image...", ID_IMPORT),
         newvhd: button(hwnd, "New test virtual disk...", ID_NEWVHD),
         detach: button(hwnd, "Detach test virtual disk...", ID_DETACH),
+        usb: button(hwnd, "Create rescue USB...", ID_USB),
         tool: button(hwnd, if wincore::pe::is_winpe() { "Command prompt" } else { "Create rescue ISO..." }, ID_TOOL),
         preset_label: label(hwnd, "Compression:"),
         preset: combo(hwnd, ID_PRESET),
@@ -803,6 +836,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 ID_BACKUP => act_backup(hwnd),
                 ID_CLONE => act_clone(hwnd),
                 ID_REPAIR => act_repair(hwnd),
+                ID_USB => act_usb(hwnd),
                 ID_VERIFY => act_verify(hwnd),
                 ID_RESTORE => act_restore(hwnd),
                 ID_NEWVHD => act_newvhd(hwnd),
@@ -853,6 +887,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         "A restore is running. Stop it and close?\n\nThe target disk will be left incomplete."
                     } else if k == JobKind::Apply {
                         "A Windows image is being applied. Stop it and close?\n\nThe target disk will be left incomplete."
+                    } else if k == JobKind::Usb || k == JobKind::Clone || k == JobKind::Repair {
+                        "A disk is being written. Stop it and close?\n\nThe disk will be left incomplete."
                     } else if k == JobKind::Rescue {
                         "The rescue ISO is being built. Stop it and close?"
                     } else {

@@ -7,7 +7,7 @@ This file is the source of truth. Findings from research (ADK, REA of Macrium) a
 
 A portable disk-imaging tool, similar in workflow to Macrium Reflect, that:
 1. Images the whole current disk into a single compact image file, using sector/cluster-aware trimming and dedup, keeping everything needed to rebuild the disk.
-2. Produces a rescue ISO (written to a pendrive with Rufus) that boots WinPE and restores an image onto another disk.
+2. Produces a rescue ISO (written to a pendrive by the tool itself, or with Rufus) that boots WinPE and restores an image onto another disk.
 
 ## 2. Platform and stack
 
@@ -36,7 +36,7 @@ BitLocker: volumes must be unlocked; image holds the decrypted view; restored vo
 
 ## 4. Rescue media
 
-- Output is an ISO only. The user writes it to a USB stick with Rufus (defaults: MBR, BIOS+UEFI, FAT32). The tool has no USB writer in v1.
+- Output is an ISO. Writing it to a USB stick: built in since 2026-12-13 (owner: "i'd like to stop using rufus"): `cimg usb-write`, GUI "Create rescue USB...". Same result as Rufus defaults (MBR, FAT32, UEFI + legacy BIOS via `bootsect /nt60 /mbr`), plus an optional NTFS "Images" partition on the rest of the stick. Rufus still works. Safety exception to section 5: on a running Windows this erases a physical disk, but only USB/SD/MMC disks, never protected ones (except an older Image Rescue stick, which may be rewritten outside WinPE), typed disk number in the GUI, `--allow-physical` in the CLI.
 - WinPE x64, boots on legacy BIOS and UEFI, compatible with Secure Boot (Microsoft-signed boot manager, unmodified).
 - `drivers\` folder on the stick loaded at boot with `drvload`. The ISO can be rebuilt with extra drivers for a specific machine. Boot diagnostics log saved.
 - Stick holds only WinPE. 16 GB and 64 GB sticks behave identically.

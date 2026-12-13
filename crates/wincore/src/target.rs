@@ -324,6 +324,67 @@ impl DiskTarget {
         self.flush()
     }
 
+    /// Replaces the partition table with a new MBR holding `parts` (offset, length, type byte,
+    /// active), all 1 MiB-aligned, below 2 TiB. Zeroes the first MiB of every new partition and
+    /// the last MiB of the disk (a stale backup GPT there would make tools see a GPT disk).
+    pub fn write_new_mbr(&mut self, parts: &[(u64, u64, u8, bool)]) -> io::Result<()> {
+        use windows_sys::Win32::System::Ioctl::*;
+        if parts.is_empty() || parts.len() > 4 {
+            return Err(io_err("an MBR holds 1 to 4 primary partitions".into()));
+        }
+        for (off, len, _, _) in parts {
+            if off % MIB != 0 || len % MIB != 0 || *off < MIB || off + len > self.size || off + len > (1u64 << 32) * self.sector as u64 {
+                return Err(io_err(format!("bad partition {off}+{len}")));
+            }
+            let mut z = AlignedBuf::new(MIB as usize);
+            self.write_sectors(*off, z.as_mut_slice())?;
+        }
+        let tail = (self.size / MIB).saturating_sub(1) * MIB;
+        if tail >= MIB {
+            let mut z = AlignedBuf::new((self.size - tail) as usize);
+            self.write_sectors(tail, z.as_mut_slice())?;
+        }
+        let h = self.h()?;
+        let mut create: CREATE_DISK = unsafe { std::mem::zeroed() };
+        create.PartitionStyle = PARTITION_STYLE_MBR;
+        create.Anonymous.Mbr = CREATE_DISK_MBR { Signature: new_guid().data1 | 1 };
+        let cb = unsafe {
+            std::slice::from_raw_parts(&create as *const _ as *const u8, std::mem::size_of::<CREATE_DISK>())
+        };
+        ioctl(h, IOCTL_DISK_CREATE_DISK, cb, &mut []).map_err(|e| io_err(format!("creating the MBR failed: {e}")))?;
+        ioctl(h, IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut [])?;
+        let mut cur = vec![0u8; 64 * 1024];
+        ioctl(h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut cur)?;
+        let sig = unsafe { (*(cur.as_ptr() as *const DRIVE_LAYOUT_INFORMATION_EX)).Anonymous.Mbr };
+        // MBR layouts are passed in groups of 4 entries.
+        let hdr = std::mem::offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry);
+        let esz = std::mem::size_of::<PARTITION_INFORMATION_EX>();
+        let mut buf = vec![0u8; hdr + esz * 4];
+        let li = unsafe { &mut *(buf.as_mut_ptr() as *mut DRIVE_LAYOUT_INFORMATION_EX) };
+        li.PartitionStyle = PARTITION_STYLE_MBR as u32;
+        li.PartitionCount = 4;
+        li.Anonymous.Mbr = sig;
+        for i in 0..4 {
+            let e = unsafe { &mut *(buf.as_mut_ptr().add(hdr + i * esz) as *mut PARTITION_INFORMATION_EX) };
+            e.PartitionStyle = PARTITION_STYLE_MBR;
+            e.RewritePartition = 1;
+            if let Some((off, len, ty, active)) = parts.get(i) {
+                e.StartingOffset = *off as i64;
+                e.PartitionLength = *len as i64;
+                e.PartitionNumber = i as u32 + 1;
+                let mut m: PARTITION_INFORMATION_MBR = unsafe { std::mem::zeroed() };
+                m.PartitionType = *ty;
+                m.BootIndicator = *active as _;
+                m.RecognizedPartition = 1 as _;
+                m.HiddenSectors = (*off / self.sector as u64) as u32;
+                e.Anonymous.Mbr = m;
+            }
+        }
+        let h = self.h()?;
+        ioctl(h, IOCTL_DISK_SET_DRIVE_LAYOUT_EX, &buf, &mut []).map_err(|e| io_err(format!("writing the partition table failed: {e}")))?;
+        self.flush()
+    }
+
     fn h(&self) -> io::Result<&Handle> {
         self.dev.as_ref().ok_or_else(|| io_err("disk target is closed".into()))
     }

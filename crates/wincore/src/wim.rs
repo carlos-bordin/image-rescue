@@ -36,7 +36,7 @@ fn system32(exe: &str) -> PathBuf {
     PathBuf::from(std::env::var("SystemRoot").unwrap_or("C:\\Windows".into())).join("System32").join(exe)
 }
 
-fn run(exe: &str, args: &[&str]) -> Result<String, String> {
+pub(crate) fn run(exe: &str, args: &[&str]) -> Result<String, String> {
     let o = Command::new(system32(exe)).args(args).output().map_err(|e| format!("cannot run {exe}: {e}"))?;
     let text = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
     if o.status.success() {
@@ -218,10 +218,10 @@ fn free_letter() -> Option<char> {
 
 /// A drive letter for a volume: the one Windows already gave it, or a temporary one that is
 /// removed on drop.
-struct TempLetter(char, bool);
+pub(crate) struct TempLetter(char, bool);
 
 impl TempLetter {
-    fn mount(volume: &str) -> Result<TempLetter, String> {
+    pub(crate) fn mount(volume: &str) -> Result<TempLetter, String> {
         use windows_sys::Win32::Storage::FileSystem::SetVolumeMountPointW;
         if let Some(l) = existing_letter(volume) {
             return Ok(TempLetter(l, false));
@@ -234,10 +234,10 @@ impl TempLetter {
         }
         Ok(TempLetter(l, true))
     }
-    fn root(&self) -> String {
+    pub(crate) fn root(&self) -> String {
         format!("{}:\\", self.0)
     }
-    fn drive(&self) -> String {
+    pub(crate) fn drive(&self) -> String {
         format!("{}:", self.0)
     }
 }

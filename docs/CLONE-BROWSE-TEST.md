@@ -1,4 +1,4 @@
-# New in this kit: Clone disk, Browse image, Repair boot (run by the owner on the test machine)
+# New in this kit: Clone disk, Browse image, Repair boot, Create rescue USB (run by the owner on the test machine)
 
 ## A. Browse an image (safe: writes only a new file)
 
@@ -34,3 +34,16 @@ Report: time taken, whether the clone boots, `reagentc /info` in the booted clon
 
 Report: does it boot, and is there a new "Windows Boot Manager" entry in the firmware boot menu
 (there should be one for that disk).
+
+## D. Create rescue USB (replaces Rufus; on the desktop, a stick you can erase)
+
+1. Plug in a USB stick (8 GB or more is fine; everything on it is erased). In `ImageRescue.exe`
+   click **Create rescue USB...**. The ISO next to the program is already filled in.
+2. Pick the stick in the list. Check the summary: model and size are the stick, "now:" lists
+   what is on it. Leave "Use the rest of the stick for an NTFS partition Images" ticked.
+3. Type the stick's disk number, click **Erase disk N and write** (about a minute on USB 3).
+4. Boot a PC from it (UEFI, Secure Boot on). Optional: an old BIOS-only PC or CSM mode.
+5. In the rescue environment, back up a disk to the stick's Images partition.
+
+Report: write time, whether it boots (UEFI / BIOS), and whether the Images partition shows up
+in the rescue environment.

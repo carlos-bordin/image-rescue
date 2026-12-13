@@ -624,7 +624,7 @@ impl Dialog for RescueIso {
         self.note = label(
             h,
             "The ISO holds Windows PE (from the Windows ADK installed on this computer) with Image Rescue, which starts \
-             automatically. Write it to a USB stick with Rufus (default settings). It boots on UEFI (Secure Boot on or off) \
+             automatically. Write it to a USB stick with \"Create rescue USB...\" (or Rufus). It boots on UEFI (Secure Boot on or off) \
              and legacy BIOS PCs.\n\nExtra drivers: a folder with .inf drivers (for example storage or USB drivers a PC \
              needs) is built into the image. Drivers can also be copied later into the drivers folder on the USB stick.\n\n\
              Building takes about a minute.",
@@ -1003,4 +1003,187 @@ pub fn repair_boot(owner: HWND, disk: u32) -> Option<wincore::wim::BootRepairPre
     let d = RepairBoot { disk, prep: None, result: None, need_typed: false, summary: n, typed_label: n, typed: n, ok: n, cancel: n };
     let any = run_modal(owner, "Repair Windows boot", 820.0, 340.0, Box::new(d));
     any.downcast::<RepairBoot>().ok().and_then(|c| c.result)
+}
+
+// ---------------------------------------------------------------- rescue USB
+
+const ID_DATA: i32 = 307;
+
+struct UsbWriter {
+    targets: Vec<(u32, String)>,
+    iso: Option<PathBuf>,
+    prep: Option<wincore::usb::UsbPrep>,
+    result: Option<wincore::usb::UsbPrep>,
+    need_typed: bool,
+    l_file: HWND,
+    file: HWND,
+    browse: HWND,
+    l_target: HWND,
+    target: HWND,
+    data: HWND,
+    summary: HWND,
+    typed_label: HWND,
+    typed: HWND,
+    warn: HWND,
+    ok: HWND,
+    cancel: HWND,
+}
+
+impl UsbWriter {
+    fn disk(&self) -> Option<u32> {
+        self.targets.get(combo_sel(self.target)).map(|t| t.0).filter(|n| *n != NO_TARGET)
+    }
+
+    fn typed_ok(&self) -> bool {
+        !self.need_typed || self.disk().is_some_and(|n| get_text(self.typed).trim() == n.to_string())
+    }
+
+    fn allowed(&self) -> bool {
+        self.prep.as_ref().is_some_and(|p| !p.refused())
+    }
+
+    fn recompute(&mut self) {
+        self.prep = None;
+        self.need_typed = false;
+        let text = match (&self.iso, self.disk()) {
+            (None, _) => "Choose the rescue ISO (ImageRescue-rescue.iso).".to_string(),
+            (Some(_), None) => "Choose the USB stick in the list above. Everything on it will be erased.".to_string(),
+            (Some(iso), Some(n)) => match wincore::usb::prepare_usb(iso, n, checked(self.data), true) {
+                Ok(p) => {
+                    self.need_typed = p.check.disk.bus_type != wincore::target::BUS_FILE_BACKED_VIRTUAL;
+                    let t = p.summary().join("\r\n");
+                    self.prep = Some(p);
+                    t
+                }
+                Err(e) => format!("Cannot use disk {n}:\r\n{e}"),
+            },
+        };
+        set_text(self.summary, &text);
+        let ok = self.allowed();
+        let n = self.disk().unwrap_or(0);
+        set_text(self.typed, "");
+        enable(self.typed, ok && self.need_typed);
+        unsafe { ShowWindow(self.typed, if ok && self.need_typed { SW_SHOW } else { SW_HIDE }) };
+        set_text(self.typed_label, if ok && self.need_typed { "To confirm, type the disk number of the USB stick:" } else { "" });
+        set_text(self.warn, &if ok { format!("Everything currently on disk {n} will be erased. This cannot be undone.") } else { String::new() });
+        set_text(self.ok, &if ok { format!("Erase disk {n} and write") } else { "Write".to_string() });
+        enable(self.ok, ok && self.typed_ok());
+    }
+}
+
+impl Dialog for UsbWriter {
+    fn fonts(&mut self, s: f32) {
+        send(self.summary, WM_SETFONT, mono_font(s) as usize, 1);
+    }
+
+    fn create(&mut self, h: HWND) {
+        self.l_file = label(h, "Rescue ISO:");
+        self.file = edit(h, "", 0, false);
+        self.browse = button(h, "Choose...", ID_BROWSE);
+        self.l_target = label(h, "USB stick:");
+        self.target = combo(h, ID_TARGET);
+        let items: Vec<String> = self.targets.iter().map(|t| t.1.clone()).collect();
+        combo_set(self.target, &items, 0);
+        self.data = checkbox(h, "Use the rest of the stick for an NTFS partition \"Images\" (to keep backups on the stick)", ID_DATA, true);
+        self.summary = edit(h, "", 0, true);
+        self.typed_label = label(h, "");
+        self.typed = edit(h, "", ID_TYPED, false);
+        self.warn = label(h, "");
+        self.ok = button(h, "Write", ID_OK);
+        self.cancel = button(h, "Cancel", ID_CANCEL);
+        if let Some(p) = &self.iso {
+            set_text(self.file, &p.to_string_lossy());
+        }
+        self.recompute();
+    }
+
+    fn layout(&self, w: i32, h: i32, s: f32) {
+        let px = |v: f32| (v * s) as i32;
+        let m = px(12.0);
+        let lw = px(110.0);
+        place(self.l_file, m, m + px(4.0), lw, px(20.0));
+        place(self.file, m + lw, m, w - 3 * m - lw - px(100.0), px(24.0));
+        place(self.browse, w - m - px(100.0), m - px(1.0), px(100.0), px(27.0));
+        let y = m + px(38.0);
+        place(self.l_target, m, y + px(4.0), lw, px(20.0));
+        place(self.target, m + lw, y, w - 2 * m - lw, px(300.0));
+        let y = y + px(34.0);
+        place(self.data, m, y, w - 2 * m, px(22.0));
+        let top = y + px(30.0);
+        let bottom = h - m - px(30.0);
+        place(self.summary, m, top, w - 2 * m, bottom - px(70.0) - top);
+        place(self.typed_label, m, bottom - px(60.0), w - 2 * m - px(90.0), px(22.0));
+        place(self.typed, w - m - px(80.0), bottom - px(64.0), px(80.0), px(24.0));
+        place(self.warn, m, bottom - px(30.0), w - 2 * m, px(22.0));
+        place(self.cancel, w - m - px(100.0), bottom, px(100.0), px(30.0));
+        place(self.ok, w - m - px(100.0) - px(8.0) - px(220.0), bottom, px(220.0), px(30.0));
+    }
+
+    fn command(&mut self, h: HWND, id: i32, code: u32) -> bool {
+        match id {
+            ID_BROWSE => {
+                let f = [("ISO images (*.iso)", "*.iso"), ("All files", "*.*")];
+                if let Some(p) = file_dialog(h, false, "Choose the rescue ISO", &f, "iso", "") {
+                    set_text(self.file, &p.to_string_lossy());
+                    self.iso = Some(p);
+                    self.recompute();
+                }
+                false
+            }
+            ID_TARGET if code == CBN_SELCHANGE => {
+                self.recompute();
+                false
+            }
+            ID_DATA => {
+                self.recompute();
+                false
+            }
+            ID_TYPED if code == EN_CHANGE => {
+                enable(self.ok, self.allowed() && self.typed_ok());
+                false
+            }
+            ID_OK => {
+                if !self.allowed() || !self.typed_ok() {
+                    return false;
+                }
+                self.result = self.prep.take();
+                true
+            }
+            ID_CANCEL => true,
+            _ => false,
+        }
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+/// Choose the rescue ISO and the USB stick, show the plan, confirm. `targets` = USB/SD disks
+/// (and test virtual disks).
+pub fn rescue_usb(owner: HWND, iso: Option<PathBuf>, targets: Vec<(u32, String)>) -> Option<wincore::usb::UsbPrep> {
+    let n = null_hwnd();
+    let mut list = vec![(NO_TARGET, "Choose the USB stick...".to_string())];
+    list.extend(targets);
+    let d = UsbWriter {
+        targets: list,
+        iso,
+        prep: None,
+        result: None,
+        need_typed: false,
+        l_file: n,
+        file: n,
+        browse: n,
+        l_target: n,
+        target: n,
+        data: n,
+        summary: n,
+        typed_label: n,
+        typed: n,
+        warn: n,
+        ok: n,
+        cancel: n,
+    };
+    let any = run_modal(owner, "Create a rescue USB stick", 900.0, 600.0, Box::new(d));
+    any.downcast::<UsbWriter>().ok().and_then(|c| c.result)
 }

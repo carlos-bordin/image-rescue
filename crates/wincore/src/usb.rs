@@ -1,0 +1,495 @@
+//! Rescue USB writer (replaces Rufus): erases a USB stick, writes a new MBR with a FAT32 boot
+//! partition (plus, optionally, an NTFS "Images" partition for backups on the rest), and copies
+//! the rescue ISO's files onto it, then reads every file back uncached and compares.
+//!
+//! UEFI firmware boots a removable FAT32 volume through `\EFI\Boot\bootx64.efi`, which is all
+//! a WinPE ISO needs (same result as Rufus "ISO image mode" with MBR + FAT32).
+//!
+//! Safety (DESIGN section 5, rescue-USB exception added 2026-12-13): only USB / SD / MMC disks
+//! (and VHD/VHDX for tests); never a disk holding Windows, the ISO, the running program, the
+//! system partition or (in WinPE) the stick it booted from. Physical disks need the typed disk
+//! number in the GUI, `--allow-physical` in the CLI. An older Image Rescue stick may be
+//! rewritten from a running Windows. Fresh re-check + `DiskTarget::open` identity check before
+//! the first write, as for restores.
+
+use crate::disk::{query_disk, DiskInfo};
+use crate::handle::{ioctl, open, wide, Handle};
+use crate::jobs::{fmt_bytes, fmt_dur, JobUi, Stage};
+use crate::target::{protected_disks, volume_at, volumes_on_disk, DiskTarget, TargetCheck, BUS_FILE_BACKED_VIRTUAL};
+use crate::wim::{existing_letter, run, TempLetter};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use std::time::Instant;
+use windows_sys::Win32::Storage::Vhd::*;
+
+const MIB: u64 = 1 << 20;
+const GIB: u64 = 1 << 30;
+/// format.com refuses FAT32 above 32 GB.
+const FAT32_MAX: u64 = 32 * GIB;
+const MBR_MAX: u64 = 2 * 1024 * GIB;
+const BUS_USB: u32 = 7;
+const BUS_SD: u32 = 12;
+const BUS_MMC: u32 = 13;
+const BOOT_LABEL: &str = "IMGRESCUE";
+const DATA_LABEL: &str = "Images";
+const CANCELLED: &str = "cancelled by the user; the stick is incomplete and will not boot (write it again)";
+
+/// What the ISO holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IsoInfo {
+    pub files: u64,
+    pub bytes: u64,
+    pub largest: u64,
+    pub efi_boot: bool,
+    /// Image Rescue rescue media (has the marker file).
+    pub ours: bool,
+    /// Has `bootmgr` and `boot\\bootsect.exe`: the stick can also boot legacy BIOS PCs.
+    pub bios: bool,
+}
+
+pub struct UsbPrep {
+    pub iso: PathBuf,
+    pub info: IsoInfo,
+    pub check: TargetCheck,
+    pub data_partition: bool,
+    pub allow_physical: bool,
+    /// (offset, length, MBR type, active)
+    pub layout: Vec<(u64, u64, u8, bool)>,
+    current: Vec<String>,
+}
+
+impl UsbPrep {
+    pub fn refused(&self) -> bool {
+        !self.check.refusals.is_empty()
+    }
+
+    pub fn summary(&self) -> Vec<String> {
+        let d = &self.check.disk;
+        let i = &self.info;
+        let mut v = vec![format!(
+            "Rescue ISO: {} ({} files, {}{})",
+            self.iso.display(),
+            i.files,
+            fmt_bytes(i.bytes),
+            if i.ours { ", Image Rescue rescue media" } else { "" }
+        )];
+        v.push(format!(
+            "Target: disk {} - {} {} [{}], serial '{}', {}, currently {:?} with {} partitions",
+            d.number,
+            d.vendor,
+            d.model,
+            d.bus_name(),
+            d.serial,
+            fmt_bytes(d.size),
+            d.style,
+            d.partitions.len()
+        ));
+        v.extend(self.current.iter().cloned());
+        if !self.layout.is_empty() {
+            v.push("Afterwards (MBR, everything else erased):".into());
+            for (k, (off, len, ty, _)) in self.layout.iter().enumerate() {
+                v.push(if *ty == 0x0C {
+                    format!("  partition {}: {} FAT32 \"{BOOT_LABEL}\" at {off}: boot files from the ISO (active)", k + 1, fmt_bytes(*len))
+                } else {
+                    format!("  partition {}: {} NTFS \"{DATA_LABEL}\" at {off}: free space for backups", k + 1, fmt_bytes(*len))
+                });
+            }
+            let used: u64 = self.layout.iter().map(|p| p.1).sum::<u64>() + MIB;
+            if d.size > used + 2 * MIB {
+                v.push(format!("  {} left unallocated at the end", fmt_bytes(d.size - used)));
+            }
+            v.push(if self.info.bios {
+                "Boots on UEFI PCs (Secure Boot works with a signed ISO) and legacy BIOS PCs, like Rufus with MBR + FAT32.".into()
+            } else {
+                "Boots on UEFI PCs (Secure Boot works with a signed ISO). Legacy BIOS: no (this ISO has no boot\\bootsect.exe; ISOs made by this version have it).".into()
+            });
+        }
+        for w in &self.check.warnings {
+            v.push(format!("note: {w}"));
+        }
+        for r in &self.check.refusals {
+            v.push(format!("REFUSED: {r}"));
+        }
+        v
+    }
+}
+
+// ---------------------------------------------------------------- ISO access
+
+/// A rescue ISO attached read-only without a drive letter; detached on drop.
+struct MountedIso {
+    _h: Handle,
+    root: PathBuf,
+}
+
+fn iso_storage() -> VIRTUAL_STORAGE_TYPE {
+    VIRTUAL_STORAGE_TYPE {
+        DeviceId: VIRTUAL_STORAGE_TYPE_DEVICE_ISO,
+        VendorId: windows_sys::core::GUID::from_u128(0xEC984AEC_A0F9_47E9_901F_71415A66345B),
+    }
+}
+
+fn mount_iso(path: &Path) -> Result<MountedIso, String> {
+    let mut sig = [0u8; 5];
+    let ok = std::fs::File::open(path)
+        .and_then(|mut f| {
+            use std::io::Seek;
+            f.seek(std::io::SeekFrom::Start(0x8001))?;
+            f.read_exact(&mut sig)
+        })
+        .is_ok();
+    if !ok || &sig != b"CD001" {
+        return Err(format!("{} is not an ISO image", path.display()));
+    }
+    let w = wide(&path.to_string_lossy());
+    let st = iso_storage();
+    let mut h = null_mut();
+    let rc = unsafe { OpenVirtualDisk(&st, w.as_ptr(), VIRTUAL_DISK_ACCESS_READ, OPEN_VIRTUAL_DISK_FLAG_NONE, null(), &mut h) };
+    if rc != 0 {
+        return Err(format!("cannot open the ISO: {}", std::io::Error::from_raw_os_error(rc as i32)));
+    }
+    let h = Handle(h);
+    let mut ap: ATTACH_VIRTUAL_DISK_PARAMETERS = unsafe { std::mem::zeroed() };
+    ap.Version = ATTACH_VIRTUAL_DISK_VERSION_1;
+    let flags = ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY | ATTACH_VIRTUAL_DISK_FLAG_NO_DRIVE_LETTER;
+    let rc = unsafe { AttachVirtualDisk(h.0, null_mut(), flags, 0, &ap, null()) };
+    if rc != 0 {
+        return Err(format!("cannot mount the ISO: {}", std::io::Error::from_raw_os_error(rc as i32)));
+    }
+    let mut buf = [0u16; 260];
+    let mut bytes = (buf.len() * 2) as u32;
+    let rc = unsafe { GetVirtualDiskPhysicalPath(h.0, &mut bytes, buf.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(format!("cannot locate the mounted ISO: {}", std::io::Error::from_raw_os_error(rc as i32)));
+    }
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    let dev = String::from_utf16_lossy(&buf[..n]); // \\.\CDROMn
+    let num: u32 = dev
+        .trim_start_matches(|c: char| !c.is_ascii_digit())
+        .parse()
+        .map_err(|_| format!("unexpected device path of the mounted ISO: '{dev}'"))?;
+    for _ in 0..40 {
+        if let Some(root) = cdrom_volume(num) {
+            return Ok(MountedIso { _h: h, root: PathBuf::from(root) });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    Err("the mounted ISO did not show up as a volume".into())
+}
+
+/// `\\?\Volume{..}\` of CD-ROM device number `num`.
+fn cdrom_volume(num: u32) -> Option<String> {
+    const IOCTL_STORAGE_GET_DEVICE_NUMBER: u32 = 0x002D_1080;
+    const FILE_DEVICE_CD_ROM: u32 = 2;
+    for (guid, _) in crate::volume::all_volumes() {
+        let Ok(h) = open(guid.trim_end_matches('\\'), 0, 0) else { continue };
+        let mut out = [0u8; 12];
+        if ioctl(&h, IOCTL_STORAGE_GET_DEVICE_NUMBER, &[], &mut out).is_ok() {
+            let ty = u32::from_le_bytes(out[0..4].try_into().unwrap());
+            let n = u32::from_le_bytes(out[4..8].try_into().unwrap());
+            if ty == FILE_DEVICE_CD_ROM && n == num && Path::new(&guid).join(".").exists() {
+                return Some(guid);
+            }
+        }
+    }
+    None
+}
+
+/// Every file under `root`, relative path + size (directories first so they can be created).
+fn walk(root: &Path, rel: &Path, out: &mut Vec<(PathBuf, Option<u64>)>) -> std::io::Result<()> {
+    let mut entries: Vec<_> = std::fs::read_dir(root.join(rel))?.collect::<Result<_, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        let r = rel.join(e.file_name());
+        let md = e.metadata()?;
+        if md.is_dir() {
+            out.push((r.clone(), None));
+            walk(root, &r, out)?;
+        } else {
+            out.push((r, Some(md.len())));
+        }
+    }
+    Ok(())
+}
+
+fn inspect(iso: &MountedIso) -> Result<(IsoInfo, Vec<(PathBuf, Option<u64>)>), String> {
+    let mut list = Vec::new();
+    walk(&iso.root, Path::new(""), &mut list).map_err(|e| format!("cannot read the ISO's files: {e}"))?;
+    let sizes = list.iter().filter_map(|e| e.1);
+    let info = IsoInfo {
+        files: sizes.clone().count() as u64,
+        bytes: sizes.clone().sum(),
+        largest: sizes.max().unwrap_or(0),
+        efi_boot: iso.root.join("EFI\\Boot\\bootx64.efi").is_file(),
+        ours: iso.root.join(crate::pe::MEDIA_MARKER).is_file(),
+        bios: iso.root.join("bootmgr").is_file() && iso.root.join("boot\\bootsect.exe").is_file(),
+    };
+    Ok((info, list))
+}
+
+// ---------------------------------------------------------------- check
+
+fn layout_for(size: u64, iso_bytes: u64, data: bool) -> Result<(Vec<(u64, u64, u8, bool)>, Vec<String>), String> {
+    let mut notes = Vec::new();
+    let end = size.min(MBR_MAX) / MIB * MIB;
+    // Room for the ISO plus a drivers folder.
+    let need = (iso_bytes + iso_bytes / 4 + 256 * MIB).div_ceil(MIB) * MIB;
+    let boot = need.max(2 * GIB);
+    if data && end >= MIB + boot + GIB {
+        return Ok((vec![(MIB, boot, 0x0C, true), (MIB + boot, end - MIB - boot, 0x07, false)], notes));
+    }
+    if data {
+        notes.push("the stick is too small for a separate Images partition; one FAT32 partition is used".into());
+    }
+    let len = (end - MIB.min(end)).min(FAT32_MAX);
+    if len < need {
+        return Err(format!("the disk is too small: the ISO needs at least {}", fmt_bytes(need + MIB)));
+    }
+    if end - MIB > FAT32_MAX {
+        notes.push("FAT32 partitions are limited to 32 GiB; the rest stays unallocated (tick the Images partition to use it)".into());
+    }
+    Ok((vec![(MIB, len, 0x0C, true)], notes))
+}
+
+fn volume_label(guid: &str) -> (String, String) {
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
+    let root = wide(&format!("{}\\", guid.trim_end_matches('\\')));
+    let mut label = [0u16; 261];
+    let mut fs = [0u16; 261];
+    let ok = unsafe {
+        GetVolumeInformationW(root.as_ptr(), label.as_mut_ptr(), 261, null_mut(), null_mut(), null_mut(), fs.as_mut_ptr(), 261)
+    };
+    if ok == 0 {
+        return (String::new(), "unreadable".into());
+    }
+    let s = |b: &[u16]| String::from_utf16_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(0)]);
+    (s(&label), s(&fs))
+}
+
+/// Read-only: inspects the ISO (mounted read-only for a moment) and checks disk `n`.
+pub fn prepare_usb(iso: &Path, n: u32, data_partition: bool, allow_physical: bool) -> Result<UsbPrep, String> {
+    let (info, _) = inspect(&mount_iso(iso)?)?;
+    let disk = query_disk(n).map_err(|e| format!("cannot open disk {n}: {e}"))?;
+    let mut refusals = Vec::new();
+    let mut warnings = Vec::new();
+    if !info.efi_boot {
+        refusals.push("the ISO has no EFI\\Boot\\bootx64.efi, so it cannot boot a UEFI PC from a stick".into());
+    }
+    if info.largest >= 4 * GIB {
+        refusals.push("the ISO holds a file of 4 GiB or more, which FAT32 cannot store".into());
+    }
+    if !info.ours {
+        warnings.push("this is not an Image Rescue rescue ISO (no marker file); the stick will not be protected from restores".into());
+    }
+    let (prot, problems) = protected_disks(iso);
+    if let Some(why) = prot.get(&n) {
+        // An older Image Rescue stick may be rewritten; the stick WinPE booted from may not.
+        let hard: Vec<&String> = why.iter().filter(|w| w.as_str() != "rescue media").collect();
+        if hard.is_empty() {
+            warnings.push(format!("disk {n} is an Image Rescue stick; it will be rewritten with this ISO"));
+        } else {
+            refusals.push(format!("disk {n} holds the {}", hard.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
+        }
+    }
+    refusals.extend(problems);
+    let virt = disk.bus_type == BUS_FILE_BACKED_VIRTUAL;
+    if !virt && ![BUS_USB, BUS_SD, BUS_MMC].contains(&disk.bus_type) {
+        refusals.push(format!("disk {n} is a {} disk; only USB sticks/drives and memory cards are written", disk.bus_name()));
+    } else if !virt && !allow_physical {
+        refusals.push(format!("disk {n} is a physical disk; confirm with --allow-physical"));
+    }
+    if disk.size > MBR_MAX {
+        refusals.push("disks over 2 TiB are not supported (MBR)".into());
+    } else if disk.size > 256 * GIB {
+        warnings.push(format!("disk {n} is large ({}): probably an external drive, not a stick. Everything on it is erased", fmt_bytes(disk.size)));
+    }
+    let layout = match layout_for(disk.size, info.bytes, data_partition) {
+        Ok((l, notes)) => {
+            warnings.extend(notes);
+            l
+        }
+        Err(e) => {
+            refusals.push(e);
+            Vec::new()
+        }
+    };
+    let volumes = volumes_on_disk(n);
+    let mut current: Vec<String> = disk
+        .partitions
+        .iter()
+        .map(|p| format!("  now: partition {} at {} size {}", p.number, p.offset, fmt_bytes(p.len)))
+        .collect();
+    for v in &volumes {
+        let (label, fs) = volume_label(v);
+        let letter = existing_letter(v).map(|l| format!("{l}: ")).unwrap_or_default();
+        current.push(format!("  now: volume {letter}\"{label}\" ({fs}) will be erased"));
+    }
+    let check = TargetCheck { disk, volumes, refusals, warnings };
+    Ok(UsbPrep { iso: iso.to_path_buf(), info, check, data_partition, allow_physical, layout, current })
+}
+
+// ---------------------------------------------------------------- write
+
+fn same_disk(a: &DiskInfo, b: &DiskInfo) -> bool {
+    a.size == b.size && a.bus_type == b.bus_type && a.model == b.model && a.serial == b.serial && a.sector_size == b.sector_size
+}
+
+/// Copies `src` to `dst` in 4 MiB pieces, then flushes it to the device.
+fn copy_file(src: &Path, dst: &Path, done: &mut u64, total: u64, ui: &dyn JobUi) -> Result<(), String> {
+    let mut i = std::fs::File::open(src).map_err(|e| format!("reading {}: {e}", src.display()))?;
+    let mut o = std::fs::File::create(dst).map_err(|e| format!("creating {}: {e}", dst.display()))?;
+    let mut buf = vec![0u8; 4 << 20];
+    loop {
+        if ui.cancelled() {
+            return Err(CANCELLED.into());
+        }
+        let k = i.read(&mut buf).map_err(|e| format!("reading {}: {e}", src.display()))?;
+        if k == 0 {
+            break;
+        }
+        o.write_all(&buf[..k]).map_err(|e| format!("writing {}: {e}", dst.display()))?;
+        *done += k as u64;
+        ui.progress(Stage::Usb, *done, total);
+    }
+    o.sync_all().map_err(|e| format!("flushing {}: {e}", dst.display()))
+}
+
+fn read_full(r: &mut dyn Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        let k = r.read(&mut buf[n..])?;
+        if k == 0 {
+            break;
+        }
+        n += k;
+    }
+    Ok(n)
+}
+
+/// Reads `copy` back from the stick bypassing the cache and compares it with `orig`.
+fn verify_file(orig: &Path, copy: &Path, done: &mut u64, total: u64, ui: &dyn JobUi) -> Result<(), String> {
+    let mut a = std::io::BufReader::with_capacity(4 << 20, std::fs::File::open(orig).map_err(|e| format!("reading {}: {e}", orig.display()))?);
+    let mut b = imgcore::uncached::open_reader(copy, true).map_err(|e| format!("reading back {}: {e}", copy.display()))?;
+    let (mut x, mut y) = (vec![0u8; 4 << 20], vec![0u8; 4 << 20]);
+    loop {
+        if ui.cancelled() {
+            return Err("verification cancelled; the stick was written but not verified".into());
+        }
+        let p = read_full(&mut a, &mut x).map_err(|e| format!("reading {}: {e}", orig.display()))?;
+        let q = read_full(b.as_mut(), &mut y).map_err(|e| format!("reading back {}: {e}", copy.display()))?;
+        if p != q || x[..p] != y[..q] {
+            return Err(format!("VERIFY FAILED: {} differs from the ISO (bad stick?)", copy.display()));
+        }
+        if p == 0 {
+            return Ok(());
+        }
+        *done += p as u64;
+        ui.progress(Stage::Verify, *done, total);
+    }
+}
+
+pub fn write_usb(prep: &UsbPrep, ui: &dyn JobUi) -> Result<String, String> {
+    let t0 = Instant::now();
+    let n = prep.check.disk.number;
+    let fresh = prepare_usb(&prep.iso, n, prep.data_partition, prep.allow_physical)?;
+    if fresh.refused() {
+        return Err(format!("disk {n} is now refused:\n{}", fresh.check.refusals.join("\n")));
+    }
+    if fresh.check.disk != prep.check.disk || fresh.check.volumes != prep.check.volumes || fresh.layout != prep.layout || fresh.info != prep.info {
+        return Err(format!("disk {n} or the ISO changed since you confirmed; nothing was written"));
+    }
+    let iso = mount_iso(&prep.iso)?;
+    let (info, list) = inspect(&iso)?;
+    if info != prep.info {
+        return Err("the ISO changed since you confirmed; nothing was written".into());
+    }
+
+    ui.progress(Stage::Usb, 0, info.bytes);
+    ui.message(&format!("writing a new partition table to disk {n}..."));
+    let mut t = DiskTarget::open(&fresh.check).map_err(|e| format!("{e}; nothing was written"))?;
+    t.write_new_mbr(&fresh.layout).map_err(|e| format!("disk {n}: {e}"))?;
+    t.close();
+
+    let offs: Vec<u64> = fresh.layout.iter().map(|p| p.0).collect();
+    let vols: Vec<String> = offs
+        .iter()
+        .map(|o| volume_at(n, *o).ok_or_else(|| format!("the new partition at {o} did not appear")))
+        .collect::<Result<_, _>>()?;
+    let now = query_disk(n).map_err(|e| format!("cannot re-check disk {n}: {e}"))?;
+    if !same_disk(&now, &fresh.check.disk) || now.partitions.iter().map(|p| p.offset).collect::<Vec<_>>() != offs {
+        return Err(format!("disk {n} does not look like the disk just partitioned; stopping before formatting"));
+    }
+    let boot = TempLetter::mount(&vols[0])?;
+    ui.message(&format!("formatting the boot partition (FAT32) as {}...", boot.drive()));
+    run("format.com", &[&boot.drive(), "/FS:FAT32", "/Q", "/Y", &format!("/V:{BOOT_LABEL}")]).map_err(|e| format!("formatting the boot partition: {e}"))?;
+    let data = match vols.get(1) {
+        Some(v) => {
+            let d = TempLetter::mount(v)?;
+            ui.message(&format!("formatting the Images partition (NTFS) as {}...", d.drive()));
+            run("format.com", &[&d.drive(), "/FS:NTFS", "/Q", "/Y", &format!("/V:{DATA_LABEL}")]).map_err(|e| format!("formatting the Images partition: {e}"))?;
+            Some(d)
+        }
+        None => None,
+    };
+    if ui.cancelled() {
+        return Err(CANCELLED.into());
+    }
+
+    ui.message(&format!("copying {} files ({}) from the ISO...", info.files, fmt_bytes(info.bytes)));
+    let dst = PathBuf::from(boot.root());
+    let mut done = 0;
+    for (rel, size) in &list {
+        match size {
+            None => std::fs::create_dir_all(dst.join(rel)).map_err(|e| format!("creating {}: {e}", dst.join(rel).display()))?,
+            Some(_) => copy_file(&iso.root.join(rel), &dst.join(rel), &mut done, info.bytes, ui)?,
+        }
+    }
+    ui.message("reading every file back from the stick (uncached) and comparing...");
+    let mut done = 0;
+    for (rel, size) in &list {
+        if size.is_some() {
+            verify_file(&iso.root.join(rel), &dst.join(rel), &mut done, info.bytes, ui)?;
+        }
+    }
+    drop(iso);
+    let bios = if info.bios {
+        // Legacy BIOS: MBR boot code (CREATE_DISK writes none) + a BOOTMGR boot sector, as
+        // MakeWinPEMedia /UFD does. Run from a temp copy: /force dismounts the stick volume.
+        ui.message("writing the BIOS boot code (bootsect /nt60 /mbr)...");
+        let tmp = std::env::temp_dir().join(format!("ImageRescue-bootsect-{}.exe", std::process::id()));
+        std::fs::copy(dst.join("boot\\bootsect.exe"), &tmp).map_err(|e| format!("copying bootsect.exe: {e}"))?;
+        let r = std::process::Command::new(&tmp).args(["/nt60", &boot.drive(), "/mbr", "/force"]).output();
+        let _ = std::fs::remove_file(&tmp);
+        match r {
+            Ok(o) if o.status.success() => "UEFI and legacy BIOS",
+            Ok(o) => {
+                ui.message(&format!("bootsect failed (exit {}); the stick boots on UEFI PCs only", o.status.code().unwrap_or(-1)));
+                "UEFI only (bootsect failed)"
+            }
+            Err(e) => {
+                ui.message(&format!("cannot run bootsect ({e}); the stick boots on UEFI PCs only"));
+                "UEFI only (bootsect failed)"
+            }
+        }
+    } else {
+        "UEFI only"
+    };
+    let mut msg = format!(
+        "Rescue USB ready on disk {n} ({}): {} files, {} copied and verified in {}.",
+        boot.drive(),
+        info.files,
+        fmt_bytes(info.bytes),
+        fmt_dur(t0.elapsed().as_secs_f64())
+    );
+    if let (Some(d), Some(p)) = (&data, fresh.layout.get(1)) {
+        msg.push_str(&format!("\nImages partition for backups: {} ({}).", d.drive(), fmt_bytes(p.1)));
+    }
+    msg.push_str(&format!("\nBoots: {bios}. Start the PC from it with the firmware boot menu."));
+    // The stick keeps its drive letters.
+    std::mem::forget(boot);
+    if let Some(d) = data {
+        std::mem::forget(d);
+    }
+    Ok(msg)
+}

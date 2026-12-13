@@ -12,5 +12,6 @@ pub mod target;
 pub mod volume;
 pub mod vhd;
 pub mod vss;
+pub mod usb;
 pub mod wim;
 

@@ -27,7 +27,7 @@ your own captures boot to whatever state they were captured in.
 
 ## B. Onto a real disk, from the rescue USB
 
-Needs the rescue ISO from this kit written to the stick (Rufus, as before).
+Needs the rescue ISO from this kit written to the stick ("Create rescue USB...", see CLONE-BROWSE-TEST.md D, or Rufus).
 
 1. Boot the stick. Put the `.wim` on the USB drive that holds your images.
 2. Select the spare target disk, **Apply Windows image...**, choose the file and edition.

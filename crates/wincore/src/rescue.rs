@@ -316,6 +316,11 @@ pub fn build_iso(opts: &RescueOptions, ui: &dyn JobUi) -> Result<RescueReport, S
         for d in [media.join("EFI\\Boot\\bootx64.efi"), media.join("EFI\\Microsoft\\Boot\\bootmgfw.efi"), media.join("bootmgr.efi")] {
             std::fs::copy(&bootmgr, &d).map_err(|e| format!("copying the boot manager to {}: {e}", d.display()))?;
         }
+        // For "Create rescue USB...": writes the BIOS boot code into the stick's MBR.
+        let bs = adk.oscdimg.parent().map(|d| d.join("BCDBoot\\bootsect.exe"));
+        if let Some(bs) = bs.filter(|p| p.is_file()) {
+            std::fs::copy(&bs, media.join("boot\\bootsect.exe")).map_err(|e| format!("copying bootsect.exe: {e}"))?;
+        }
         std::fs::write(media.join(crate::pe::MEDIA_MARKER), MARKER_TEXT).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(media.join("drivers")).map_err(|e| e.to_string())?;
         std::fs::write(media.join("drivers").join("README.txt"), DRIVERS_README).map_err(|e| e.to_string())?;
@@ -346,7 +351,7 @@ pub fn build_iso(opts: &RescueOptions, ui: &dyn JobUi) -> Result<RescueReport, S
                 "UEFI boot manager signed by {}",
                 if opts.bootex { "Windows UEFI CA 2023 (for PCs that trust the 2023 certificate)" } else { "Microsoft Windows Production PCA 2011 (works on most PCs)" }
             ),
-            "boots on UEFI and legacy BIOS; write it to a USB stick with Rufus".into(),
+            "boots on UEFI and legacy BIOS; write it to a USB stick with \"Create rescue USB...\"".into(),
         ];
         summary.extend(notes);
         Ok(RescueReport { iso_bytes, seconds: 0.0, summary })

@@ -95,7 +95,7 @@ pub fn load_drivers() -> Vec<String> {
         let mut infs = Vec::new();
         find_infs(&dir, &mut infs, 0);
         for inf in infs {
-            let r = std::process::Command::new("drvload.exe").arg(&inf).output();
+            let r = crate::quiet(&mut std::process::Command::new("drvload.exe")).arg(&inf).output();
             lines.push(match r {
                 Ok(o) if o.status.success() => format!("driver loaded: {}", inf.display()),
                 Ok(o) => format!(

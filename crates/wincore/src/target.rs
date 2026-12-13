@@ -193,6 +193,9 @@ pub struct DiskTarget {
     /// and mount the new volumes) to `close`, so a read-back can run while nothing else can
     /// touch the disk.
     defer_update: bool,
+    /// Largest single read/write that works (0 = any). Lowered when the disk (typically a
+    /// USB bridge) reports success but transfers nothing for large requests.
+    max_io: usize,
 }
 
 impl Drop for DiskTarget {
@@ -263,7 +266,64 @@ impl DiskTarget {
             sector: check.disk.sector_size as usize,
             flushed: false,
             defer_update: false,
+            max_io: 0,
         })
+    }
+
+    /// Note for the log when large transfers had to be split (see `max_io`).
+    pub fn io_note(&self) -> Option<String> {
+        (self.max_io != 0).then(|| {
+            format!(
+                "note: this disk (or its USB adapter) does not take large transfers; it is written {} at a time (slower)",
+                crate::jobs::fmt_bytes(self.max_io as u64)
+            )
+        })
+    }
+
+    /// Next smaller transfer size after one that moved nothing, or None at one sector.
+    fn smaller_io(&self) -> Option<usize> {
+        match self.max_io {
+            0 => Some(256 << 10),
+            m if m > (64 << 10) => Some(64 << 10),
+            m if m > self.sector => Some(self.sector),
+            _ => None,
+        }
+    }
+
+    /// Windows' "offline" / "read-only" disk attributes, cleared (persistently) if set. The
+    /// disk is about to be erased: an offline disk would not show its new partitions.
+    fn make_online_writable(&mut self) -> io::Result<Vec<String>> {
+        use windows_sys::Win32::System::Ioctl::{DISK_ATTRIBUTE_OFFLINE, DISK_ATTRIBUTE_READ_ONLY, IOCTL_DISK_GET_DISK_ATTRIBUTES, IOCTL_DISK_SET_DISK_ATTRIBUTES};
+        #[repr(C)]
+        struct SetAttr {
+            version: u32,
+            persist: u8,
+            r1: [u8; 3],
+            attributes: u64,
+            mask: u64,
+            r2: [u32; 4],
+        }
+        let h = self.h()?;
+        let mut get = [0u8; 16];
+        if ioctl(h, IOCTL_DISK_GET_DISK_ATTRIBUTES, &[], &mut get).is_err() {
+            return Ok(Vec::new());
+        }
+        let attrs = u64::from_le_bytes(get[8..16].try_into().unwrap());
+        let mask = attrs & (DISK_ATTRIBUTE_OFFLINE | DISK_ATTRIBUTE_READ_ONLY);
+        if mask == 0 {
+            return Ok(Vec::new());
+        }
+        let set = SetAttr { version: std::mem::size_of::<SetAttr>() as u32, persist: 1, r1: [0; 3], attributes: 0, mask, r2: [0; 4] };
+        let b = unsafe { std::slice::from_raw_parts(&set as *const _ as *const u8, std::mem::size_of::<SetAttr>()) };
+        ioctl(h, IOCTL_DISK_SET_DISK_ATTRIBUTES, b, &mut []).map_err(|e| io_err(format!("cannot make the disk online and writable: {e}")))?;
+        let mut v = Vec::new();
+        if mask & DISK_ATTRIBUTE_OFFLINE != 0 {
+            v.push("note: the disk was set offline in Windows; it was brought online".into());
+        }
+        if mask & DISK_ATTRIBUTE_READ_ONLY != 0 {
+            v.push("note: the disk was marked read-only in Windows; that mark was cleared".into());
+        }
+        Ok(v)
     }
 
     /// From now on `flush` only makes the data durable; Windows re-reads the new layout in
@@ -341,9 +401,11 @@ impl DiskTarget {
     /// Replaces the partition table with a new MBR holding `parts` (offset, length, type byte,
     /// active), all 1 MiB-aligned, below 2 TiB. Zeroes the first MiB of every new partition and
     /// the last MiB of the disk (a stale backup GPT there would make tools see a GPT disk).
-    /// Returns the offset from which the end of the disk could not be written, if any (USB
-    /// bridges that report a few sectors more than the drive has); nothing is placed there.
-    pub fn write_new_mbr(&mut self, parts: &[(u64, u64, u8, bool)]) -> io::Result<Option<u64>> {
+    /// Erases the partition table and writes a new MBR one with `parts` (offset, length, type,
+    /// active): Windows' offline / read-only marks cleared, CREATE_DISK (the old partitions
+    /// and volumes go first, so nothing can block the next writes), partition starts and the
+    /// end of the disk zeroed, layout set. Returns notes for the log.
+    pub fn write_new_mbr(&mut self, parts: &[(u64, u64, u8, bool)]) -> io::Result<Vec<String>> {
         use windows_sys::Win32::System::Ioctl::*;
         if parts.is_empty() || parts.len() > 4 {
             return Err(io_err("an MBR holds 1 to 4 primary partitions".into()));
@@ -352,27 +414,8 @@ impl DiskTarget {
             if off % MIB != 0 || len % MIB != 0 || *off < MIB || off + len > self.size || off + len > (1u64 << 32) * self.sector as u64 {
                 return Err(io_err(format!("bad partition {off}+{len}")));
             }
-            let mut z = AlignedBuf::new(MIB as usize);
-            self.write_sectors(*off, z.as_mut_slice())?;
         }
-        // Clear the old backup GPT at the end. Some USB bridges report a slightly larger size
-        // than the drive has: then the end is written sector by sector up to where it fails.
-        let tail = (self.size / MIB).saturating_sub(1) * MIB;
-        let mut unwritable = None;
-        if tail >= MIB && parts.iter().all(|(off, len, _, _)| off + len <= tail) {
-            let mut z = AlignedBuf::new((self.size - tail) as usize);
-            if self.write_sectors(tail, z.as_mut_slice()).is_err() {
-                let s = self.sector;
-                let mut at = tail;
-                while at < self.size {
-                    if self.write_sectors(at, &z.as_mut_slice()[..s]).is_err() {
-                        unwritable = Some(at);
-                        break;
-                    }
-                    at += s as u64;
-                }
-            }
-        }
+        let mut notes = self.make_online_writable()?;
         let h = self.h()?;
         let mut create: CREATE_DISK = unsafe { std::mem::zeroed() };
         create.PartitionStyle = PARTITION_STYLE_MBR;
@@ -382,6 +425,37 @@ impl DiskTarget {
         };
         ioctl(h, IOCTL_DISK_CREATE_DISK, cb, &mut []).map_err(|e| io_err(format!("creating the MBR failed: {e}")))?;
         ioctl(h, IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut [])?;
+        // Old file system starts at the new partition offsets (format would not need it, but a
+        // stale boot sector could be mounted before format runs).
+        for (off, _, _, _) in parts {
+            let mut z = AlignedBuf::new(MIB as usize);
+            self.write_sectors(*off, z.as_mut_slice())?;
+        }
+        // Clear the old backup GPT at the end. Some USB bridges report a slightly larger size
+        // than the drive has: then the end is written sector by sector up to where it fails.
+        let tail = (self.size / MIB).saturating_sub(1) * MIB;
+        if tail >= MIB && parts.iter().all(|(off, len, _, _)| off + len <= tail) {
+            let mut z = AlignedBuf::new((self.size - tail) as usize);
+            // A failure here is about the end of the disk, not the transfer size.
+            let keep = self.max_io;
+            if self.write_sectors(tail, z.as_mut_slice()).is_err() {
+                self.max_io = keep;
+                let s = self.sector;
+                let mut at = tail;
+                while at < self.size {
+                    if self.write_sectors(at, &z.as_mut_slice()[..s]).is_err() {
+                        self.max_io = keep;
+                        notes.push(format!(
+                            "note: the last {} of the disk cannot be written (its USB adapter reports a slightly larger size than the drive has); that area is not used",
+                            crate::jobs::fmt_bytes(self.size - at)
+                        ));
+                        break;
+                    }
+                    at += s as u64;
+                }
+            }
+        }
+        let h = self.h()?;
         let mut cur = vec![0u8; 64 * 1024];
         ioctl(h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut cur)?;
         let sig = unsafe { (*(cur.as_ptr() as *const DRIVE_LAYOUT_INFORMATION_EX)).Anonymous.Mbr };
@@ -412,7 +486,8 @@ impl DiskTarget {
         let h = self.h()?;
         ioctl(h, IOCTL_DISK_SET_DRIVE_LAYOUT_EX, &buf, &mut []).map_err(|e| io_err(format!("writing the partition table failed: {e}")))?;
         self.flush()?;
-        Ok(unwritable)
+        notes.extend(self.io_note());
+        Ok(notes)
     }
 
     fn h(&self) -> io::Result<&Handle> {
@@ -428,24 +503,50 @@ impl SectorDevice for DiskTarget {
         self.size
     }
     fn read_sectors(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        let n = read_at(self.h()?, offset, buf)?;
-        if n != buf.len() {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short read from target"));
+        let mut done = 0;
+        while done < buf.len() {
+            let want = if self.max_io > 0 { (buf.len() - done).min(self.max_io) } else { buf.len() - done };
+            let n = read_at(self.h()?, offset + done as u64, &mut buf[done..done + want])?;
+            if n > 0 && n % self.sector == 0 {
+                done += n;
+                continue;
+            }
+            match self.smaller_io() {
+                Some(m) => self.max_io = m,
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!("short read from target at offset {} ({n} of {want} bytes read, even one sector at a time)", offset + done as u64),
+                    ))
+                }
+            }
         }
         Ok(())
     }
     fn write_sectors(&mut self, offset: u64, buf: &[u8]) -> io::Result<()> {
-        // A partial write is continued; only one that makes no progress fails.
+        // Some USB bridges report success but move nothing for large transfers: then the
+        // transfer size is lowered (256 KiB, 64 KiB, one sector) and kept for the rest.
         let mut done = 0;
         while done < buf.len() {
-            let n = write_at(self.h()?, offset + done as u64, &buf[done..])?;
-            if n == 0 || n % self.sector != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    format!("short write to target at offset {} ({} of {} bytes written)", offset + done as u64, n, buf.len() - done),
-                ));
+            let want = if self.max_io > 0 { (buf.len() - done).min(self.max_io) } else { buf.len() - done };
+            let n = write_at(self.h()?, offset + done as u64, &buf[done..done + want])?;
+            if n > 0 && n % self.sector == 0 {
+                done += n;
+                continue;
             }
-            done += n;
+            match self.smaller_io() {
+                Some(m) => self.max_io = m,
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        format!(
+                            "short write to target at offset {} ({n} of {want} bytes written, even one sector at a time): the disk or its USB adapter \
+                             does not store what is written. Try another USB port, cable or adapter",
+                            offset + done as u64
+                        ),
+                    ))
+                }
+            }
         }
         Ok(())
     }

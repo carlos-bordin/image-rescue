@@ -115,7 +115,7 @@ pub(crate) fn build_root() -> PathBuf {
 }
 
 fn run(exe: &Path, args: &[&str]) -> Result<String, String> {
-    let o = Command::new(exe)
+    let o = crate::quiet(&mut Command::new(exe))
         .args(args)
         .output()
         .map_err(|e| format!("cannot run {}: {e}", exe.display()))?;

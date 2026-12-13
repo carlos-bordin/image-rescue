@@ -37,7 +37,7 @@ fn system32(exe: &str) -> PathBuf {
 }
 
 pub(crate) fn run(exe: &str, args: &[&str]) -> Result<String, String> {
-    let o = Command::new(system32(exe)).args(args).output().map_err(|e| format!("cannot run {exe}: {e}"))?;
+    let o = crate::quiet(&mut Command::new(system32(exe))).args(args).output().map_err(|e| format!("cannot run {exe}: {e}"))?;
     let text = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
     if o.status.success() {
         Ok(text)
@@ -273,7 +273,7 @@ fn same_disk(a: &DiskInfo, b: &DiskInfo) -> bool {
 
 /// Runs `dism /Apply-Image`, reporting its percentage; kills it on cancel.
 fn dism_apply(wim: &Path, index: u32, dir: &str, ui: &dyn JobUi) -> Result<(), String> {
-    let mut child = Command::new(system32("dism.exe"))
+    let mut child = crate::quiet(&mut Command::new(system32("dism.exe")))
         .args([
             "/English",
             "/Apply-Image",
@@ -302,7 +302,7 @@ fn dism_apply(wim: &Path, index: u32, dir: &str, ui: &dyn JobUi) -> Result<(), S
     let done_w = done.clone();
     let watch = std::thread::spawn(move || loop {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            let _ = Command::new(system32("taskkill.exe")).args(["/PID", &pid.to_string(), "/T", "/F"]).output();
+            let _ = crate::quiet(&mut Command::new(system32("taskkill.exe"))).args(["/PID", &pid.to_string(), "/T", "/F"]).output();
             return;
         }
         if done_w.load(std::sync::atomic::Ordering::Relaxed) {

@@ -16,3 +16,11 @@ pub mod vss;
 pub mod usb;
 pub mod wim;
 
+
+/// No console window for a helper program (DISM, format, reg, bcdboot...) started from the
+/// GUI; output is still captured.
+pub(crate) fn quiet(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW)
+}

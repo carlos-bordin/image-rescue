@@ -544,11 +544,8 @@ pub fn write_usb(prep: &UsbPrep, ui: &dyn JobUi) -> Result<String, String> {
     ui.progress(Stage::Usb, 0, info.bytes);
     ui.message(&format!("writing a new partition table to disk {n}..."));
     let mut t = DiskTarget::open(&fresh.check).map_err(|e| format!("{e}; nothing was written"))?;
-    if let Some(at) = t.write_new_mbr(&fresh.layout).map_err(|e| format!("disk {n}: {e}"))? {
-        ui.message(&format!(
-            "note: the last {} of disk {n} cannot be written (its USB adapter reports a slightly larger size than the drive has); that area is not used",
-            fmt_bytes(fresh.check.disk.size - at)
-        ));
+    for note in t.write_new_mbr(&fresh.layout).map_err(|e| format!("disk {n}: {e}"))? {
+        ui.message(&note);
     }
     t.close();
 
@@ -600,7 +597,7 @@ pub fn write_usb(prep: &UsbPrep, ui: &dyn JobUi) -> Result<String, String> {
         ui.message("writing the BIOS boot code (bootsect /nt60 /mbr)...");
         let tmp = std::env::temp_dir().join(format!("ImageRescue-bootsect-{}.exe", std::process::id()));
         std::fs::copy(dst.join("boot\\bootsect.exe"), &tmp).map_err(|e| format!("copying bootsect.exe: {e}"))?;
-        let r = std::process::Command::new(&tmp).args(["/nt60", &boot.drive(), "/mbr", "/force"]).output();
+        let r = crate::quiet(&mut std::process::Command::new(&tmp)).args(["/nt60", &boot.drive(), "/mbr", "/force"]).output();
         let _ = std::fs::remove_file(&tmp);
         match r {
             Ok(o) if o.status.success() => "UEFI and legacy BIOS",

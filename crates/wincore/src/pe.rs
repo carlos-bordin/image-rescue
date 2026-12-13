@@ -28,6 +28,19 @@ pub fn is_winpe() -> bool {
     }
 }
 
+/// In WinPE: the drive the boot WIM was loaded from (`PEBootRamdiskSourceDrive`, e.g. `D:\`).
+pub fn boot_source_drive() -> Option<String> {
+    let v = crate::target::reg_sz("SYSTEM\\CurrentControlSet\\Control", "PEBootRamdiskSourceDrive")?;
+    let v = v.trim().to_string();
+    // Only a drive root; anything else (empty, X:) is not a disk we can map.
+    let b = v.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && !v.to_ascii_uppercase().starts_with("X:") {
+        Some(format!("{}:\\", b[0] as char))
+    } else {
+        None
+    }
+}
+
 /// Disks holding a volume with the rescue-media marker in its root.
 pub fn media_disks() -> Vec<u32> {
     let mut out = Vec::new();

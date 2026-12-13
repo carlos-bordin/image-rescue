@@ -83,6 +83,28 @@ pub fn list_images(wim: &Path) -> Result<Vec<WimImage>, String> {
     Ok(v)
 }
 
+/// Warning text if image `img` is a setup or WinPE image rather than an installable Windows
+/// (Media Creation Tool `.esd` files list those before the editions).
+fn not_installable(wim: &Path, img: &WimImage) -> Option<String> {
+    let out = run(
+        "dism.exe",
+        &["/English", "/Get-WimInfo", &format!("/WimFile:{}", wim.display()), &format!("/Index:{}", img.index)],
+    )
+    .ok()?;
+    let inst = out.lines().find_map(|l| l.trim().strip_prefix("Installation :").map(|s| s.trim().to_string()));
+    let name = img.name.to_ascii_lowercase();
+    let pe = inst.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("WindowsPE"));
+    if pe || name.contains("setup") || name.contains("windows pe") {
+        Some(format!(
+            "\"{}\" is a setup/WinPE image ({}), not an installable Windows; it will not boot to a desktop. Pick an edition such as \"Windows 11 Pro\"",
+            img.name,
+            inst.unwrap_or_else(|| "type unknown".into())
+        ))
+    } else {
+        None
+    }
+}
+
 /// (offset, length, type, name) of the new partitions for a disk of `size` bytes.
 fn layout_for(size: u64) -> Vec<(u64, u64, GUID, &'static str)> {
     let esp = MIB;
@@ -167,8 +189,11 @@ pub fn prepare_apply(wim: &Path, index: u32, disk: u32, allow_physical: bool) ->
         }
         Ok(vec![format!("everything on disk {disk} is erased")])
     };
-    let check = check_target(disk, wim, d0.sector_size, &mut fits, &CheckOptions { allow_physical })
+    let mut check = check_target(disk, wim, d0.sector_size, &mut fits, &CheckOptions { allow_physical })
         .map_err(|e| format!("cannot check disk {disk}: {e}"))?;
+    if let Some(w) = not_installable(wim, &image) {
+        check.warnings.push(w);
+    }
     let layout = layout_for(check.disk.size);
     Ok(ApplyPrep { wim: wim.to_path_buf(), image, check, allow_physical, layout })
 }

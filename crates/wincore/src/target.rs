@@ -48,8 +48,13 @@ fn disks_of_path(path: &Path) -> io::Result<Vec<u32>> {
 
 /// `HKLM\SYSTEM\Setup\SystemPartition`, e.g. `\Device\HarddiskVolume1` (the ESP / active partition).
 fn system_partition_device() -> Option<String> {
-    let key = wide("SYSTEM\\Setup");
-    let val = wide("SystemPartition");
+    reg_sz("SYSTEM\\Setup", "SystemPartition")
+}
+
+/// A REG_SZ value under HKLM, `None` if missing.
+pub(crate) fn reg_sz(key: &str, val: &str) -> Option<String> {
+    let key = wide(key);
+    let val = wide(val);
     let mut buf = [0u16; 260];
     let mut len = (buf.len() * 2) as u32;
     let rc = unsafe {
@@ -106,6 +111,15 @@ pub fn protected_disks(image: &Path) -> (BTreeMap<u32, Vec<String>>, Vec<String>
     }
     // The rescue stick (found by its marker file), in WinPE and on a desktop alike.
     add("rescue media", Ok(crate::pe::media_disks()));
+    // WinPE also records the drive it booted from (absent on PXE boots). If the stick was
+    // pulled after boot the path no longer resolves: nothing left to protect.
+    if crate::pe::is_winpe() {
+        if let Some(src) = crate::pe::boot_source_drive() {
+            if let Ok(ds) = disks_of_path(Path::new(&src)) {
+                add("rescue media (boot source)", Ok(ds));
+            }
+        }
+    }
     (out, problems)
 }
 

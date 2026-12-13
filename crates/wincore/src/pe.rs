@@ -57,7 +57,7 @@ pub fn media_disks() -> Vec<u32> {
 }
 
 /// Drive roots (`C:\` ...) that exist.
-fn drive_roots() -> Vec<PathBuf> {
+pub(crate) fn drive_roots() -> Vec<PathBuf> {
     let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
     (0..26u8)
         .filter(|i| mask & (1 << i) != 0)
@@ -65,7 +65,7 @@ fn drive_roots() -> Vec<PathBuf> {
         .collect()
 }
 
-fn find_infs(dir: &Path, out: &mut Vec<PathBuf>, depth: u32) {
+pub(crate) fn find_infs(dir: &Path, out: &mut Vec<PathBuf>, depth: u32) {
     if depth > 6 {
         return;
     }

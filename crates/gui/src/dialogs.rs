@@ -1305,3 +1305,152 @@ pub fn confirm_mrimg_restore(owner: HWND, image: &Path, disk: u32) -> Option<(wi
         _ => None,
     }
 }
+
+// ---------------------------------------------------------------- new hardware (ReDeploy-like)
+
+const ID_HW_DRIVERS: i32 = 311;
+const ID_HW_CLEAR: i32 = 312;
+
+struct NewHardware {
+    disk: u32,
+    drivers: Option<PathBuf>,
+    prep: Option<wincore::redeploy::HwPrep>,
+    result: Option<wincore::redeploy::HwPrep>,
+    need_typed: bool,
+    l_drv: HWND,
+    drv: HWND,
+    drv_browse: HWND,
+    drv_clear: HWND,
+    summary: HWND,
+    typed_label: HWND,
+    typed: HWND,
+    ok: HWND,
+    cancel: HWND,
+}
+
+impl NewHardware {
+    fn typed_ok(&self) -> bool {
+        !self.need_typed || get_text(self.typed).trim() == self.disk.to_string()
+    }
+    fn allowed(&self) -> bool {
+        self.prep.as_ref().is_some_and(|p| !p.refused())
+    }
+    fn recompute(&mut self) {
+        self.prep = None;
+        set_text(self.drv, &self.drivers.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "(none)".into()));
+        let text = match wincore::redeploy::prepare_hw(self.disk, self.drivers.as_deref(), wincore::pe::is_winpe()) {
+            Ok(p) => {
+                self.need_typed = p.check.disk.bus_type != wincore::target::BUS_FILE_BACKED_VIRTUAL;
+                let t = p.summary().join("\r\n");
+                self.prep = Some(p);
+                t
+            }
+            Err(e) => format!("Cannot use disk {}:\r\n{e}", self.disk),
+        };
+        set_text(self.summary, &text);
+        let ok = self.allowed();
+        unsafe { ShowWindow(self.typed, if ok && self.need_typed { SW_SHOW } else { SW_HIDE }) };
+        set_text(self.typed, "");
+        enable(self.typed, ok && self.need_typed);
+        set_text(self.typed_label, if ok && self.need_typed { "This is a real disk. To confirm, type its disk number:" } else { "" });
+        enable(self.ok, ok && self.typed_ok());
+    }
+}
+
+impl Dialog for NewHardware {
+    fn fonts(&mut self, s: f32) {
+        send(self.summary, WM_SETFONT, mono_font(s) as usize, 1);
+    }
+
+    fn create(&mut self, h: HWND) {
+        self.l_drv = label(h, "Drivers folder:");
+        self.drv = edit(h, "", 0, false);
+        enable(self.drv, false);
+        self.drv_browse = button(h, "Choose...", ID_HW_DRIVERS);
+        self.drv_clear = button(h, "None", ID_HW_CLEAR);
+        self.summary = edit(h, "", 0, true);
+        self.typed_label = label(h, "");
+        self.typed = edit(h, "", ID_TYPED, false);
+        self.ok = button(h, &format!("Prepare Windows on disk {}", self.disk), ID_OK);
+        self.cancel = button(h, "Cancel", ID_CANCEL);
+        self.recompute();
+    }
+
+    fn layout(&self, w: i32, h: i32, s: f32) {
+        let px = |v: f32| (v * s) as i32;
+        let m = px(12.0);
+        let lw = px(110.0);
+        place(self.l_drv, m, m + px(4.0), lw, px(20.0));
+        place(self.drv, m + lw, m, w - 4 * m - lw - px(180.0), px(24.0));
+        place(self.drv_browse, w - 2 * m - px(180.0), m - px(1.0), px(100.0), px(27.0));
+        place(self.drv_clear, w - m - px(80.0), m - px(1.0), px(80.0), px(27.0));
+        let top = m + px(36.0);
+        let bottom = h - m - px(30.0);
+        place(self.summary, m, top, w - 2 * m, bottom - px(40.0) - top);
+        place(self.typed_label, m, bottom - px(30.0), w - 2 * m - px(90.0), px(22.0));
+        place(self.typed, w - m - px(80.0), bottom - px(34.0), px(80.0), px(24.0));
+        place(self.cancel, w - m - px(100.0), bottom, px(100.0), px(30.0));
+        place(self.ok, w - m - px(100.0) - px(8.0) - px(260.0), bottom, px(260.0), px(30.0));
+    }
+
+    fn command(&mut self, h: HWND, id: i32, code: u32) -> bool {
+        match id {
+            ID_HW_DRIVERS => {
+                // No folder picker in plain Win32: pick any .inf, its folder (and subfolders) is used.
+                let f = [("Driver files (*.inf)", "*.inf")];
+                if let Some(p) = file_dialog(h, false, "Pick any .inf file in the drivers folder", &f, "inf", "") {
+                    if let Some(dir) = p.parent() {
+                        self.drivers = Some(dir.to_path_buf());
+                        self.recompute();
+                    }
+                }
+                false
+            }
+            ID_HW_CLEAR => {
+                self.drivers = None;
+                self.recompute();
+                false
+            }
+            ID_TYPED if code == EN_CHANGE => {
+                enable(self.ok, self.allowed() && self.typed_ok());
+                false
+            }
+            ID_OK => {
+                if !self.allowed() || !self.typed_ok() {
+                    return false;
+                }
+                self.result = self.prep.take();
+                true
+            }
+            ID_CANCEL => true,
+            _ => false,
+        }
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+/// Show what preparing the Windows on `disk` for this PC's hardware would do, confirm.
+pub fn new_hardware(owner: HWND, disk: u32) -> Option<wincore::redeploy::HwPrep> {
+    let n = null_hwnd();
+    let d = NewHardware {
+        disk,
+        drivers: wincore::redeploy::default_drivers_folder(),
+        prep: None,
+        result: None,
+        need_typed: false,
+        l_drv: n,
+        drv: n,
+        drv_browse: n,
+        drv_clear: n,
+        summary: n,
+        typed_label: n,
+        typed: n,
+        ok: n,
+        cancel: n,
+    };
+    let any = run_modal(owner, "Prepare Windows for this PC's hardware", 900.0, 560.0, Box::new(d));
+    any.downcast::<NewHardware>().ok().and_then(|c| c.result)
+}

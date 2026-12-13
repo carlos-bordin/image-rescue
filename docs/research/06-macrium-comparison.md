@@ -40,7 +40,7 @@ runtime UI pass (that still needs the VM, DESIGN 9b).
    restored Windows onto the restored ESP, `/offline`, same rules as WIM apply (DESIGN 5/6);
    button in WinPE "Repair boot of disk N". Needed when the ESP was lost or the target firmware
    differs; a same-mode restore already boots (owner verified).
-4. **Restore to different hardware** (ReDeploy, paid). Plan: DESIGN 5 "optional offline driver
+4. **Restore to different hardware** (ReDeploy, paid). FIRST VERSION DONE 2026-12-13 (HANDOVER 4n, `wincore::redeploy`, GUI "New hardware...", `cimg prepare-hw`); not yet run on real hardware. Plan was: DESIGN 5 "optional offline driver
    injection": `dism /Image:<W> /Add-Driver /Recurse` from a folder after restore; storage
    controller boot-start fix (`StartOverride`) for AHCI/RAID/NVMe switches.
 5. **Incremental / differential images** (differential Free, incremental paid). Our format is

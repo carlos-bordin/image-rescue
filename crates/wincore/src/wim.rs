@@ -502,14 +502,7 @@ pub fn prepare_boot_repair(disk: u32, allow_physical: bool) -> Result<BootRepair
     if !check.refusals.is_empty() {
         return Ok(BootRepairPrep { esp, windows: None, problems, check, allow_physical });
     }
-    let mut wins = Vec::new();
-    for p in d.partitions.iter().filter(|p| p.type_guid.eq_ignore_ascii_case(DATA_TYPE_STR)) {
-        let Some(vol) = volume_at(d.number, p.offset) else { continue };
-        let Ok(l) = TempLetter::mount(&vol) else { continue };
-        if Path::new(&format!("{}Windows\\System32\\config\\SYSTEM", l.root())).is_file() {
-            wins.push(p.offset);
-        }
-    }
+    let wins = windows_partitions(d);
     let windows = match wins.as_slice() {
         [one] => Some(*one),
         [] => {
@@ -522,6 +515,20 @@ pub fn prepare_boot_repair(disk: u32, allow_physical: bool) -> Result<BootRepair
         }
     };
     Ok(BootRepairPrep { check, allow_physical, esp, windows, problems })
+}
+
+/// Offsets of the partitions (GPT basic data, MBR NTFS) holding a Windows installation
+/// (`Windows\System32\config\SYSTEM`). Gives them temporary drive letters for a moment.
+pub(crate) fn windows_partitions(d: &DiskInfo) -> Vec<u64> {
+    let mut wins = Vec::new();
+    for p in d.partitions.iter().filter(|p| p.type_guid.eq_ignore_ascii_case(DATA_TYPE_STR) || p.mbr_type == 0x07) {
+        let Some(vol) = volume_at(d.number, p.offset) else { continue };
+        let Ok(l) = TempLetter::mount(&vol) else { continue };
+        if Path::new(&format!("{}Windows\\System32\\config\\SYSTEM", l.root())).is_file() {
+            wins.push(p.offset);
+        }
+    }
+    wins
 }
 
 /// Puts the ESP type back even when bcdboot fails halfway.

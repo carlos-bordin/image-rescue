@@ -39,6 +39,7 @@ const ID_BROWSE: i32 = 112;
 const ID_CLONE: i32 = 113;
 const ID_REPAIR: i32 = 114;
 const ID_USB: i32 = 115;
+const ID_HW: i32 = 116;
 
 const WM_JOB_PROGRESS: u32 = WM_APP + 1;
 const WM_JOB_MESSAGE: u32 = WM_APP + 2;
@@ -72,6 +73,7 @@ struct Ctl {
     backup: HWND,
     clone: HWND,
     repair: HWND,
+    hw: HWND,
     usb: HWND,
     verify: HWND,
     restore: HWND,
@@ -318,6 +320,7 @@ fn update_buttons() {
         enable(a.c.restore, !busy && virt);
         enable(a.c.apply, !busy && virt);
         enable(a.c.repair, !busy && virt);
+        enable(a.c.hw, !busy && virt);
         enable(a.c.import, !busy);
         enable(a.c.browse, !busy);
         enable(a.c.newvhd, !busy);
@@ -415,6 +418,16 @@ fn act_repair(_hwnd: HWND) {
     };
     let n = d.number;
     start_job(JobKind::Repair, &format!("Repair boot files on disk {n}"), Box::new(move |ui| wincore::wim::repair_boot(&prep, ui)));
+}
+
+fn act_hw(hwnd: HWND) {
+    let Some(d) = selected_disk() else { return };
+    let Some(prep) = dialogs::new_hardware(hwnd, d.number) else {
+        log_line("prepare for new hardware cancelled; nothing was written");
+        return;
+    };
+    let n = d.number;
+    start_job(JobKind::Repair, &format!("Prepare Windows on disk {n} for this PC"), Box::new(move |ui| wincore::redeploy::prepare_for_hardware(&prep, ui)));
 }
 
 fn act_clone(hwnd: HWND) {
@@ -751,7 +764,7 @@ fn layout(a: &App) {
     let mut y = list_top + list_h + px(8.0);
     let mut x = m;
     // Row 1: disk actions; row 2: image files and tools.
-    for (b, bw) in [(a.c.refresh, 80.0), (a.c.backup, 120.0), (a.c.clone, 110.0), (a.c.restore, 165.0), (a.c.apply, 160.0), (a.c.repair, 120.0)] {
+    for (b, bw) in [(a.c.refresh, 80.0), (a.c.backup, 120.0), (a.c.clone, 110.0), (a.c.restore, 165.0), (a.c.apply, 160.0), (a.c.repair, 120.0), (a.c.hw, 130.0)] {
         place(b, x, y, px(bw), bh);
         x += px(bw) + px(6.0);
     }
@@ -786,6 +799,7 @@ fn create_controls(hwnd: HWND) {
         backup: button(hwnd, "Back up disk...", ID_BACKUP),
         clone: button(hwnd, "Clone disk...", ID_CLONE),
         repair: button(hwnd, "Repair boot...", ID_REPAIR),
+        hw: button(hwnd, "New hardware...", ID_HW),
         verify: button(hwnd, "Verify image...", ID_VERIFY),
         restore: button(hwnd, "Restore image to disk...", ID_RESTORE),
         apply: button(hwnd, "Apply Windows image...", ID_APPLY),
@@ -866,6 +880,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 ID_BACKUP => act_backup(hwnd),
                 ID_CLONE => act_clone(hwnd),
                 ID_REPAIR => act_repair(hwnd),
+                ID_HW => act_hw(hwnd),
                 ID_USB => act_usb(hwnd),
                 ID_VERIFY => act_verify(hwnd),
                 ID_RESTORE => act_restore(hwnd),

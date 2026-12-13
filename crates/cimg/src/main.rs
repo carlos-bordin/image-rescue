@@ -27,6 +27,8 @@ USAGE:
   cimg wim-info <file.wim|.esd>
   cimg wim-apply <file.wim|.esd> <index> <disk#> [--yes] [--allow-physical]   (erase disk, UEFI/GPT, apply, bcdboot; dry run without --yes)
   cimg boot-repair <disk#> [--yes] [--allow-physical]   (rebuild UEFI boot files with bcdboot; dry run without --yes)
+  cimg prepare-hw <disk#> [--drivers <folder>] [--yes] [--allow-physical]   (restored Windows onto other hardware: add drivers, storage drivers start at boot; dry run without --yes)
+  cimg controllers   (this PC's storage controllers)
   cimg usb-write <rescue.iso> <disk#> [--yes] [--no-data] [--allow-physical]   (rescue USB stick without Rufus: MBR, FAT32 boot + NTFS Images partition; dry run without --yes)
   cimg usb-write --build <disk#> [--bootex] [--drivers <folder>] [--yes] [--no-data] [--allow-physical]   (same, but builds the rescue media from the Windows ADK first, no ISO)
   cimg restore-disk <image.cimg|.mrimg> <disk#> [--yes] [--grow PART#] [--allow-physical] [--no-readback]   (reads the disk back and compares unless --no-readback)
@@ -566,6 +568,32 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             println!("{}", wincore::usb::write_usb(&prep, &CliUi::new())?);
+            Ok(())
+        }
+        "prepare-hw" => {
+            if pos.len() != 1 {
+                return Err(USAGE.into());
+            }
+            let n: u32 = pos[0].parse().map_err(|_| "disk number expected")?;
+            let drivers = opt(rest, "--drivers").map(std::path::PathBuf::from).or_else(wincore::redeploy::default_drivers_folder);
+            let prep = wincore::redeploy::prepare_hw(n, drivers.as_deref(), flag(rest, "--allow-physical"))?;
+            for l in prep.summary() {
+                println!("{l}");
+            }
+            if prep.refused() {
+                return Err("disk refused; nothing was written".into());
+            }
+            if !flag(rest, "--yes") {
+                println!("dry run: nothing written. Add --yes to change the Windows on disk {n}.");
+                return Ok(());
+            }
+            println!("{}", wincore::redeploy::prepare_for_hardware(&prep, &CliUi::new())?);
+            Ok(())
+        }
+        "controllers" => {
+            for c in wincore::redeploy::storage_controllers() {
+                println!("{} [{}] {}", c.desc, c.kind, c.hwid);
+            }
             Ok(())
         }
         "boot-repair" => {

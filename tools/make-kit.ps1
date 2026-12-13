@@ -1,6 +1,6 @@
 # Collects what the test machine needs into one small folder (a handful of files instead of
 # the whole source tree with its 700+ MB build folder):
-#   dist\ImageRescue-<commit>\  ImageRescue.exe, cimg.exe, BOOT-TEST.md, WIM-TEST.md, VERSION.txt, rescue ISOs (if built)
+#   dist\ImageRescue-<commit>\  ImageRescue.exe, cimg.exe, BOOT-TEST.md, WIM-TEST.md, MACRIUM-IMPORT.md, VERSION.txt, rescue ISOs (if built)
 # Copies the release build as is; nothing is rebuilt or changed.
 # Usage (from the repo): powershell -ExecutionPolicy Bypass -File tools\make-kit.ps1 [-IsoDir <folder with ImageRescue-*.iso>]
 param([string]$IsoDir = "")
@@ -20,6 +20,7 @@ New-Item -ItemType Directory -Force $kit | Out-Null
 Copy-Item (Join-Path $rel 'ImageRescue.exe'), (Join-Path $rel 'cimg.exe') $kit
 Copy-Item (Join-Path $repo 'docs\BOOT-TEST.md') $kit
 Copy-Item (Join-Path $repo 'docs\WIM-TEST.md') $kit
+Copy-Item (Join-Path $repo 'docs\MACRIUM-IMPORT.md') $kit
 if ($IsoDir) {
     Get-ChildItem $IsoDir -Filter 'ImageRescue-*.iso' | Copy-Item -Destination $kit
 }
@@ -32,7 +33,7 @@ sha256 ImageRescue.exe: $((Get-FileHash $exe.FullName).Hash)
 
 Start: double-click ImageRescue.exe (accept the administrator prompt).
 Rescue USB: write ImageRescue-rescue.iso (2011-signed; the -2023 one is for PCs that only trust the 2023 CA) with Rufus (ISO Image mode), or make one with "Create rescue ISO...".
-Test steps: BOOT-TEST.md, WIM-TEST.md
+Test steps: BOOT-TEST.md, WIM-TEST.md, MACRIUM-IMPORT.md
 "@ | Set-Content -Encoding utf8 (Join-Path $kit 'VERSION.txt')
 
 $files = Get-ChildItem $kit

@@ -1,0 +1,48 @@
+# Bring a Macrium Reflect image (.mrimg) into Image Rescue (run by the owner on the test machine)
+
+Image Rescue cannot read `.mrimg` files. Macrium Reflect itself restores the image into a
+virtual disk (VHDX file); Image Rescue then backs up that virtual disk into a `.cimg`, which it
+can restore onto any disk, including from the rescue USB.
+
+Needs: a running Windows with Macrium Reflect installed (the free v8 is fine), and free space on
+`D:` (or any data drive) for the data in the image, twice: once in the VHDX, once in the `.cimg`
+(compressed). No physical disk is written in steps 1-4.
+
+## 1. Make an empty virtual disk
+
+1. Double-click `ImageRescue.exe`, accept the administrator prompt.
+2. **New test virtual disk...**: file `D:\mr.vhdx`, size **at least the size of the disk the
+   Macrium image was taken from** (e.g. 238 for a 256 GB SSD; the file only grows with the data
+   written, so a big number costs nothing). Sector size 512. **Create and attach**.
+3. Note the disk number of the new "Msft Virtual Disk" row. Leave Image Rescue open.
+
+## 2. Restore the Macrium image into it (in Macrium Reflect)
+
+1. Start Macrium Reflect. **Restore** tab, browse to the `.mrimg`, select it, **Restore Image**.
+2. As the destination disk pick **only the disk shown as "Msft Virtual Disk"** with the size you
+   typed in step 1. Check its disk number matches the one from step 1. Any other disk there is a
+   real disk and would be overwritten.
+3. Copy all partitions of the image onto it (Macrium's "Copy selected partitions"), Next, Finish.
+   Wait for "Restore completed".
+   (If Macrium asks to restart or run the restore from its rescue environment, cancel: the
+   destination disk is a virtual disk and must not need that. Report back if it insists.)
+
+## 3. Back it up with Image Rescue
+
+1. In Image Rescue click **Refresh**, select the "Msft Virtual Disk" row (now with partitions).
+2. **Back up disk...**, save as `D:\from-macrium.cimg`. Wait for the verify to pass.
+3. **Detach test virtual disk...**, pick `D:\mr.vhdx`. You can delete `D:\mr.vhdx` now.
+
+## 4. Restore the .cimg
+
+- Onto a real disk: copy `D:\from-macrium.cimg` to the USB drive with your images, boot the
+  Image Rescue rescue USB, select the target disk, **Restore image to disk...**, pick the `.cimg`,
+  pick C: under "grow this partition" if the disk is larger, type the disk number, restore (as in your earlier
+  OptiPlex test).
+- Or into a VM first: `BOOT-TEST.md` steps 3-6, with `D:\from-macrium.cimg` instead of `D:\sys.cimg`.
+
+## Report back
+
+- Size of the `.mrimg` and of the `.cimg`, the times of the Macrium restore and of the backup.
+- Whether the restored disk boots.
+- A copy of the Image Rescue log pane (select all, copy).

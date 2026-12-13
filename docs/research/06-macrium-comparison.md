@@ -17,7 +17,7 @@ runtime UI pass (that still needs the VM, DESIGN 9b).
 | Rescue media | WinPE/WinRE builder, USB writer | WinPE ISO, 2011- and 2023-signed variants, `drivers\` + offline DISM, boots on OptiPlex 7020 with Secure Boot | match (no USB writer: Rufus) |
 | Safety | disk picker | protected disks (system, image drive, boot stick), typed disk number in WinPE, desktop restores only onto virtual disks, fresh re-check before write | **better** |
 | BitLocker | images volume content; options vary | decrypted view via VSS, clear refusal when locked, warning in result | match |
-| Other formats | `.mrimg` only | imports `.mrimg` (Reflect 8 full images), applies `.wim/.esd` | **better** |
+| Other formats | `.mrimg` only | restores `.mrimg` (Reflect 8 full images) straight onto a disk or imports it, applies `.wim/.esd` | **better** |
 | Browse an image | mount as drive letter (driver) | restore into a read-only VHDX, Explorer opens (`export-vhdx --browse`; zero areas not written) | match (needs free space) |
 | Disk-to-disk clone | yes | `cimg clone`, GUI "Clone disk...", VSS source, grow, same gates as restore | match |
 | Boot repair | "Fix Windows boot problems" | `cimg boot-repair`, GUI "Repair boot..." (bcdboot onto the ESP, UEFI) | match (UEFI only) |

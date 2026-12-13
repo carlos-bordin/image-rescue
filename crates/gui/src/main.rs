@@ -332,6 +332,12 @@ fn update_buttons() {
 // ---------------------------------------------------------------- actions
 
 const IMG_FILTER: &[(&str, &str)] = &[("Disk images (*.cimg)", "*.cimg"), ("All files", "*.*")];
+const RESTORE_FILTER: &[(&str, &str)] = &[
+    ("Disk images (*.cimg; *.mrimg)", "*.cimg;*.mrimg"),
+    ("Image Rescue images (*.cimg)", "*.cimg"),
+    ("Macrium Reflect images (*.mrimg)", "*.mrimg"),
+    ("All files", "*.*"),
+];
 
 fn act_backup(hwnd: HWND) {
     let Some(d) = selected_disk() else { return };
@@ -558,7 +564,28 @@ fn act_verify(hwnd: HWND) {
 
 fn act_restore(hwnd: HWND) {
     let Some(d) = selected_disk() else { return };
-    let Some(img) = file_dialog(hwnd, false, "Choose the image to restore", IMG_FILTER, "cimg", "") else { return };
+    let Some(img) = file_dialog(hwnd, false, "Choose the image to restore", RESTORE_FILTER, "cimg", "") else { return };
+    if img.extension().is_some_and(|e| e.eq_ignore_ascii_case("mrimg")) {
+        // Macrium image: written straight onto the disk, no conversion to .cimg.
+        let Some((prep, verify_first)) = dialogs::confirm_mrimg_restore(hwnd, &img, d.number) else {
+            log_line("restore cancelled at the confirmation screen; nothing was written");
+            return;
+        };
+        let n = d.number;
+        start_job(
+            JobKind::Restore,
+            &format!("Restore Macrium image {} to disk {n}", img.display()),
+            Box::new(move |ui| {
+                let r = wincore::jobs::restore_mrimg(&prep, verify_first, false, ui)?;
+                let mut s = format!("Restore finished: {} written to disk {n} in {}.", fmt_bytes(r.data_bytes + r.zero_bytes), fmt_dur(r.seconds));
+                if let Some(g) = r.grow {
+                    s.push_str(&format!("\nGrow: {g}"));
+                }
+                Ok(s)
+            }),
+        );
+        return;
+    }
     let Some((prep, verify_first)) = dialogs::confirm_restore(hwnd, &img, d.number) else {
         log_line("restore cancelled at the confirmation screen; nothing was written");
         return;

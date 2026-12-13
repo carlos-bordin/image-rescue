@@ -146,11 +146,14 @@ fn run_modal(owner: HWND, title: &str, w: f32, hgt: f32, dlg: Box<dyn Dialog>) -
 /// What is written onto the target: an image file, or another disk (clone).
 enum Src {
     Image(PathBuf),
+    /// Macrium Reflect image, restored straight onto the disk.
+    Mrimg(PathBuf),
     Disk(u32),
 }
 
 pub enum Prep {
     Restore(RestorePrep),
+    MrRestore(wincore::jobs::MrRestorePrep),
     Clone(ClonePrep),
 }
 
@@ -158,18 +161,21 @@ impl Prep {
     fn refused(&self) -> bool {
         match self {
             Prep::Restore(p) => p.refused(),
+            Prep::MrRestore(p) => p.refused(),
             Prep::Clone(p) => p.refused(),
         }
     }
     fn summary(&self) -> Vec<String> {
         match self {
             Prep::Restore(p) => p.summary(),
+            Prep::MrRestore(p) => p.summary(),
             Prep::Clone(p) => p.summary(),
         }
     }
     fn target_bus(&self) -> u32 {
         match self {
             Prep::Restore(p) => p.check.disk.bus_type,
+            Prep::MrRestore(p) => p.check.disk.bus_type,
             Prep::Clone(p) => p.check.disk.bus_type,
         }
     }
@@ -235,6 +241,7 @@ impl ConfirmRestore {
         let pe = wincore::pe::is_winpe();
         let r = match &self.src {
             Src::Image(img) => wincore::jobs::prepare_restore(img, self.disk, grow, pe).map(Prep::Restore),
+            Src::Mrimg(img) => wincore::jobs::prepare_mrimg_restore(img, self.disk, grow, pe).map(Prep::MrRestore),
             Src::Disk(s) => wincore::jobs::prepare_clone(*s, self.disk, grow, pe).map(Prep::Clone),
         };
         let (text, ok) = match r {
@@ -282,6 +289,7 @@ impl Dialog for ConfirmRestore {
     fn create(&mut self, h: HWND) {
         let intro = match &self.src {
             Src::Image(img) => format!("Restore {}\r\nonto disk {}. Please check the summary:", img.display(), self.disk),
+            Src::Mrimg(img) => format!("Restore the Macrium image {}\r\ndirectly onto disk {}. Please check the summary:", img.display(), self.disk),
             Src::Disk(s) => format!("Clone disk {s} (it is only read) onto the target disk chosen below. Please check the summary:"),
         };
         self.intro = label(h, &intro);
@@ -1186,4 +1194,19 @@ pub fn rescue_usb(owner: HWND, iso: Option<PathBuf>, targets: Vec<(u32, String)>
     };
     let any = run_modal(owner, "Create a rescue USB stick", 900.0, 600.0, Box::new(d));
     any.downcast::<UsbWriter>().ok().and_then(|c| c.result)
+}
+
+/// Restore summary for a Macrium `.mrimg` -> disk `disk` (written directly, no conversion).
+pub fn confirm_mrimg_restore(owner: HWND, image: &Path, disk: u32) -> Option<(wincore::jobs::MrRestorePrep, bool)> {
+    let parts = match wincore::jobs::mrimg_partitions(image) {
+        Ok(p) => p,
+        Err(e) => {
+            error(owner, &format!("Cannot read the Macrium image:\n{e}"));
+            return None;
+        }
+    };
+    match run_confirm(owner, "Confirm restore", Src::Mrimg(image.to_path_buf()), disk, Vec::new(), parts)? {
+        (Prep::MrRestore(p), v) => Some((p, v)),
+        _ => None,
+    }
 }

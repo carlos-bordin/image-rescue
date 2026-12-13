@@ -34,7 +34,7 @@ sha256 ImageRescue.exe: $((Get-FileHash $exe.FullName).Hash)
 
 Start: double-click ImageRescue.exe (accept the administrator prompt).
 Rescue USB: in ImageRescue.exe click "Create rescue USB..." (it picks ImageRescue-rescue.iso from this folder; the -2023 one is for PCs that only trust the 2023 CA). Rufus also still works.
-Test steps: BOOT-TEST.md, WIM-TEST.md, MACRIUM-IMPORT.md, CLONE-BROWSE-TEST.md
+Test steps: CLONE-BROWSE-TEST.md (new: clone, browse, repair boot, rescue USB), MACRIUM-IMPORT.md (A0: restore .mrimg directly), BOOT-TEST.md, WIM-TEST.md
 "@ | Set-Content -Encoding utf8 (Join-Path $kit 'VERSION.txt')
 
 $files = Get-ChildItem $kit

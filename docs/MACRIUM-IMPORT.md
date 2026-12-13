@@ -1,6 +1,22 @@
 # Bring a Macrium Reflect image (.mrimg) into Image Rescue (run by the owner on the test machine)
 
-## A. Direct import (new, try this first)
+## A0. Restore the .mrimg straight onto a disk (newest, simplest)
+
+No conversion: Image Rescue reads the Macrium image and writes it directly onto the target disk.
+
+1. Copy the `.mrimg` to the USB drive with your images (or the rescue stick's "Images" partition).
+2. Boot the Image Rescue rescue USB. Select the **target** disk, click **Restore image to disk...**.
+3. In the file dialog pick the `.mrimg` (the list shows `.cimg` and `.mrimg` files).
+4. Check the summary (Macrium image line, target disk, partitions afterwards). Optional: grow
+   C: into the free space of a bigger disk. Leave "Check the whole image before writing" ticked
+   (every Macrium block is decoded and MD5-checked first, so a damaged image is caught before
+   the disk is touched). Type the disk number, click **Restore and overwrite disk N**.
+5. Boot the restored disk. **First time: do it on a spare disk** (or into a VM via a test
+   virtual disk on a desktop Windows); a Macrium image written this way has not been boot-tested.
+
+Command prompt: `cimg restore-disk <file.mrimg> <disk#> [--grow N]` (dry run), then `--yes`.
+
+## A. Direct import into a .cimg (keeps an Image Rescue copy)
 
 Image Rescue reads Macrium Reflect 8 full images directly and converts them into a `.cimg`.
 Macrium does not need to be installed. Nothing is written except the new `.cimg` file.

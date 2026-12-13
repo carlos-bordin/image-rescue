@@ -7,7 +7,7 @@
 use crate::analyze::{meta_json, plan_disk, CompositeSource, PlanOptions};
 use crate::disk::{query_disk, DiskInfo};
 use crate::target::{check_target, extend_partition, CheckOptions, DiskTarget, TargetCheck};
-use imgcore::format::ExtentKind;
+use imgcore::format::{Extent, ExtentKind};
 use imgcore::layout::{guid_bytes, LayoutPlan, Region, RemapSink, SourceLayout};
 use imgcore::{
     create_image, AlignedSink, BlockSink, BlockSource, Compression, CreateOptions, Image, RestoreOptions,
@@ -406,49 +406,11 @@ pub fn clone_disk(prep: &ClonePrep, snapshot: bool, zero_unallocated: bool, ui: 
     }
     let extents = std::mem::take(&mut sp.extents);
     let mut source = std::mem::replace(&mut sp.source, CompositeSource::empty());
-    let total: u64 = extents.iter().filter(|e| e.kind != ExtentKind::Unallocated || zero_unallocated).map(|e| e.len).sum();
     let d: &DiskInfo = &fresh.check.disk;
     let n = d.number;
     ui.message(&format!("writing to disk {n}..."));
     let t0 = std::time::Instant::now();
-    let r = (|| -> JobResult<(u64, u64)> {
-        let dev = DiskTarget::open(&fresh.check).map_err(s)?;
-        let mut aligned = AlignedSink::new(dev, 8 << 20);
-        let (mut data, mut zeros) = (0u64, 0u64);
-        {
-            let mut cancel = CancelSink { inner: &mut aligned, ui };
-            let mut sink = RemapSink::new(&mut cancel, a);
-            let mut buf = vec![0u8; 4 << 20];
-            let err = |e: io::Error| if ui.cancelled() { CANCELLED.to_string() } else { e.to_string() };
-            for e in &extents {
-                let read = match e.kind {
-                    ExtentKind::Data => true,
-                    ExtentKind::Zero => false,
-                    ExtentKind::Unallocated if zero_unallocated => false,
-                    ExtentKind::Unallocated => continue,
-                };
-                if !read {
-                    buf.fill(0);
-                }
-                let mut at = e.offset;
-                while at < e.offset + e.len {
-                    let k = ((e.offset + e.len - at) as usize).min(buf.len());
-                    if read {
-                        source.read_at(at, &mut buf[..k]).map_err(err)?;
-                        data += k as u64;
-                    } else {
-                        zeros += k as u64;
-                    }
-                    sink.write_at(at, &buf[..k]).map_err(err)?;
-                    at += k as u64;
-                    ui.progress(Stage::Restore, data + zeros, total);
-                }
-            }
-            sink.finish().map_err(err)?;
-        }
-        aligned.into_device().close();
-        Ok((data, zeros))
-    })();
+    let r = stream_to_target(&fresh.check, a, &extents, &mut source, zero_unallocated, ui);
     drop(sp); // deletes the VSS snapshots
     let (data, zeros) = r.map_err(|e| format!("{e}. The target disk is now incomplete and must be cloned or restored again."))?;
     let seconds = t0.elapsed().as_secs_f64();
@@ -461,6 +423,218 @@ pub fn clone_disk(prep: &ClonePrep, snapshot: bool, zero_unallocated: bool, ui: 
             Ok(x) => x,
             Err(x) => format!("clone is complete, but grow was skipped: {x}"),
         };
+        ui.message(&line);
+        ui.progress(Stage::Grow, 1, 1);
+        grow_line = Some(line);
+    }
+    Ok(RestoreOutcome { data_bytes: data, zero_bytes: zeros, seconds, grow: grow_line })
+}
+
+/// Opens the checked target (lock + dismount + identity check) and writes `extents` read from
+/// `source` through the layout remap `plan`. Data extents are copied, Zero extents written as
+/// zeros, Unallocated ones skipped unless `zero_unallocated`. Returns (data, zero) bytes.
+fn stream_to_target(
+    check: &TargetCheck,
+    plan: &LayoutPlan,
+    extents: &[Extent],
+    source: &mut dyn BlockSource,
+    zero_unallocated: bool,
+    ui: &dyn JobUi,
+) -> JobResult<(u64, u64)> {
+    let total: u64 = extents.iter().filter(|e| e.kind != ExtentKind::Unallocated || zero_unallocated).map(|e| e.len).sum();
+    let dev = DiskTarget::open(check).map_err(s)?;
+    let mut aligned = AlignedSink::new(dev, 8 << 20);
+    let (mut data, mut zeros) = (0u64, 0u64);
+    {
+        let mut cancel = CancelSink { inner: &mut aligned, ui };
+        let mut sink = RemapSink::new(&mut cancel, plan);
+        let mut buf = vec![0u8; 4 << 20];
+        let err = |e: io::Error| if ui.cancelled() { CANCELLED.to_string() } else { e.to_string() };
+        for e in extents {
+            let read = match e.kind {
+                ExtentKind::Data => true,
+                ExtentKind::Zero => false,
+                ExtentKind::Unallocated if zero_unallocated => false,
+                ExtentKind::Unallocated => continue,
+            };
+            if !read {
+                buf.fill(0);
+            }
+            let mut at = e.offset;
+            while at < e.offset + e.len {
+                let k = ((e.offset + e.len - at) as usize).min(buf.len());
+                if read {
+                    source.read_at(at, &mut buf[..k]).map_err(err)?;
+                    data += k as u64;
+                } else {
+                    zeros += k as u64;
+                }
+                sink.write_at(at, &buf[..k]).map_err(err)?;
+                at += k as u64;
+                ui.progress(Stage::Restore, data + zeros, total);
+            }
+        }
+        sink.finish().map_err(err)?;
+    }
+    aligned.into_device().close();
+    Ok((data, zeros))
+}
+
+// ---------------------------------------------------------------- Macrium image straight to a disk
+
+/// What the user confirms for restoring a Macrium `.mrimg` directly onto a disk (no `.cimg`).
+pub struct MrRestorePrep {
+    pub path: PathBuf,
+    pub image: imgcore::mrimg::MrImage,
+    pub check: TargetCheck,
+    pub plan: Option<LayoutPlan>,
+    pub grow: Option<u32>,
+    pub allow_physical: bool,
+}
+
+impl MrRestorePrep {
+    pub fn refused(&self) -> bool {
+        !self.check.refusals.is_empty() || self.plan.is_none()
+    }
+
+    pub fn summary(&self) -> Vec<String> {
+        let i = &self.image;
+        target_summary(
+            &self.check,
+            self.plan.as_ref(),
+            format!(
+                "Macrium image: {} (Reflect {}, {} disk {}, {} data, 512 B sectors)",
+                self.path.display(),
+                i.reflect,
+                if i.gpt { "GPT" } else { "MBR" },
+                fmt_bytes(i.disk_size),
+                fmt_bytes(i.stored_bytes())
+            ),
+        )
+    }
+}
+
+fn mr_reader(src: &mut imgcore::mrimg::MrimgSource) -> impl FnMut(u64, usize) -> imgcore::error::Result<Vec<u8>> + '_ {
+    move |o, l| {
+        let mut b = vec![0u8; l];
+        src.read_at(o, &mut b)?;
+        Ok(b)
+    }
+}
+
+/// `(number, offset, len, is_ntfs)` of the partitions in a Macrium image, for the grow choice.
+pub fn mrimg_partitions(path: &Path) -> JobResult<Vec<(u32, u64, u64, bool)>> {
+    let img = imgcore::mrimg::MrImage::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut src = img.source().map_err(s)?;
+    let mut read = mr_reader(&mut src);
+    let layout = SourceLayout::parse(512, img.disk_size, &mut read).map_err(s)?;
+    Ok(layout
+        .parts
+        .iter()
+        .map(|p| {
+            let ntfs = read(p.offset, 512).map(|b| &b[3..11] == b"NTFS    ").unwrap_or(false);
+            (p.number, p.offset, p.len, ntfs)
+        })
+        .collect())
+}
+
+/// Read-only: opens the Macrium image, checks disk `disk` (same gates as a restore) and plans
+/// the layout. Nothing is written.
+pub fn prepare_mrimg_restore(path: &Path, disk: u32, grow: Option<u32>, allow_physical: bool) -> JobResult<MrRestorePrep> {
+    let img = imgcore::mrimg::MrImage::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut src = img.source().map_err(s)?;
+    let mut plan = None;
+    let check = check_target(
+        disk,
+        path,
+        512,
+        &mut |size| {
+            let p = plan_layout(512, img.disk_size, &mut mr_reader(&mut src), size, grow)?;
+            let notes = p.notes.clone();
+            plan = Some(p);
+            Ok(notes)
+        },
+        &CheckOptions { allow_physical },
+    )
+    .map_err(|e| format!("cannot check disk {disk}: {e}"))?;
+    drop(src);
+    Ok(MrRestorePrep { path: path.to_path_buf(), image: img, check, plan, grow, allow_physical })
+}
+
+/// Decodes every stored block of a Macrium image and checks its MD5 (nothing is written).
+pub fn verify_mrimg(img: &imgcore::mrimg::MrImage, ui: &dyn JobUi) -> JobResult<()> {
+    let ext: Vec<Extent> = img.extents().into_iter().filter(|e| e.kind == ExtentKind::Data).collect();
+    let total: u64 = ext.iter().map(|e| e.len).sum();
+    ui.message(&format!("checking the Macrium image ({} of data, every block MD5-checked)...", fmt_bytes(total)));
+    let mut src = img.source().map_err(s)?;
+    let mut buf = vec![0u8; 4 << 20];
+    let mut done = 0u64;
+    for e in &ext {
+        let mut at = e.offset;
+        while at < e.offset + e.len {
+            if ui.cancelled() {
+                return Err("cancelled by the user; nothing was written".into());
+            }
+            let k = ((e.offset + e.len - at) as usize).min(buf.len());
+            src.read_at(at, &mut buf[..k]).map_err(|e| format!("the Macrium image is damaged: {e}"))?;
+            at += k as u64;
+            done += k as u64;
+            ui.progress(Stage::Verify, done, total);
+        }
+    }
+    ui.message("Macrium image OK: every block decoded and MD5-checked");
+    Ok(())
+}
+
+/// Restores a confirmed Macrium image straight onto the target: optional full check first,
+/// fresh re-check and re-plan (must equal what was confirmed), then the image's blocks are
+/// decoded (MD5-checked) and streamed through the layout remap. Grow afterwards if asked.
+pub fn restore_mrimg(prep: &MrRestorePrep, verify_first: bool, zero_unallocated: bool, ui: &dyn JobUi) -> JobResult<RestoreOutcome> {
+    if prep.refused() {
+        return Err("the target was refused; nothing was written".into());
+    }
+    if verify_first {
+        verify_mrimg(&prep.image, ui)?;
+    }
+    let fresh = prepare_mrimg_restore(&prep.path, prep.check.disk.number, prep.grow, prep.allow_physical)?;
+    if fresh.refused() {
+        return Err(format!("the target is now refused: {}; nothing was written", fresh.check.refusals.join("; ")));
+    }
+    let (a, b) = (fresh.plan.as_ref().unwrap(), prep.plan.as_ref().unwrap());
+    if fresh.check.disk != prep.check.disk || fresh.check.volumes != prep.check.volumes || a.target_parts != b.target_parts || a.target_size != b.target_size {
+        return Err("the target disk changed since it was confirmed; nothing was written".into());
+    }
+    let d: &DiskInfo = &fresh.check.disk;
+    let n = d.number;
+    let mut log = Log::open(&prep.path);
+    log.line(&format!(
+        "restore (Macrium) {} -> disk {} ({} {} serial '{}', {} B, bus {}), grow {:?}, verify {}, zero-unallocated {}",
+        prep.path.display(), n, d.vendor, d.model, d.serial, d.size, d.bus_name(), prep.grow, verify_first, zero_unallocated
+    ));
+    let extents = fresh.image.extents();
+    let mut source = CancelSource { inner: fresh.image.source().map_err(s)?, cancel: ui.cancel_flag() };
+    ui.message(&format!("writing to disk {n}..."));
+    let t0 = std::time::Instant::now();
+    let (data, zeros) = match stream_to_target(&fresh.check, a, &extents, &mut source, zero_unallocated, ui) {
+        Ok(r) => r,
+        Err(e) => {
+            log.line(&format!("FAILED: {e} (the target disk is now inconsistent)"));
+            return Err(format!("{e}. The target disk is now incomplete and must be restored again."));
+        }
+    };
+    let seconds = t0.elapsed().as_secs_f64();
+    let msg = format!("restored {} data + {} zeros to disk {n} in {}", fmt_bytes(data), fmt_bytes(zeros), fmt_dur(seconds));
+    log.line(&format!("OK: {msg}"));
+    ui.message(&msg);
+    let mut grow_line = None;
+    if let Some(g) = prep.grow {
+        ui.progress(Stage::Grow, 0, 1);
+        let off = a.target_parts.iter().find(|t| t.0 == g).map(|t| t.1).unwrap_or(0);
+        let line = match extend_partition(d, off) {
+            Ok(x) => x,
+            Err(x) => format!("restore is complete, but grow was skipped: {x}"),
+        };
+        log.line(&format!("grow: {line}"));
         ui.message(&line);
         ui.progress(Stage::Grow, 1, 1);
         grow_line = Some(line);

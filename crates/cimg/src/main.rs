@@ -28,7 +28,7 @@ USAGE:
   cimg wim-apply <file.wim|.esd> <index> <disk#> [--yes] [--allow-physical]   (erase disk, UEFI/GPT, apply, bcdboot; dry run without --yes)
   cimg boot-repair <disk#> [--yes] [--allow-physical]   (rebuild UEFI boot files with bcdboot; dry run without --yes)
   cimg usb-write <rescue.iso> <disk#> [--yes] [--no-data] [--allow-physical]   (rescue USB stick without Rufus: MBR, FAT32 boot + NTFS Images partition; dry run without --yes)
-  cimg restore-disk <image.cimg> <disk#> [--yes] [--grow PART#] [--allow-physical]
+  cimg restore-disk <image.cimg|.mrimg> <disk#> [--yes] [--grow PART#] [--allow-physical]
                                         [--zero-unallocated] [--skip-verify]
 
 Sources and targets are plain files for now (raw disk support comes with the
@@ -283,6 +283,26 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             let n: u32 = pos[1].parse().map_err(|_| "disk number expected")?;
             let ui = CliUi::new();
             let go = flag(rest, "--yes");
+            if img_path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mrimg")) {
+                // Macrium image straight onto the disk (no .cimg in between).
+                let prep = wincore::jobs::prepare_mrimg_restore(&img_path, n, grow_opt(rest)?, flag(rest, "--allow-physical"))?;
+                for l in prep.summary() {
+                    if l.starts_with("REFUSED") {
+                        eprintln!("{l}");
+                    } else {
+                        println!("{l}");
+                    }
+                }
+                if prep.refused() {
+                    return Err("target refused, nothing written".into());
+                }
+                if !go {
+                    println!("EVERYTHING ON DISK {n} WILL BE OVERWRITTEN. Re-run with --yes to restore.");
+                    return Ok(());
+                }
+                wincore::jobs::restore_mrimg(&prep, !flag(rest, "--skip-verify"), flag(rest, "--zero-unallocated"), &ui)?;
+                return Ok(());
+            }
             // Verify first so check -> lock -> write happen back to back (disk numbers get reused).
             if go && !flag(rest, "--skip-verify") {
                 wincore::jobs::verify(&img_path, &ui)?;

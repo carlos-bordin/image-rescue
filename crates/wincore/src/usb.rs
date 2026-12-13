@@ -298,7 +298,8 @@ fn boot_need(media_bytes: u64) -> u64 {
 
 fn layout_for(size: u64, iso_bytes: u64, data: bool) -> Result<(Vec<(u64, u64, u8, bool)>, Vec<String>), String> {
     let mut notes = Vec::new();
-    let end = size.min(MBR_MAX) / MIB * MIB;
+    // The last MiB stays unused: room for USB bridges that report a few sectors too many.
+    let end = (size.min(MBR_MAX) / MIB).saturating_sub(1) * MIB;
     let need = boot_need(iso_bytes);
     let boot = need.max(2 * GIB);
     if data && end >= MIB + boot + GIB {
@@ -543,7 +544,12 @@ pub fn write_usb(prep: &UsbPrep, ui: &dyn JobUi) -> Result<String, String> {
     ui.progress(Stage::Usb, 0, info.bytes);
     ui.message(&format!("writing a new partition table to disk {n}..."));
     let mut t = DiskTarget::open(&fresh.check).map_err(|e| format!("{e}; nothing was written"))?;
-    t.write_new_mbr(&fresh.layout).map_err(|e| format!("disk {n}: {e}"))?;
+    if let Some(at) = t.write_new_mbr(&fresh.layout).map_err(|e| format!("disk {n}: {e}"))? {
+        ui.message(&format!(
+            "note: the last {} of disk {n} cannot be written (its USB adapter reports a slightly larger size than the drive has); that area is not used",
+            fmt_bytes(fresh.check.disk.size - at)
+        ));
+    }
     t.close();
 
     let offs: Vec<u64> = fresh.layout.iter().map(|p| p.0).collect();

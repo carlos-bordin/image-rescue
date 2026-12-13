@@ -341,7 +341,9 @@ impl DiskTarget {
     /// Replaces the partition table with a new MBR holding `parts` (offset, length, type byte,
     /// active), all 1 MiB-aligned, below 2 TiB. Zeroes the first MiB of every new partition and
     /// the last MiB of the disk (a stale backup GPT there would make tools see a GPT disk).
-    pub fn write_new_mbr(&mut self, parts: &[(u64, u64, u8, bool)]) -> io::Result<()> {
+    /// Returns the offset from which the end of the disk could not be written, if any (USB
+    /// bridges that report a few sectors more than the drive has); nothing is placed there.
+    pub fn write_new_mbr(&mut self, parts: &[(u64, u64, u8, bool)]) -> io::Result<Option<u64>> {
         use windows_sys::Win32::System::Ioctl::*;
         if parts.is_empty() || parts.len() > 4 {
             return Err(io_err("an MBR holds 1 to 4 primary partitions".into()));
@@ -353,10 +355,23 @@ impl DiskTarget {
             let mut z = AlignedBuf::new(MIB as usize);
             self.write_sectors(*off, z.as_mut_slice())?;
         }
+        // Clear the old backup GPT at the end. Some USB bridges report a slightly larger size
+        // than the drive has: then the end is written sector by sector up to where it fails.
         let tail = (self.size / MIB).saturating_sub(1) * MIB;
-        if tail >= MIB {
+        let mut unwritable = None;
+        if tail >= MIB && parts.iter().all(|(off, len, _, _)| off + len <= tail) {
             let mut z = AlignedBuf::new((self.size - tail) as usize);
-            self.write_sectors(tail, z.as_mut_slice())?;
+            if self.write_sectors(tail, z.as_mut_slice()).is_err() {
+                let s = self.sector;
+                let mut at = tail;
+                while at < self.size {
+                    if self.write_sectors(at, &z.as_mut_slice()[..s]).is_err() {
+                        unwritable = Some(at);
+                        break;
+                    }
+                    at += s as u64;
+                }
+            }
         }
         let h = self.h()?;
         let mut create: CREATE_DISK = unsafe { std::mem::zeroed() };
@@ -396,7 +411,8 @@ impl DiskTarget {
         }
         let h = self.h()?;
         ioctl(h, IOCTL_DISK_SET_DRIVE_LAYOUT_EX, &buf, &mut []).map_err(|e| io_err(format!("writing the partition table failed: {e}")))?;
-        self.flush()
+        self.flush()?;
+        Ok(unwritable)
     }
 
     fn h(&self) -> io::Result<&Handle> {
@@ -419,9 +435,17 @@ impl SectorDevice for DiskTarget {
         Ok(())
     }
     fn write_sectors(&mut self, offset: u64, buf: &[u8]) -> io::Result<()> {
-        let n = write_at(self.h()?, offset, buf)?;
-        if n != buf.len() {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "short write to target"));
+        // A partial write is continued; only one that makes no progress fails.
+        let mut done = 0;
+        while done < buf.len() {
+            let n = write_at(self.h()?, offset + done as u64, &buf[done..])?;
+            if n == 0 || n % self.sector != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    format!("short write to target at offset {} ({} of {} bytes written)", offset + done as u64, n, buf.len() - done),
+                ));
+            }
+            done += n;
         }
         Ok(())
     }

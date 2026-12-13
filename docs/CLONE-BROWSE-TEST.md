@@ -39,8 +39,8 @@ Report: does it boot, and is there a new "Windows Boot Manager" entry in the fir
 
 1. Plug in a USB stick (8 GB or more is fine; everything on it is erased). In `ImageRescue.exe`
    click **Create rescue USB...**. "Rescue media": on a PC with the Windows ADK + WinPE add-on
-   it says **Build it now from the Windows ADK** (no ISO needed; a few minutes more). Without
-   the ADK (your test PC) only "Copy it from a rescue ISO file" is offered, with the ISO next
+   it says **Build it now from the Windows ADK** (no ISO needed; a few minutes more). If that
+   PC has no ADK, only "Copy it from a rescue ISO file" is offered, with the ISO next
    to the program already filled in. Either is fine; the stick is the same.
 2. Pick the stick in the list. Check the summary: model and size are the stick, "now:" lists
    what is on it. Leave "Use the rest of the stick for an NTFS partition Images" ticked.

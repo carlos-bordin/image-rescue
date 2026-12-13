@@ -1454,3 +1454,188 @@ pub fn new_hardware(owner: HWND, disk: u32) -> Option<wincore::redeploy::HwPrep>
     let any = run_modal(owner, "Prepare Windows for this PC's hardware", 900.0, 560.0, Box::new(d));
     any.downcast::<NewHardware>().ok().and_then(|c| c.result)
 }
+
+// ---------------------------------------------------------------- network folder
+
+const ID_NET_CONNECT: i32 = 320;
+const ID_NET_DISCONNECT: i32 = 321;
+
+/// Connects an SMB share as a drive letter (images on a NAS / another PC), lists and
+/// disconnects network drives. Works in the rescue environment (no Explorer there).
+struct NetworkFolder {
+    l_unc: HWND,
+    unc: HWND,
+    l_user: HWND,
+    user: HWND,
+    l_pass: HWND,
+    pass: HWND,
+    l_letter: HWND,
+    letter: HWND,
+    letters: Vec<char>,
+    connect: HWND,
+    summary: HWND,
+    l_drives: HWND,
+    drives: HWND,
+    mapped: Vec<(String, String)>,
+    disconnect: HWND,
+    close: HWND,
+    log: Vec<String>,
+}
+
+impl NetworkFolder {
+    fn refresh(&mut self) {
+        self.letters = wincore::net::free_letters();
+        let mut items = vec!["Automatic".to_string()];
+        items.extend(self.letters.iter().map(|c| format!("{c}:")));
+        combo_set(self.letter, &items, 0);
+        self.mapped = wincore::net::mapped_drives();
+        let items: Vec<String> = self.mapped.iter().map(|(l, r)| format!("{l}  {r}")).collect();
+        combo_set(self.drives, &items, 0);
+        enable(self.disconnect, !self.mapped.is_empty());
+        let mut t = String::from(
+            "Connect a shared folder of a NAS or another PC as a drive letter; backups can then be saved to it and images restored from it.\r\n\r\n\
+             Network folder: \\\\server\\share (or \\\\192.168.1.10\\share). User name: as the server knows it, e.g. nas\\backup or user@domain; leave it empty for a share without password.\r\n\r\n",
+        );
+        if wincore::pe::is_winpe() {
+            t.push_str("Rescue environment: the network needs a cable (or a driver for this PC's network adapter on the rescue media; Wi-Fi is not supported).\r\n\r\n");
+        } else {
+            t.push_str("Note: drives mapped in Explorer are not visible to Image Rescue (it runs as administrator); connect them here.\r\n\r\n");
+        }
+        if self.mapped.is_empty() {
+            t.push_str("Network drives: none\r\n");
+        } else {
+            t.push_str("Network drives:\r\n");
+            for (l, r) in &self.mapped {
+                t.push_str(&format!("  {l}  {r}\r\n"));
+            }
+        }
+        for l in &self.log {
+            t.push_str(&format!("\r\n{l}"));
+        }
+        set_text(self.summary, &t);
+    }
+}
+
+impl Dialog for NetworkFolder {
+    fn fonts(&mut self, s: f32) {
+        send(self.summary, WM_SETFONT, mono_font(s) as usize, 1);
+    }
+
+    fn create(&mut self, h: HWND) {
+        self.l_unc = label(h, "Network folder:");
+        self.unc = edit(h, "\\\\", 0, false);
+        self.l_user = label(h, "User name:");
+        self.user = edit(h, "", 0, false);
+        self.l_pass = label(h, "Password:");
+        self.pass = child(h, "EDIT", "", WS_TABSTOP | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32, WS_EX_CLIENTEDGE, 0);
+        self.l_letter = label(h, "Drive letter:");
+        self.letter = combo(h, 0);
+        self.connect = button(h, "Connect", ID_NET_CONNECT);
+        self.summary = edit(h, "", 0, true);
+        self.l_drives = label(h, "Disconnect:");
+        self.drives = combo(h, 0);
+        self.disconnect = button(h, "Disconnect", ID_NET_DISCONNECT);
+        self.close = button(h, "Close", ID_CANCEL);
+        self.refresh();
+    }
+
+    fn layout(&self, w: i32, h: i32, s: f32) {
+        let px = |v: f32| (v * s) as i32;
+        let m = px(12.0);
+        let lw = px(110.0);
+        let row = px(32.0);
+        let half = (w - 2 * m - 2 * lw - px(12.0)) / 2;
+        place(self.l_unc, m, m + px(4.0), lw, px(20.0));
+        place(self.unc, m + lw, m, w - 2 * m - lw, px(24.0));
+        place(self.l_user, m, m + row + px(4.0), lw, px(20.0));
+        place(self.user, m + lw, m + row, half, px(24.0));
+        place(self.l_pass, m + lw + half + px(12.0), m + row + px(4.0), lw, px(20.0));
+        place(self.pass, m + 2 * lw + half + px(12.0), m + row, half, px(24.0));
+        place(self.l_letter, m, m + 2 * row + px(4.0), lw, px(20.0));
+        place(self.letter, m + lw, m + 2 * row, px(120.0), px(300.0));
+        place(self.connect, w - m - px(140.0), m + 2 * row - px(1.0), px(140.0), px(28.0));
+        let top = m + 3 * row + px(6.0);
+        let bottom = h - m - px(30.0);
+        place(self.summary, m, top, w - 2 * m, bottom - px(10.0) - top);
+        place(self.l_drives, m, bottom + px(5.0), lw, px(20.0));
+        place(self.drives, m + lw, bottom + px(2.0), w - 2 * m - lw - px(240.0), px(300.0));
+        place(self.disconnect, w - m - px(220.0), bottom, px(110.0), px(30.0));
+        place(self.close, w - m - px(100.0), bottom, px(100.0), px(30.0));
+    }
+
+    fn command(&mut self, h: HWND, id: i32, _code: u32) -> bool {
+        match id {
+            ID_NET_CONNECT => {
+                let unc = get_text(self.unc);
+                let user = get_text(self.user);
+                let pass = get_text(self.pass);
+                let sel = combo_sel(self.letter);
+                let letter = if sel == 0 { None } else { self.letters.get(sel - 1).copied() };
+                let user = (!user.trim().is_empty()).then_some(user.trim().to_string());
+                // An empty password with a user name is a valid (empty) password.
+                let pass = user.as_ref().map(|_| pass.clone());
+                set_text(self.connect, "Connecting...");
+                enable(self.connect, false);
+                let r = wincore::net::map(&unc, user.as_deref(), pass.as_deref(), letter);
+                set_text(self.connect, "Connect");
+                enable(self.connect, true);
+                set_text(self.pass, "");
+                match r {
+                    Ok(d) => {
+                        crate::log_line(&format!("network folder {} connected as {d}", unc.trim()));
+                        self.log.push(format!("Connected {} as {d}. Choose {d} in the file dialogs.", unc.trim()));
+                    }
+                    Err(e) => {
+                        crate::log_line(&format!("network folder: {e}"));
+                        error(h, &e);
+                    }
+                }
+                self.refresh();
+                false
+            }
+            ID_NET_DISCONNECT => {
+                if let Some((l, r)) = self.mapped.get(combo_sel(self.drives)).cloned() {
+                    match wincore::net::unmap(&l) {
+                        Ok(()) => {
+                            crate::log_line(&format!("network drive {l} ({r}) disconnected"));
+                            self.log.push(format!("Disconnected {l}."));
+                        }
+                        Err(e) => error(h, &e),
+                    }
+                    self.refresh();
+                }
+                false
+            }
+            ID_CANCEL => true,
+            _ => false,
+        }
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+pub fn network_folder(owner: HWND) {
+    let n = null_hwnd();
+    let d = NetworkFolder {
+        l_unc: n,
+        unc: n,
+        l_user: n,
+        user: n,
+        l_pass: n,
+        pass: n,
+        l_letter: n,
+        letter: n,
+        letters: Vec::new(),
+        connect: n,
+        summary: n,
+        l_drives: n,
+        drives: n,
+        mapped: Vec::new(),
+        disconnect: n,
+        close: n,
+        log: Vec::new(),
+    };
+    run_modal(owner, "Network folder", 820.0, 520.0, Box::new(d));
+}

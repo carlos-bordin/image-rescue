@@ -29,6 +29,8 @@ USAGE:
   cimg boot-repair <disk#> [--yes] [--allow-physical]   (rebuild UEFI boot files with bcdboot; dry run without --yes)
   cimg prepare-hw <disk#> [--drivers <folder>] [--yes] [--allow-physical]   (restored Windows onto other hardware: add drivers, storage drivers start at boot; dry run without --yes)
   cimg controllers   (this PC's storage controllers)
+  cimg net-map <\\\\server\\share> [--user U] [--password P] [--letter Z]   (network folder as a drive letter, for images on a NAS)
+  cimg net-list | cimg net-unmap <Z:>
   cimg usb-write <rescue.iso> <disk#> [--yes] [--no-data] [--allow-physical]   (rescue USB stick without Rufus: MBR, FAT32 boot + NTFS Images partition; dry run without --yes)
   cimg usb-write --build <disk#> [--bootex] [--drivers <folder>] [--yes] [--no-data] [--allow-physical]   (same, but builds the rescue media from the Windows ADK first, no ISO)
   cimg restore-disk <image.cimg|.mrimg> <disk#> [--yes] [--grow PART#] [--allow-physical] [--no-readback]   (reads the disk back and compares unless --no-readback)
@@ -588,6 +590,31 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             println!("{}", wincore::redeploy::prepare_for_hardware(&prep, &CliUi::new())?);
+            Ok(())
+        }
+        "net-map" => {
+            let unc = args.get(1).ok_or("net-map needs \\\\server\\share")?;
+            let letter = match opt(args, "--letter") {
+                Some(l) => Some(l.chars().next().ok_or("bad --letter")?),
+                None => None,
+            };
+            let d = wincore::net::map(unc, opt(args, "--user"), opt(args, "--password"), letter)?;
+            println!("{d} = {unc}");
+            Ok(())
+        }
+        "net-list" => {
+            let m = wincore::net::mapped_drives();
+            if m.is_empty() {
+                println!("no network drives");
+            }
+            for (l, r) in m {
+                println!("{l} = {r}");
+            }
+            Ok(())
+        }
+        "net-unmap" => {
+            wincore::net::unmap(args.get(1).ok_or("net-unmap needs a drive letter")?)?;
+            println!("disconnected");
             Ok(())
         }
         "controllers" => {

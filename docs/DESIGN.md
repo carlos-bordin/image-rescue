@@ -79,7 +79,9 @@ BitLocker: volumes must be unlocked; image holds the decrypted view; restored vo
 
 ## 7. Out of scope for v1
 
-Incremental/differential images, scheduling/retention, a mount driver (browsing is done by restoring into a VHDX attached read-only: `cimg export-vhdx --browse`, GUI "Browse image...", added 2026-12-13 under the owner's "match Macrium" request), restoring to a disk too small for the layout (shrinking), Linux rescue fallback, encryption, x86/32-bit WinPE or 32-bit app.
+Incremental/differential images, scheduling/retention, a mount driver (browsing is done by restoring into a VHDX attached read-only: `cimg export-vhdx --browse`, GUI "Browse image...", added 2026-12-13 under the owner's "match Macrium" request), Linux rescue fallback, encryption, x86/32-bit WinPE or 32-bit app.
+
+Unlocked 2026-12-13 by the owner (Macrium-parity round): **shrink on restore** (restoring onto a disk too small for the source layout by shrinking NTFS). Still out: incremental/differential, scheduling/retention, partition selection.
 
 ## 8. Test hardware and facts
 
@@ -133,6 +135,7 @@ Done: `docs/FORMAT.md` v1.0 spec; `imgcore` (writer with parallel zstd packs + C
 WIM apply (2026-12-11): `cimg wim-info` / `wim-apply`, GUI "Apply Windows image...", verified on a scratch VHDX with the ADK winpe.wim (17,276 files present with identical sizes, hash sample identical, chkdsk clean on both volumes, BCD loader on the Windows partition, host firmware entries unchanged). Owner test: `docs/WIM-TEST.md`.
 Macrium images: native import since 2026-12-13 (`cimg import-mrimg`, `imgcore::mrimg`, spec `docs/research/05-mrimg-format.md`); the VHDX route (`docs/MACRIUM-IMPORT.md`) remains the fallback for unsupported images.
 Added 2026-12-13 under the owner's "match or surpass Macrium" request (comparison: `docs/research/06-macrium-comparison.md`): disk-to-disk clone (`cimg clone`, GUI "Clone disk...", same restore gates, source != target; was out of scope in section 7), browse an image via a read-only VHDX (`cimg export-vhdx --browse`, GUI "Browse image..."), boot repair (`cimg boot-repair`, GUI "Repair boot...", bcdboot onto the ESP), read-back verification after every restore and clone (on by default), backups leave out VSS shadow-storage files.
+Second Macrium-parity round (2026-12-13, queue in `06-macrium-comparison.md`): network folders (`wincore::net`, GUI "Network folder...", `cimg net-map`; images on SMB shares for backup and restore, WinPE included).
 Next: restore layout engine (target larger/smaller, backup GPT relocation, GPT/MBR, boot repair, driver injection); boot test of a restored system image in a Hyper-V VM; ISO builder; GUI. Macrium runtime pass in VM before GUI.
 
 ## 11. Build order

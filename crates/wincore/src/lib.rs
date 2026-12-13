@@ -7,6 +7,7 @@ pub mod handle;
 pub mod jobs;
 pub mod ntfs;
 pub mod pe;
+pub mod net;
 pub mod redeploy;
 pub mod rescue;
 pub mod target;

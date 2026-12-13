@@ -37,6 +37,45 @@ pub(crate) fn disks_of_path(path: &Path) -> io::Result<Vec<u32>> {
         if GetVolumePathNameW(w.as_ptr(), mount.as_mut_ptr(), mount.len() as u32) == 0 {
             return Err(last_error());
         }
+    }
+    // A network folder is on no local disk, unless it is this PC's own share (it could sit on
+    // the disk being written): those are refused, the local path must be used.
+    let m = String::from_utf16_lossy(&mount[..mount.iter().position(|&c| c == 0).unwrap_or(0)]);
+    let remote = if m.starts_with(r"\\") {
+        Some(m.clone())
+    } else if unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(mount.as_ptr()) } == 4 {
+        crate::net::mapped_drives().into_iter().find(|(l, _)| m.to_ascii_uppercase().starts_with(&l.to_ascii_uppercase())).map(|(_, r)| r)
+    } else {
+        None
+    };
+    if let Some(unc) = remote {
+        // SMB reports the serial number of the server's volume: equal to a local volume's
+        // serial = most likely a share of this PC (by any name or address).
+        let serial = |root: &[u16]| -> Option<u32> {
+            let mut sn = 0u32;
+            let ok = unsafe {
+                windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW(root.as_ptr(), null_mut(), 0, &mut sn, null_mut(), null_mut(), null_mut(), 0)
+            };
+            (ok != 0).then_some(sn)
+        };
+        match serial(&mount) {
+            Some(sn) => {
+                let mut disks = Vec::new();
+                for (guid, ext) in all_volumes() {
+                    let root = wide(&format!("{}\\", guid.trim_end_matches('\\')));
+                    if serial(&root) == Some(sn) {
+                        disks.extend(ext.map(|v| v.iter().map(|e| e.disk).collect::<Vec<_>>()).unwrap_or_default());
+                    }
+                }
+                return Ok(disks);
+            }
+            None if crate::net::is_this_pc(&unc) => {
+                return Err(io_err(format!("{} is a network path to this PC itself; use its local path instead", path.display())));
+            }
+            None => return Ok(Vec::new()),
+        }
+    }
+    unsafe {
         if GetVolumeNameForVolumeMountPointW(mount.as_ptr(), vol.as_mut_ptr(), vol.len() as u32) == 0 {
             return Err(last_error());
         }

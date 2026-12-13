@@ -40,6 +40,7 @@ const ID_CLONE: i32 = 113;
 const ID_REPAIR: i32 = 114;
 const ID_USB: i32 = 115;
 const ID_HW: i32 = 116;
+const ID_NET: i32 = 117;
 
 const WM_JOB_PROGRESS: u32 = WM_APP + 1;
 const WM_JOB_MESSAGE: u32 = WM_APP + 2;
@@ -75,6 +76,7 @@ struct Ctl {
     repair: HWND,
     hw: HWND,
     usb: HWND,
+    net: HWND,
     verify: HWND,
     restore: HWND,
     apply: HWND,
@@ -327,6 +329,7 @@ fn update_buttons() {
         enable(a.c.detach, !busy);
         enable(a.c.tool, !busy);
         enable(a.c.usb, !busy);
+        enable(a.c.net, !busy);
         enable(a.c.preset, !busy);
         enable(a.c.cancel, busy);
     });
@@ -771,7 +774,7 @@ fn layout(a: &App) {
     let y1 = y;
     y += bh + px(6.0);
     x = m;
-    for (b, bw) in [(a.c.verify, 110.0), (a.c.browse, 120.0), (a.c.import, 170.0), (a.c.newvhd, 150.0), (a.c.detach, 160.0), (a.c.tool, 140.0), (a.c.usb, 150.0)] {
+    for (b, bw) in [(a.c.verify, 110.0), (a.c.browse, 120.0), (a.c.import, 170.0), (a.c.newvhd, 150.0), (a.c.detach, 160.0), (a.c.tool, 140.0), (a.c.usb, 150.0), (a.c.net, 130.0)] {
         place(b, x, y, px(bw), bh);
         x += px(bw) + px(6.0);
     }
@@ -808,6 +811,7 @@ fn create_controls(hwnd: HWND) {
         newvhd: button(hwnd, "New test virtual disk...", ID_NEWVHD),
         detach: button(hwnd, "Detach test virtual disk...", ID_DETACH),
         usb: button(hwnd, "Create rescue USB...", ID_USB),
+        net: button(hwnd, "Network folder...", ID_NET),
         tool: button(hwnd, if wincore::pe::is_winpe() { "Command prompt" } else { "Create rescue ISO..." }, ID_TOOL),
         preset_label: label(hwnd, "Compression:"),
         preset: combo(hwnd, ID_PRESET),
@@ -882,6 +886,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 ID_REPAIR => act_repair(hwnd),
                 ID_HW => act_hw(hwnd),
                 ID_USB => act_usb(hwnd),
+        ID_NET => dialogs::network_folder(hwnd),
                 ID_VERIFY => act_verify(hwnd),
                 ID_RESTORE => act_restore(hwnd),
                 ID_NEWVHD => act_newvhd(hwnd),

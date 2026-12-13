@@ -21,7 +21,7 @@ so the owner decides.
 | Read back the disk after restore/clone | no | yes, byte compare, on by default | **better** |
 | Compression / size | own LZ codec; 20.86 GB on the owner's disk | zstd plus content-defined dedup; 13.52 GB on the same disk | **better** |
 | Restore onto a bigger disk | resize in the UI | `--grow`: moves later partitions, extends NTFS | have (one partition) |
-| Restore onto a smaller disk | shrinks NTFS | refused when the layout doesn't fit | gated (DESIGN 7) |
+| Restore onto a smaller disk | shrinks NTFS | refused when the layout does not fit | missing (unlocked 2026-12-13) |
 | Disk-to-disk clone | yes | `clone`, VSS source, grow, read-back | have |
 | Delta restore / clone (write only changed blocks) | Rapid Delta (paid) | no | missing |
 | Differential / incremental images | differential Free, incremental paid | no | gated (DESIGN 7) |
@@ -30,7 +30,7 @@ so the owner decides.
 | Convert to VHD(X) | yes | `export-vhdx` | have |
 | Rescue media builder | WinPE/WinRE, USB or ISO | WinPE ISO or USB built directly; 2011- and 2023-signed variants; robust stick writer (see HANDOVER 4o-4r) | have |
 | Drivers of this PC in rescue media | auto-harvested (storage + network) | only a user-chosen folder | **missing** |
-| Network shares in rescue | "map network drive" in the rescue UI | none (wpeinit starts networking, but there is no UI to connect a share) | **missing** |
+| Network shares | "map network drive" in the rescue UI | "Network folder..." (GUI) / `net-map` (CLI): native WNet calls, works in WinPE; images on a share can be backed up to and restored from; a share of this PC is matched to its local disk by volume serial (protection still applies) | have (2026-12-13) |
 | Boot menu entry for rescue on the local disk | yes (WinRE/WinPE on the local disk) | no | missing |
 | Boot repair | "Fix Windows boot problems" (UEFI and BIOS) | `boot-repair`, UEFI/GPT only | partial (no BIOS/MBR) |
 | Restore to different hardware | ReDeploy (paid) | "New hardware...": DISM driver injection plus boot-start storage services | have (first version, untested on real hardware) |
@@ -43,7 +43,7 @@ so the owner decides.
 
 ## Work queue (in scope, ranked by the owner's use: back up PCs, restore onto other machines)
 
-1. **Network shares** (rescue and desktop): a "Map network folder..." dialog (`WNetAddConnection2W`,
+1. DONE 2026-12-13. **Network shares** (rescue and desktop): a "Map network folder..." dialog (`WNetAddConnection2W`,
    UNC path, user and password, drive letter), so the image pickers can use the share.
 2. **Driver harvest into rescue media**: the build PC's present storage and network devices.
    The driver package of each comes from the DriverStore (`oem*.inf` via SetupAPI); it is added
@@ -62,5 +62,5 @@ so the owner decides.
   not stored again; this needs a FORMAT version bump.
 - Scheduling plus retention (Task Scheduler entry, "keep last N").
 - Partition selection (image or restore single partitions).
-- Shrink on restore.
+- ~~Shrink on restore~~: unlocked by the owner 2026-12-13 (DESIGN 7).
 - A Hyper-V VM for a runtime UI pass of Macrium and the hardware tests.

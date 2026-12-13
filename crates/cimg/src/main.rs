@@ -20,6 +20,7 @@ USAGE:
   cimg vhd-create <path.vhdx> <bytes> [--sector 512|4096]   (test target, attached)
   cimg vhd-detach <path.vhdx>
   cimg rescue-iso <out.iso> [--bootex] [--drivers <folder>]   (WinPE rescue ISO; needs the ADK)
+  cimg clone <src#> <dst#> [--yes] [--grow PART#] [--no-vss] [--allow-physical] [--zero-unallocated]   (disk to disk, no image file; dry run without --yes)
   cimg export-vhdx <image.cimg> <out.vhdx> [--browse]   (restore into a new VHDX; --browse attaches it read-only)
   cimg mrimg-info <file.mrimg> [--verify]   (Macrium Reflect image: layout; --verify decodes + MD5-checks every block)
   cimg import-mrimg <in.mrimg> <out.cimg> [--preset ..] [--no-verify]
@@ -430,6 +431,32 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 println!("\nall blocks decoded, MD5 matches ({} bytes)", total);
             }
+            Ok(())
+        }
+        "clone" => {
+            // cimg clone <src#> <dst#> [--yes] [--grow N] [--no-vss] [--allow-physical] [--zero-unallocated]
+            if pos.len() != 2 {
+                return Err(USAGE.into());
+            }
+            let src: u32 = pos[0].parse().map_err(|_| "source disk number expected")?;
+            let dst: u32 = pos[1].parse().map_err(|_| "target disk number expected")?;
+            let prep = wincore::jobs::prepare_clone(src, dst, grow_opt(rest)?, flag(rest, "--allow-physical"))?;
+            for l in prep.summary() {
+                if l.starts_with("REFUSED") {
+                    eprintln!("{l}");
+                } else {
+                    println!("{l}");
+                }
+            }
+            if prep.refused() {
+                return Err("clone refused, nothing written".into());
+            }
+            if !flag(rest, "--yes") {
+                println!("EVERYTHING ON DISK {dst} WILL BE OVERWRITTEN. Re-run with --yes to clone.");
+                return Ok(());
+            }
+            let ui = CliUi::new();
+            wincore::jobs::clone_disk(&prep, !flag(rest, "--no-vss") && !wincore::pe::is_winpe(), flag(rest, "--zero-unallocated"), &ui)?;
             Ok(())
         }
         "export-vhdx" => {

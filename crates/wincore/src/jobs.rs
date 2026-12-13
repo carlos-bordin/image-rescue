@@ -7,6 +7,7 @@
 use crate::analyze::{meta_json, plan_disk, CompositeSource, PlanOptions};
 use crate::disk::{query_disk, DiskInfo};
 use crate::target::{check_target, extend_partition, CheckOptions, DiskTarget, TargetCheck};
+use imgcore::format::ExtentKind;
 use imgcore::layout::{guid_bytes, LayoutPlan, Region, RemapSink, SourceLayout};
 use imgcore::{
     create_image, AlignedSink, BlockSink, BlockSource, Compression, CreateOptions, Image, RestoreOptions,
@@ -297,6 +298,174 @@ pub fn import_mrimg(input: &Path, out: &Path, preset: Preset, verify_after: bool
     Ok(BackupReport { data_bytes: summary.data_bytes, file_bytes: summary.file_bytes, seconds, verified: verify_after, plan_lines })
 }
 
+// ---------------------------------------------------------------- clone (disk to disk)
+
+/// What the user confirms for a clone: source disk, target check and layout.
+pub struct ClonePrep {
+    pub source: DiskInfo,
+    pub check: TargetCheck,
+    pub plan: Option<LayoutPlan>,
+    pub grow: Option<u32>,
+    pub allow_physical: bool,
+}
+
+impl ClonePrep {
+    pub fn refused(&self) -> bool {
+        !self.check.refusals.is_empty() || self.plan.is_none()
+    }
+
+    pub fn summary(&self) -> Vec<String> {
+        let s = &self.source;
+        target_summary(
+            &self.check,
+            self.plan.as_ref(),
+            format!(
+                "Source: disk {} - {} {} [{}], {} ({} B sectors), {:?} with {} partitions (only read)",
+                s.number,
+                s.vendor,
+                s.model,
+                s.bus_name(),
+                fmt_bytes(s.size),
+                s.sector_size,
+                s.style,
+                s.partitions.len()
+            ),
+        )
+    }
+}
+
+/// Read-only preparation of a clone of disk `src` onto disk `dst`: the same target gates as a
+/// restore (protected disks, desktop = virtual disks only, layout must fit), plus: the source
+/// can never be the target. The source layout is read from the live disk.
+pub fn prepare_clone(src: u32, dst: u32, grow: Option<u32>, allow_physical: bool) -> JobResult<ClonePrep> {
+    let source = query_disk(src).map_err(|e| format!("cannot open source disk {src}: {e}"))?;
+    let mut raw = crate::disk::RawDisk::open_disk(src).map_err(|e| format!("cannot read source disk {src}: {e}"))?;
+    // The program's own location is protected like an image file would be.
+    let exe = std::env::current_exe().map_err(s)?;
+    let mut plan = None;
+    let mut check = check_target(
+        dst,
+        &exe,
+        source.sector_size,
+        &mut |size| {
+            let p = plan_layout(
+                source.sector_size,
+                source.size,
+                &mut |o, l| {
+                    let mut b = vec![0u8; l];
+                    raw.read_at(o, &mut b)?;
+                    Ok(b)
+                },
+                size,
+                grow,
+            )?;
+            let notes = p.notes.clone();
+            plan = Some(p);
+            Ok(notes)
+        },
+        &CheckOptions { allow_physical },
+    )
+    .map_err(|e| format!("cannot check disk {dst}: {e}"))?;
+    if src == dst {
+        check.refusals.push("the source and the target are the same disk".into());
+    }
+    Ok(ClonePrep { source, check, plan, grow, allow_physical })
+}
+
+/// Clones a confirmed `prep`: re-checks right before writing, plans the source like a backup
+/// (VSS snapshot of NTFS volumes when `snapshot`, used clusters only) and streams it through
+/// the layout remap onto the target. No image file is involved.
+pub fn clone_disk(prep: &ClonePrep, snapshot: bool, zero_unallocated: bool, ui: &dyn JobUi) -> JobResult<RestoreOutcome> {
+    if prep.refused() {
+        return Err("the clone was refused; nothing was written".into());
+    }
+    let fresh = prepare_clone(prep.source.number, prep.check.disk.number, prep.grow, prep.allow_physical)?;
+    if fresh.refused() {
+        return Err(format!("the target is now refused: {}; nothing was written", fresh.check.refusals.join("; ")));
+    }
+    let (a, b) = (fresh.plan.as_ref().unwrap(), prep.plan.as_ref().unwrap());
+    if fresh.source != prep.source
+        || fresh.check.disk != prep.check.disk
+        || fresh.check.volumes != prep.check.volumes
+        || a.target_parts != b.target_parts
+        || a.target_size != b.target_size
+    {
+        return Err("the source or target disk changed since it was confirmed; nothing was written".into());
+    }
+    ui.progress(Stage::Plan, 0, 1);
+    ui.message(&format!(
+        "planning source disk {} ({})...",
+        fresh.source.number,
+        if snapshot { "VSS snapshot" } else { "live read" }
+    ));
+    let mut sp = plan_disk(&fresh.source, &PlanOptions { snapshot, ..Default::default() }).map_err(s)?;
+    for w in &sp.warnings {
+        ui.message(&format!("warning: {w}"));
+    }
+    let extents = std::mem::take(&mut sp.extents);
+    let mut source = std::mem::replace(&mut sp.source, CompositeSource::empty());
+    let total: u64 = extents.iter().filter(|e| e.kind != ExtentKind::Unallocated || zero_unallocated).map(|e| e.len).sum();
+    let d: &DiskInfo = &fresh.check.disk;
+    let n = d.number;
+    ui.message(&format!("writing to disk {n}..."));
+    let t0 = std::time::Instant::now();
+    let r = (|| -> JobResult<(u64, u64)> {
+        let dev = DiskTarget::open(&fresh.check).map_err(s)?;
+        let mut aligned = AlignedSink::new(dev, 8 << 20);
+        let (mut data, mut zeros) = (0u64, 0u64);
+        {
+            let mut cancel = CancelSink { inner: &mut aligned, ui };
+            let mut sink = RemapSink::new(&mut cancel, a);
+            let mut buf = vec![0u8; 4 << 20];
+            let err = |e: io::Error| if ui.cancelled() { CANCELLED.to_string() } else { e.to_string() };
+            for e in &extents {
+                let read = match e.kind {
+                    ExtentKind::Data => true,
+                    ExtentKind::Zero => false,
+                    ExtentKind::Unallocated if zero_unallocated => false,
+                    ExtentKind::Unallocated => continue,
+                };
+                if !read {
+                    buf.fill(0);
+                }
+                let mut at = e.offset;
+                while at < e.offset + e.len {
+                    let k = ((e.offset + e.len - at) as usize).min(buf.len());
+                    if read {
+                        source.read_at(at, &mut buf[..k]).map_err(err)?;
+                        data += k as u64;
+                    } else {
+                        zeros += k as u64;
+                    }
+                    sink.write_at(at, &buf[..k]).map_err(err)?;
+                    at += k as u64;
+                    ui.progress(Stage::Restore, data + zeros, total);
+                }
+            }
+            sink.finish().map_err(err)?;
+        }
+        aligned.into_device().close();
+        Ok((data, zeros))
+    })();
+    drop(sp); // deletes the VSS snapshots
+    let (data, zeros) = r.map_err(|e| format!("{e}. The target disk is now incomplete and must be cloned or restored again."))?;
+    let seconds = t0.elapsed().as_secs_f64();
+    ui.message(&format!("cloned {} data + {} zeros to disk {n} in {}", fmt_bytes(data), fmt_bytes(zeros), fmt_dur(seconds)));
+    let mut grow_line = None;
+    if let Some(g) = prep.grow {
+        ui.progress(Stage::Grow, 0, 1);
+        let off = a.target_parts.iter().find(|t| t.0 == g).map(|t| t.1).unwrap_or(0);
+        let line = match extend_partition(d, off) {
+            Ok(x) => x,
+            Err(x) => format!("clone is complete, but grow was skipped: {x}"),
+        };
+        ui.message(&line);
+        ui.progress(Stage::Grow, 1, 1);
+        grow_line = Some(line);
+    }
+    Ok(RestoreOutcome { data_bytes: data, zero_bytes: zeros, seconds, grow: grow_line })
+}
+
 // ---------------------------------------------------------------- browse / export to VHDX
 
 pub struct ExportReport {
@@ -374,49 +543,70 @@ impl RestorePrep {
 
     /// Human-readable summary (the confirmation screen / dry run).
     pub fn summary(&self) -> Vec<String> {
-        let d = &self.check.disk;
-        let mut v = vec![format!(
-            "Target: disk {} - {} {} [{}], serial '{}', {} ({} B sectors), currently {}",
-            d.number,
-            d.vendor,
-            d.model,
-            d.bus_name(),
-            d.serial,
-            fmt_bytes(d.size),
-            d.sector_size,
-            if d.partitions.is_empty() { "empty (no partitions)".to_string() } else { format!("{:?} with {} partitions", d.style, d.partitions.len()) }
-        )];
-        for p in &d.partitions {
-            v.push(format!("  now: partition {} at {} size {} {}", p.number, p.offset, fmt_bytes(p.len), p.name));
-        }
-        for vol in &self.check.volumes {
-            v.push(format!("  volume {vol} will be locked and dismounted"));
-        }
-        v.push(format!(
-            "Image: {} ({} disk, {} data, {} B sectors)",
-            self.image_path.display(),
-            fmt_bytes(self.image.header.disk_size),
-            fmt_bytes(self.image.footer.used_bytes),
-            self.image.header.sector_size
-        ));
-        for w in &self.check.warnings {
-            v.push(format!("Layout: {w}"));
-        }
-        if let Some(p) = &self.plan {
-            for (num, off, len) in &p.target_parts {
-                v.push(format!("  after restore: partition {num} at {off} size {}", fmt_bytes(*len)));
-            }
-        }
-        for r in &self.check.refusals {
-            v.push(format!("REFUSED: {r}"));
-        }
-        v
+        target_summary(
+            &self.check,
+            self.plan.as_ref(),
+            format!(
+                "Image: {} ({} disk, {} data, {} B sectors)",
+                self.image_path.display(),
+                fmt_bytes(self.image.header.disk_size),
+                fmt_bytes(self.image.footer.used_bytes),
+                self.image.header.sector_size
+            ),
+        )
     }
+}
+
+/// Confirmation-screen lines shared by restore and clone: target disk, what gets dismounted,
+/// the source line, layout notes, resulting partitions, refusals.
+fn target_summary(check: &TargetCheck, plan: Option<&LayoutPlan>, source_line: String) -> Vec<String> {
+    let d = &check.disk;
+    let mut v = vec![format!(
+        "Target: disk {} - {} {} [{}], serial '{}', {} ({} B sectors), currently {}",
+        d.number,
+        d.vendor,
+        d.model,
+        d.bus_name(),
+        d.serial,
+        fmt_bytes(d.size),
+        d.sector_size,
+        if d.partitions.is_empty() { "empty (no partitions)".to_string() } else { format!("{:?} with {} partitions", d.style, d.partitions.len()) }
+    )];
+    for p in &d.partitions {
+        v.push(format!("  now: partition {} at {} size {} {}", p.number, p.offset, fmt_bytes(p.len), p.name));
+    }
+    for vol in &check.volumes {
+        v.push(format!("  volume {vol} will be locked and dismounted"));
+    }
+    v.push(source_line);
+    for w in &check.warnings {
+        v.push(format!("Layout: {w}"));
+    }
+    if let Some(p) = plan {
+        for (num, off, len) in &p.target_parts {
+            v.push(format!("  afterwards: partition {num} at {off} size {}", fmt_bytes(*len)));
+        }
+    }
+    for r in &check.refusals {
+        v.push(format!("REFUSED: {r}"));
+    }
+    v
 }
 
 /// Layout plan for restoring `img` onto `target_size` bytes.
 pub fn plan_for(img: &Image, target_size: u64, grow: Option<u32>) -> JobResult<LayoutPlan> {
-    if target_size == img.header.disk_size && grow.is_none() {
+    plan_layout(img.header.sector_size, img.header.disk_size, &mut |o, l| img.read_disk_range(o, l), target_size, grow)
+}
+
+/// Layout plan for copying a disk of `disk_size` (read through `read`) onto `target_size` bytes.
+fn plan_layout(
+    sector: u32,
+    disk_size: u64,
+    read: &mut dyn FnMut(u64, usize) -> imgcore::error::Result<Vec<u8>>,
+    target_size: u64,
+    grow: Option<u32>,
+) -> JobResult<LayoutPlan> {
+    if target_size == disk_size && grow.is_none() {
         return Ok(LayoutPlan {
             target_size,
             regions: vec![Region { src: 0, len: target_size, dst: 0 }],
@@ -425,13 +615,10 @@ pub fn plan_for(img: &Image, target_size: u64, grow: Option<u32>) -> JobResult<L
             notes: vec!["same size as the source disk: exact copy".into()],
         });
     }
-    let src = SourceLayout::parse(img.header.sector_size as u64, img.header.disk_size, &mut |o, l| {
-        img.read_disk_range(o, l)
-    })
-    .map_err(s)?;
+    let src = SourceLayout::parse(sector as u64, disk_size, &mut |o, l| read(o, l)).map_err(s)?;
     if let Some(g) = grow {
-        let p = src.parts.iter().find(|p| p.number == g).ok_or_else(|| format!("no partition {g} in the image"))?;
-        let boot = img.read_disk_range(p.offset, 512).map_err(s)?;
+        let p = src.parts.iter().find(|p| p.number == g).ok_or_else(|| format!("no partition {g} in the source"))?;
+        let boot = read(p.offset, 512).map_err(s)?;
         if &boot[3..11] != b"NTFS    " {
             return Err(format!("partition {g} is not NTFS; only NTFS can be grown"));
         }

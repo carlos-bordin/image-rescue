@@ -125,3 +125,65 @@ pub fn file_extents(path: &str) -> io::Result<Vec<(u64, u64)>> {
     }
     Ok(runs)
 }
+
+/// Enables SeBackupPrivilege for this process (administrators hold it, disabled by default),
+/// so `System Volume Information` can be listed with backup semantics. Best effort.
+pub fn enable_backup_privilege() -> bool {
+    use windows_sys::Win32::Foundation::{GetLastError, LUID};
+    use windows_sys::Win32::Security::{
+        AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
+        TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut tok = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut tok) == 0 {
+            return false;
+        }
+        let tok = Handle(tok);
+        let mut luid = LUID { LowPart: 0, HighPart: 0 };
+        let name = wide("SeBackupPrivilege");
+        if LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut luid) == 0 {
+            return false;
+        }
+        let tp = TOKEN_PRIVILEGES { PrivilegeCount: 1, Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: SE_PRIVILEGE_ENABLED }] };
+        AdjustTokenPrivileges(tok.0, 0, &tp, 0, std::ptr::null_mut(), std::ptr::null_mut()) != 0 && GetLastError() == 0
+    }
+}
+
+/// Names of the entries of directory `dir` (any namespace, including a snapshot device),
+/// opened with backup semantics.
+pub fn list_dir(dir: &str) -> io::Result<Vec<String>> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileFullDirectoryInfo, FileFullDirectoryRestartInfo, GetFileInformationByHandleEx, FILE_LIST_DIRECTORY,
+    };
+    const ERROR_NO_MORE_FILES: i32 = 18;
+    let h = open(dir, FILE_LIST_DIRECTORY, 0)?;
+    let mut names = Vec::new();
+    let mut buf = vec![0u64; 8192]; // 64 KiB, 8-byte aligned
+    let mut class = FileFullDirectoryRestartInfo;
+    loop {
+        let ok = unsafe { GetFileInformationByHandleEx(h.0, class, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32) };
+        if ok == 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() == Some(ERROR_NO_MORE_FILES) {
+                break;
+            }
+            return Err(e);
+        }
+        class = FileFullDirectoryInfo;
+        let b: &[u8] = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast(), buf.len() * 8) };
+        let mut at = 0usize;
+        loop {
+            let next = u32le(b, at) as usize;
+            let nlen = u32le(b, at + 60) as usize;
+            let name: Vec<u16> = (0..nlen / 2).map(|i| u16::from_le_bytes([b[at + 68 + 2 * i], b[at + 69 + 2 * i]])).collect();
+            names.push(String::from_utf16_lossy(&name));
+            if next == 0 {
+                break;
+            }
+            at += next;
+        }
+    }
+    Ok(names)
+}

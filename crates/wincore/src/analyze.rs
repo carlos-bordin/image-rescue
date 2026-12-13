@@ -235,6 +235,8 @@ fn detect_fs(boot: &[u8]) -> &'static str {
 }
 
 pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions) -> io::Result<Plan> {
+    // Lets the planner list `System Volume Information` (VSS storage files are left out).
+    ntfs::enable_backup_privilege();
     let mut warnings = Vec::new();
     let mut physical = RawDisk::open_disk(disk.number)?;
     let sector = disk.sector_size;
@@ -489,6 +491,31 @@ fn ntfs_extents(path: &str, part_len: u64, opts: &PlanOptions) -> io::Result<(Ve
                 let head = opts.hiber_zero_bytes.min(n * bpc);
                 paint(&mut v, lcn * bpc, head, ExtentKind::Zero);
                 excluded -= head;
+            }
+        }
+    }
+    // VSS shadow-copy storage ("diff area") files, `System Volume Information\{guid}{3808876b-...}`:
+    // the snapshot taken for this backup allocates them on the volume itself (15 GiB on a 300 GB
+    // test volume holding 400 MiB of files), and older restore points live there too. Their
+    // content is useless on another disk. Like Macrium, leave them out; their first MiB is
+    // stored as zeros so a restored volume has an invalid store that VSS discards instead of
+    // reading leftover bytes.
+    const DIFF_AREA: &str = "{3808876b-c176-4e48-b7ae-04046e6cc752}";
+    let svi = format!("{root}\\System Volume Information");
+    if let Ok(names) = ntfs::list_dir(&svi) {
+        // Store files are `{guid}{3808876b-...}`; the bare `{3808876b-...}` catalog is kept.
+        for name in names.iter().filter(|n| n.len() > DIFF_AREA.len() && n.to_ascii_lowercase().ends_with(DIFF_AREA)) {
+            let Ok(fr) = ntfs::file_extents(&format!("{svi}\\{name}")) else { continue };
+            let mut head = 1u64 << 20;
+            for (lcn, n) in &fr {
+                let (s, l) = (lcn * bpc, n * bpc);
+                let z = head.min(l);
+                paint(&mut v, s, z, ExtentKind::Zero);
+                if l > z {
+                    paint(&mut v, s + z, l - z, ExtentKind::Unallocated);
+                    excluded += l - z;
+                }
+                head -= z;
             }
         }
     }

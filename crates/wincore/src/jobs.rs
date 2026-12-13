@@ -105,12 +105,12 @@ pub struct BackupReport {
     pub plan_lines: Vec<String>,
 }
 
-struct CancelSource {
-    inner: CompositeSource,
+struct CancelSource<S: BlockSource> {
+    inner: S,
     cancel: Arc<AtomicBool>,
 }
 
-impl BlockSource for CancelSource {
+impl<S: BlockSource> BlockSource for CancelSource<S> {
     fn size(&self) -> u64 {
         self.inner.size()
     }
@@ -207,6 +207,92 @@ pub fn verify(image: &Path, ui: &dyn JobUi) -> JobResult<()> {
         r.packs, r.chunks_hashed
     ));
     Ok(())
+}
+
+// ---------------------------------------------------------------- Macrium import
+
+/// Human summary of a Macrium image (read-only).
+pub fn mrimg_summary(img: &imgcore::mrimg::MrImage) -> Vec<String> {
+    let mut v = vec![
+        format!(
+            "Macrium Reflect image {} (Reflect {}), compression {}",
+            img.image_id,
+            img.reflect,
+            ["none", "medium", "high"][img.compression as usize]
+        ),
+        format!(
+            "Source disk: {} , {} ({}), {} of data in the image",
+            img.disk_model,
+            fmt_bytes(img.disk_size),
+            if img.gpt { "GPT" } else { "MBR" },
+            fmt_bytes(img.stored_bytes())
+        ),
+    ];
+    for p in &img.parts {
+        v.push(format!(
+            "  partition {}: {} at {}, {} blocks stored",
+            p.number,
+            fmt_bytes(p.len),
+            fmt_bytes(p.offset),
+            p.stored_blocks()
+        ));
+    }
+    for n in &img.notes {
+        v.push(format!("note: {n}"));
+    }
+    v
+}
+
+/// Converts a Macrium Reflect image into a `.cimg` (every block MD5-checked on the way), then
+/// verifies the result. The source file is only read.
+pub fn import_mrimg(input: &Path, out: &Path, preset: Preset, verify_after: bool, ui: &dyn JobUi) -> JobResult<BackupReport> {
+    ui.progress(Stage::Plan, 0, 1);
+    let img = imgcore::mrimg::MrImage::open(input).map_err(|e| format!("cannot read {}: {e}", input.display()))?;
+    let plan_lines = mrimg_summary(&img);
+    for l in &plan_lines {
+        ui.message(l);
+    }
+    let mut o = CreateOptions { sector_size: 512, compression: preset.compression(), cancel: Some(ui.cancel_flag()), ..CreateOptions::default() };
+    o.meta_json = format!(
+        "{{\"schema\":1,\"tool\":{},\"created_unix\":{},\"imported_from\":{{\"format\":\"mrimg\",\"file\":{},\"image_id\":{},\"reflect\":{}}},\"source_disk\":{{\"model\":{},\"size\":{},\"sector_size\":512,\"style\":{}}}}}",
+        crate::analyze::jstr(&o.tool),
+        unix_now(),
+        crate::analyze::jstr(&input.display().to_string()),
+        crate::analyze::jstr(&img.image_id),
+        crate::analyze::jstr(&img.reflect),
+        crate::analyze::jstr(&img.disk_model),
+        img.disk_size,
+        crate::analyze::jstr(if img.gpt { "Gpt" } else { "Mbr" })
+    );
+    let source = img.source().map_err(s)?;
+    let t0 = std::time::Instant::now();
+    let r = create_image(
+        Box::new(CancelSource { inner: source, cancel: ui.cancel_flag() }),
+        img.extents(),
+        out,
+        &o,
+        &mut |d, t| ui.progress(Stage::Backup, d, t),
+    );
+    let summary = match r {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = std::fs::remove_file(out);
+            return Err(if ui.cancelled() { CANCELLED.into() } else { format!("import failed: {e}") });
+        }
+    };
+    let seconds = t0.elapsed().as_secs_f64();
+    ui.message(&format!(
+        "image {}: {} data -> {} ({:.2}x) in {}",
+        out.display(),
+        fmt_bytes(summary.data_bytes),
+        fmt_bytes(summary.file_bytes),
+        summary.data_bytes as f64 / summary.file_bytes.max(1) as f64,
+        fmt_dur(seconds)
+    ));
+    if verify_after {
+        verify(out, ui)?;
+    }
+    Ok(BackupReport { data_bytes: summary.data_bytes, file_bytes: summary.file_bytes, seconds, verified: verify_after, plan_lines })
 }
 
 // ---------------------------------------------------------------- restore

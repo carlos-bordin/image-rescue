@@ -1,0 +1,719 @@
+//! Read-only access to Macrium Reflect disk images (`.mrimg`), for importing them into `.cimg`.
+//!
+//! Written from the black-box analysis in `docs/research/05-mrimg-format.md` (files made by
+//! Reflect 8.0.6353 from disks with known content). Anything outside what was observed there is
+//! refused: other footer versions, encryption, incremental/differential or split images,
+//! sector sizes other than 512, unknown block or token forms. Every block is checked against
+//! the MD5 stored in the index before it is used.
+//!
+//! The image is presented as the whole source disk (`MrimgSource`, a `BlockSource`) plus an
+//! extent list (`MrImage::extents`): partition-table sectors, the stored 64 KiB blocks of each
+//! partition, a rebuilt GPT backup and NTFS backup boot sector are Data; the rest is Unallocated.
+
+use crate::error::{Error, Result};
+use crate::format::{Extent, ExtentKind};
+use crate::source::BlockSource;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+const SECTOR: u64 = 512;
+const FOOTER_MAGIC: &[u8] = b"__79241006_2651_11D4_";
+const RECORD: usize = 30;
+
+fn fmt_err(m: impl Into<String>) -> Error {
+    Error::Format(format!("Macrium image: {}", m.into()))
+}
+fn unsup(m: impl Into<String>) -> Error {
+    Error::Unsupported(format!("Macrium image: {}", m.into()))
+}
+fn le16(b: &[u8], p: usize) -> usize {
+    u16::from_le_bytes([b[p], b[p + 1]]) as usize
+}
+fn le32(b: &[u8], p: usize) -> usize {
+    u32::from_le_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]) as usize
+}
+fn le64(b: &[u8], p: usize) -> u64 {
+    u64::from_le_bytes(b[p..p + 8].try_into().unwrap())
+}
+fn get<'a>(b: &'a [u8], p: usize, n: usize) -> Result<&'a [u8]> {
+    b.get(p..p.checked_add(n).ok_or_else(|| fmt_err("offset overflow"))?).ok_or_else(|| fmt_err("truncated metadata"))
+}
+
+/// Decompresses one Macrium block payload (after its 9-byte header) to exactly `dlen` bytes.
+///
+/// Stream: a little-endian u32 control word, then 31 items (bit 0 first; bit 31 is a marker):
+/// bit 0 = one literal byte, bit 1 = a token whose low bits select the form:
+/// `..00` 1 byte: copy 3 from distance b0>>2;  `..01` 2 bytes: copy 3, distance u16>>2;
+/// `..10` 2 bytes: copy ((u16>>2)&15)+3, distance u16>>6;  `.011` 3 bytes: copy (b0>>3)+3,
+/// distance u16 at +1;  `0111` 4 bytes: copy ((u32>>4)&0x7ff)+3, distance u32>>15, or if the
+/// u32 is exactly 7: 12 bytes with u32 length and u32 distance;  `1111` 3 bytes: run of byte
+/// at +2, length (b1<<4|b0>>4), or if that is 0: 7 bytes with u32 length at +3.
+pub fn decompress(src: &[u8], dlen: usize) -> Result<Vec<u8>> {
+    let bad = |m: &str| Error::Corrupt(format!("Macrium block: {m}"));
+    let mut out: Vec<u8> = Vec::with_capacity(dlen);
+    let mut p = 0usize;
+    while out.len() < dlen {
+        let cw = le32(get(src, p, 4).map_err(|_| bad("stream ends early"))?, 0);
+        p += 4;
+        for bit in 0..31 {
+            if out.len() >= dlen {
+                break;
+            }
+            if cw & (1 << bit) == 0 {
+                out.push(*src.get(p).ok_or_else(|| bad("stream ends early"))?);
+                p += 1;
+                continue;
+            }
+            let t = src.get(p..(p + 12).min(src.len())).ok_or_else(|| bad("stream ends early"))?;
+            let need = |n: usize| if t.len() >= n { Ok(()) } else { Err(bad("stream ends early")) };
+            need(1)?;
+            let b0 = t[0] as usize;
+            let (len, dist, n) = match b0 & 3 {
+                0 => (3, b0 >> 2, 1),
+                1 => {
+                    need(2)?;
+                    (3, le16(t, 0) >> 2, 2)
+                }
+                2 => {
+                    need(2)?;
+                    let w = le16(t, 0);
+                    (((w >> 2) & 15) + 3, w >> 6, 2)
+                }
+                _ => match b0 & 0xf {
+                    0x3 | 0xb => {
+                        need(3)?;
+                        ((b0 >> 3) + 3, le16(t, 1), 3)
+                    }
+                    0x7 => {
+                        need(4)?;
+                        let w = le32(t, 0);
+                        if w == 7 {
+                            need(12)?;
+                            (le32(t, 4), le32(t, 8), 12)
+                        } else {
+                            (((w >> 4) & 0x7ff) + 3, w >> 15, 4)
+                        }
+                    }
+                    _ => {
+                        // 0xf: run of one byte value
+                        need(3)?;
+                        let short = ((t[1] as usize) << 4) | (b0 >> 4);
+                        let (len, n) = if short == 0 {
+                            need(7)?;
+                            (le32(t, 3), 7)
+                        } else {
+                            (short, 3)
+                        };
+                        if out.len() + len > dlen {
+                            return Err(bad("run past the end of the block"));
+                        }
+                        let v = t[2];
+                        out.resize(out.len() + len, v);
+                        p += n;
+                        continue;
+                    }
+                },
+            };
+            if dist == 0 || dist > out.len() || out.len() + len > dlen {
+                return Err(bad("copy outside the block"));
+            }
+            let from = out.len() - dist;
+            for i in 0..len {
+                let c = out[from + i];
+                out.push(c);
+            }
+            p += n;
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Debug)]
+pub struct MrRecord {
+    /// File offset of the stored block; meaningless when `clen == 0` (block not stored).
+    pub off: u64,
+    pub clen: u32,
+    pub md5: [u8; 16],
+}
+
+#[derive(Clone, Debug)]
+pub struct MrPart {
+    pub number: u32,
+    pub offset: u64,
+    pub len: u64,
+    /// Uncompressed bytes per index record.
+    pub block: u64,
+    pub records: Vec<MrRecord>,
+}
+
+impl MrPart {
+    pub fn stored_blocks(&self) -> usize {
+        self.records.iter().filter(|r| r.clen != 0).count()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MrImage {
+    pub path: PathBuf,
+    pub image_id: String,
+    pub reflect: String,
+    /// 0 none, 1 medium, 2 high (blocks carry a 9-byte header unless 0).
+    pub compression: u8,
+    pub disk_model: String,
+    pub disk_size: u64,
+    pub gpt: bool,
+    pub parts: Vec<MrPart>,
+    /// Sectors served verbatim: (disk offset, bytes). Partition tables and rebuilt copies.
+    pub fixed: Vec<(u64, Vec<u8>)>,
+    pub notes: Vec<String>,
+}
+
+fn find(h: &[u8], n: &[u8], from: usize) -> Option<usize> {
+    if from >= h.len() || n.is_empty() {
+        return None;
+    }
+    h[from..].windows(n.len()).position(|w| w == n).map(|p| p + from)
+}
+
+fn xml_tag(xml: &str, t: &str) -> Option<String> {
+    xml.split(&format!("<{t}>")).nth(1).and_then(|s| s.split('<').next()).map(|s| s.trim().to_string())
+}
+
+impl MrImage {
+    pub fn open(path: &Path) -> Result<MrImage> {
+        let mut f = File::open(path)?;
+        let n = f.metadata()?.len();
+        if n < 4096 {
+            return Err(fmt_err("file too small"));
+        }
+        let mut tail = [0u8; 48];
+        f.seek(SeekFrom::Start(n - 48))?;
+        f.read_exact(&mut tail)?;
+        if &tail[8..29] != FOOTER_MAGIC {
+            return Err(fmt_err("not a Macrium Reflect image (footer magic missing)"));
+        }
+        if tail[29] != 0 || le16(&tail, 30) != 7 {
+            return Err(unsup(format!("footer version {} (only 7, Reflect 8.0, is known)", le16(&tail, 30))));
+        }
+        let ptr = le64(&tail, 0);
+        if ptr < 512 || ptr >= n {
+            return Err(fmt_err("bad metadata pointer"));
+        }
+        let meta_at = ptr - 512;
+        let meta_len = n - meta_at;
+        if meta_len > 4 << 30 {
+            return Err(fmt_err("metadata too large"));
+        }
+        let mut m = vec![0u8; meta_len as usize];
+        f.seek(SeekFrom::Start(meta_at))?;
+        f.read_exact(&mut m)?;
+        if &m[0..4] != b"mrbm" {
+            return Err(fmt_err("metadata magic missing"));
+        }
+        let image_id: String = get(&m, 512, 8)?.iter().map(|b| format!("{b:02X}")).collect();
+        let plen = *get(&m, 524, 1)?.first().unwrap() as usize;
+        let ipath = get(&m, 525, plen)?.to_vec();
+
+        let xs = find(&m, b"<?xml", 0).ok_or_else(|| fmt_err("backup definition missing"))?;
+        let xe = find(&m, b"</backup_definition>", xs).ok_or_else(|| fmt_err("backup definition truncated"))? + 20;
+        let xml = String::from_utf8_lossy(&m[xs..xe]).to_string();
+        let reflect = xml.split("reflect=\"").nth(1).and_then(|s| s.split('"').next()).unwrap_or("?").to_string();
+        let compression: u8 = match xml_tag(&xml, "compression").as_deref() {
+            Some("0") => 0,
+            Some("1") => 1,
+            Some("2") => 2,
+            c => return Err(unsup(format!("compression setting {c:?}"))),
+        };
+        if xml_tag(&xml, "aes").is_some_and(|a| a != "0" && !a.is_empty())
+            || xml_tag(&xml, "password").is_some_and(|p| !p.is_empty())
+        {
+            return Err(unsup("encrypted or password-protected images are not supported"));
+        }
+        if xml_tag(&xml, "backup_type").is_some_and(|t| t != "0") {
+            return Err(unsup("not a disk image (file and folder backup)"));
+        }
+        if let Some(mth) = xml_tag(&xml, "method") {
+            if mth == "1" || mth == "2" {
+                return Err(unsup("incremental and differential images are not supported; use the full image"));
+            }
+        }
+
+        // Disk information: fixed 33 bytes after the XML (and its newline), five length-prefixed
+        // strings (serial, vendor, product, revision, full name), DISK_GEOMETRY, sector 0.
+        let mut p = xe + 1 + 33;
+        let mut strs = Vec::new();
+        for _ in 0..5 {
+            let l = get(&m, p, 1)?[0] as usize;
+            strs.push(String::from_utf8_lossy(get(&m, p + 1, l)?).trim().to_string());
+            p += 1 + l;
+        }
+        let geo = get(&m, p, 24)?;
+        let (cyl, tpc, spt, bps) = (le64(geo, 0), le32(geo, 12) as u64, le32(geo, 16) as u64, le32(geo, 20) as u64);
+        if bps != SECTOR {
+            return Err(unsup(format!("{bps}-byte sectors (only 512 is supported)")));
+        }
+        p += 24;
+        let mbr = get(&m, p, 512)?.to_vec();
+        if mbr[510] != 0x55 || mbr[511] != 0xAA {
+            return Err(fmt_err("stored MBR has no signature"));
+        }
+        let gpt = (0..4).any(|i| mbr[446 + 16 * i + 4] == 0xEE);
+        let mut fixed: Vec<(u64, Vec<u8>)> = vec![(0, mbr.clone())];
+        let mut table: Vec<(u64, u64)> = Vec::new();
+        let disk_size;
+        if gpt {
+            let h = get(&m, p + 512, 512)?.to_vec();
+            if &h[0..8] != b"EFI PART" {
+                return Err(fmt_err("stored GPT header missing"));
+            }
+            let hsize = le32(&h, 12);
+            if !(92..=512).contains(&hsize) {
+                return Err(fmt_err("GPT header size"));
+            }
+            let mut hc = h[..hsize].to_vec();
+            hc[16..20].fill(0);
+            if crc32fast::hash(&hc) != le32(&h, 16) as u32 {
+                return Err(Error::Corrupt("Macrium image: stored GPT header CRC mismatch".into()));
+            }
+            let (alt, ent_lba, ne, es) = (le64(&h, 32), le64(&h, 72), le32(&h, 80), le32(&h, 84));
+            if le64(&h, 24) != 1 || ent_lba < 2 || es < 128 || ne == 0 || ne * es > 1 << 20 {
+                return Err(unsup("unusual GPT geometry"));
+            }
+            let entries = get(&m, p + 1024, ne * es)?.to_vec();
+            if crc32fast::hash(&entries) != le32(&h, 88) as u32 {
+                return Err(Error::Corrupt("Macrium image: stored GPT entries CRC mismatch".into()));
+            }
+            disk_size = (alt + 1) * SECTOR;
+            for i in 0..ne {
+                let e = &entries[i * es..(i + 1) * es];
+                if e[0..16].iter().all(|&b| b == 0) {
+                    continue;
+                }
+                let (s, l) = (le64(e, 32), le64(e, 40));
+                if l < s {
+                    return Err(fmt_err("GPT entry ends before it starts"));
+                }
+                table.push((s * SECTOR, (l - s + 1) * SECTOR));
+            }
+            // Backup GPT at the end: entries then header, LBAs swapped, CRC recomputed.
+            let ent_sectors = ((ne * es) as u64).div_ceil(SECTOR);
+            let back_ent = alt - ent_sectors;
+            let mut bh = h.clone();
+            bh[24..32].copy_from_slice(&alt.to_le_bytes());
+            bh[32..40].copy_from_slice(&1u64.to_le_bytes());
+            bh[72..80].copy_from_slice(&back_ent.to_le_bytes());
+            bh[16..20].fill(0);
+            let c = crc32fast::hash(&bh[..hsize]);
+            bh[16..20].copy_from_slice(&c.to_le_bytes());
+            fixed.push((SECTOR, h));
+            fixed.push((ent_lba * SECTOR, entries.clone()));
+            fixed.push((back_ent * SECTOR, entries));
+            fixed.push((alt * SECTOR, bh));
+        } else {
+            for i in 0..4 {
+                let e = &mbr[446 + 16 * i..446 + 16 * (i + 1)];
+                if e[4] == 0 {
+                    continue;
+                }
+                if e[4] == 0x05 || e[4] == 0x0F || e[4] == 0x85 {
+                    return Err(unsup("MBR disks with extended/logical partitions"));
+                }
+                table.push((le32(e, 8) as u64 * SECTOR, le32(e, 12) as u64 * SECTOR));
+            }
+            let end = table.iter().map(|&(o, l)| o + l).max().unwrap_or(0);
+            disk_size = (cyl * tpc * spt * SECTOR).max(end).div_ceil(1 << 20) * (1 << 20);
+        }
+        if table.iter().any(|&(o, l)| o + l > disk_size || o % SECTOR != 0) {
+            return Err(fmt_err("a partition lies outside the disk"));
+        }
+
+        // Partition descriptors: each contains the image path, then 03 00 00 00 01 00 00 00,
+        // 30 more bytes, the u32 record count and the 30-byte records.
+        let mut anchor = vec![plen as u8];
+        anchor.extend_from_slice(&ipath);
+        let mut parts: Vec<MrPart> = Vec::new();
+        let mut prev_end = xe;
+        let mut at = find(&m, &anchor, 525 + plen);
+        while let Some(a) = at {
+            let after = a + anchor.len();
+            if get(&m, after, 8)? != [3, 0, 0, 0, 1, 0, 0, 0] {
+                return Err(fmt_err("partition descriptor layout"));
+            }
+            let cnt = le32(get(&m, after + 38, 4)?, 0);
+            // Block size of this partition (64 KiB usually; larger on big volumes, e.g. 68 KiB).
+            let bs = le32(get(&m, a - 10, 4)?, 0) as u64;
+            if bs < 4096 || bs > 1 << 20 || bs % SECTOR != 0 {
+                return Err(unsup(format!("block size {bs}")));
+            }
+            let rec0 = after + 42;
+            let region = &m[prev_end..a];
+            let hits: Vec<usize> = table
+                .iter()
+                .enumerate()
+                .filter(|(_, &(o, l))| (cnt as u64) <= l.div_ceil(bs) + 1 && find(region, &o.to_le_bytes(), 0).is_some())
+                .map(|(i, _)| i)
+                .filter(|i| !parts.iter().any(|p| p.number == *i as u32 + 1))
+                .collect();
+            if hits.len() != 1 {
+                return Err(fmt_err(format!("cannot match partition descriptor {} to the partition table", parts.len() + 1)));
+            }
+            let (offset, len) = table[hits[0]];
+            let raw = get(&m, rec0, cnt * RECORD)?;
+            let mut records = Vec::with_capacity(cnt);
+            for r in 0..cnt {
+                let x = &raw[r * RECORD..(r + 1) * RECORD];
+                let w = le32(x, 24);
+                let (clen, flag, part) = (w & 0xff_ffff, w >> 24, le16(x, 28));
+                if part != 0 {
+                    return Err(unsup("split image sets (more than one file) are not supported yet"));
+                }
+                if flag != 1 {
+                    return Err(unsup(format!("index record flag {flag}")));
+                }
+                let off = le64(x, 0);
+                if clen != 0 {
+                    if (r as u64) * bs >= len {
+                        return Err(fmt_err("stored block past the end of its partition"));
+                    }
+                    if off + clen as u64 > meta_at || clen as u64 > bs + bs / 8 + 64 {
+                        return Err(fmt_err("block outside the data area"));
+                    }
+                }
+                records.push(MrRecord { off, clen: clen as u32, md5: x[8..24].try_into().unwrap() });
+            }
+            parts.push(MrPart { number: hits[0] as u32 + 1, offset, len, block: bs, records });
+            prev_end = rec0 + cnt * RECORD;
+            at = find(&m, &anchor, prev_end);
+        }
+        if parts.is_empty() {
+            return Err(fmt_err("no partitions found"));
+        }
+        let mut notes = Vec::new();
+        for (i, &(o, l)) in table.iter().enumerate() {
+            if !parts.iter().any(|p| p.number == i as u32 + 1) {
+                notes.push(format!("partition {} ({} bytes at {o}) is not in the image; it will be empty", i + 1, l));
+            }
+        }
+        let mut img = MrImage {
+            path: path.to_path_buf(),
+            image_id,
+            reflect,
+            compression,
+            disk_model: strs[4].clone(),
+            disk_size,
+            gpt,
+            parts,
+            fixed,
+            notes,
+        };
+        img.add_ntfs_backup_boot_sectors()?;
+        Ok(img)
+    }
+
+    /// NTFS keeps a copy of its boot sector after the last cluster; Macrium does not store it
+    /// when it lies past the last indexed block. Rebuild it from the boot sector (as our own
+    /// backup does) so restored volumes pass chkdsk.
+    fn add_ntfs_backup_boot_sectors(&mut self) -> Result<()> {
+        let mut src = MrimgSource::new(self)?;
+        let mut add = Vec::new();
+        for p in &self.parts {
+            if p.records.first().is_none_or(|r| r.clen == 0) {
+                continue;
+            }
+            let mut bs = vec![0u8; 512];
+            src.read_at(p.offset, &mut bs)?;
+            if &bs[3..11] != b"NTFS    " || bs[510] != 0x55 || bs[511] != 0xAA {
+                continue;
+            }
+            let at = le64(&bs, 0x28) * SECTOR;
+            if at + SECTOR > p.len {
+                continue;
+            }
+            let blk = (at / p.block) as usize;
+            if p.records.get(blk).is_none_or(|r| r.clen == 0) {
+                add.push((p.offset + at, bs));
+            }
+        }
+        self.fixed.extend(add);
+        Ok(())
+    }
+
+    /// Extent list for `create_image`: Data where the image has bytes, Unallocated elsewhere.
+    pub fn extents(&self) -> Vec<Extent> {
+        let mut data: Vec<(u64, u64)> = self.fixed.iter().map(|(o, b)| (*o, *o + b.len() as u64)).collect();
+        for p in &self.parts {
+            for (i, r) in p.records.iter().enumerate() {
+                if r.clen == 0 {
+                    continue;
+                }
+                let s = i as u64 * p.block;
+                data.push((p.offset + s, p.offset + (s + p.block).min(p.len)));
+            }
+        }
+        data.sort_unstable();
+        let mut out = Vec::new();
+        let mut at = 0u64;
+        for (s, e) in data {
+            let e = e.min(self.disk_size);
+            if e <= at {
+                continue;
+            }
+            let s = s.max(at);
+            if s > at {
+                out.push(Extent::new(at, s - at, ExtentKind::Unallocated));
+            }
+            match out.last_mut() {
+                Some(l) if l.kind == ExtentKind::Data && l.offset + l.len == s => l.len += e - s,
+                _ => out.push(Extent::new(s, e - s, ExtentKind::Data)),
+            }
+            at = e;
+        }
+        if at < self.disk_size {
+            out.push(Extent::new(at, self.disk_size - at, ExtentKind::Unallocated));
+        }
+        out
+    }
+
+    pub fn stored_bytes(&self) -> u64 {
+        self.extents().iter().filter(|e| e.kind == ExtentKind::Data).map(|e| e.len).sum()
+    }
+
+    pub fn source(&self) -> Result<MrimgSource> {
+        MrimgSource::new(self)
+    }
+}
+
+/// The imaged disk as a `BlockSource`. Blocks are read, MD5-checked and decompressed on demand.
+pub struct MrimgSource {
+    f: File,
+    compression: u8,
+    disk_size: u64,
+    parts: Vec<MrPart>,
+    fixed: Vec<(u64, Vec<u8>)>,
+    cache: Option<(usize, usize, Vec<u8>)>,
+}
+
+impl MrimgSource {
+    fn new(img: &MrImage) -> Result<MrimgSource> {
+        Ok(MrimgSource {
+            f: File::open(&img.path)?,
+            compression: img.compression,
+            disk_size: img.disk_size,
+            parts: img.parts.clone(),
+            fixed: img.fixed.clone(),
+            cache: None,
+        })
+    }
+
+    fn block(&mut self, pi: usize, bi: usize) -> io::Result<&[u8]> {
+        if self.cache.as_ref().is_none_or(|c| c.0 != pi || c.1 != bi) {
+            let p = &self.parts[pi];
+            let r = &p.records[bi];
+            let want = (p.len - bi as u64 * p.block).min(p.block) as usize;
+            let mut b = vec![0u8; r.clen as usize];
+            self.f.seek(SeekFrom::Start(r.off))?;
+            self.f.read_exact(&mut b)?;
+            let ctx = |m: String| io::Error::new(io::ErrorKind::InvalidData, format!("partition {} block {bi}: {m}", p.number));
+            let plain = if self.compression == 0 {
+                b
+            } else {
+                if b.len() < 9 || le32(&b, 1) != b.len() {
+                    return Err(ctx("block header does not match the index".into()));
+                }
+                let dl = le32(&b, 5);
+                if dl as u64 > p.block {
+                    return Err(ctx("block too large".into()));
+                }
+                match b[0] {
+                    3 => decompress(&b[9..], dl).map_err(|e| ctx(e.to_string()))?,
+                    2 if b.len() >= 9 + dl => b[9..9 + dl].to_vec(),
+                    fl => return Err(ctx(format!("unknown block type {fl}"))),
+                }
+            };
+            if md5(&plain) != r.md5 {
+                return Err(ctx("MD5 mismatch: the image is damaged".into()));
+            }
+            if plain.len() < want {
+                return Err(ctx("block shorter than its partition range".into()));
+            }
+            self.cache = Some((pi, bi, plain));
+        }
+        Ok(&self.cache.as_ref().unwrap().2)
+    }
+}
+
+impl BlockSource for MrimgSource {
+    fn size(&self) -> u64 {
+        self.disk_size
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let end = offset + buf.len() as u64;
+        if end > self.disk_size {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "read past the end of the disk"));
+        }
+        buf.fill(0);
+        for pi in 0..self.parts.len() {
+            let (po, pl) = (self.parts[pi].offset, self.parts[pi].len);
+            if end <= po || offset >= po + pl {
+                continue;
+            }
+            let s = offset.max(po);
+            let e = end.min(po + pl);
+            let mut at = s;
+            while at < e {
+                let rel = at - po;
+                let bs = self.parts[pi].block;
+                let bi = (rel / bs) as usize;
+                let in_blk = (rel % bs) as usize;
+                let take = ((bs - rel % bs).min(e - at)) as usize;
+                let stored = self.parts[pi].records.get(bi).is_some_and(|r| r.clen != 0);
+                if stored {
+                    let b = self.block(pi, bi)?;
+                    let d = (at - offset) as usize;
+                    buf[d..d + take].copy_from_slice(&b[in_blk..in_blk + take]);
+                }
+                at += take as u64;
+            }
+        }
+        for (o, bytes) in &self.fixed {
+            let (fo, fe) = (*o, *o + bytes.len() as u64);
+            if fe <= offset || fo >= end {
+                continue;
+            }
+            let s = fo.max(offset);
+            let e = fe.min(end);
+            buf[(s - offset) as usize..(e - offset) as usize].copy_from_slice(&bytes[(s - fo) as usize..(e - fo) as usize]);
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------- MD5 (RFC 1321)
+
+/// MD5 of `data`; Macrium's index stores it for every block.
+pub fn md5(data: &[u8]) -> [u8; 16] {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    let k: Vec<u32> = (0..64).map(|i| ((i as f64 + 1.0).sin().abs() * 4294967296.0) as u32).collect();
+    let (mut a0, mut b0, mut c0, mut d0) = (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
+    let mut msg = data.to_vec();
+    let bits = (data.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bits.to_le_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let w: Vec<u32> = (0..16).map(|i| u32::from_le_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap())).collect();
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i / 16 {
+                0 => ((b & c) | (!b & d), i),
+                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                2 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let f2 = f.wrapping_add(a).wrapping_add(k[i]).wrapping_add(w[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(f2.rotate_left(S[i]));
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = [0u8; 16];
+    for (i, v) in [a0, b0, c0, d0].iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn md5_known_values() {
+        let h = |d: &[u8]| md5(d).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(h(b""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(h(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(h(&vec![0u8; 65536]), "fcd6bcb56c1689fcef28b57c22475bad");
+    }
+
+    /// One stream exercising every token form; expected output built by hand.
+    #[test]
+    fn decompress_all_forms() {
+        let mut s = Vec::new();
+        let mut expect: Vec<u8> = b"abcd".to_vec();
+        // control word: items 0-3 literal, 4..=10 tokens, 11 literal z, 12 long run.
+        let cw: u32 = 0b1_0111_1111_0000 | (1 << 31);
+        s.extend_from_slice(&cw.to_le_bytes());
+        s.extend_from_slice(b"abcd");
+        // ..00: copy 3, dist 4 => "abc"
+        s.push(4 << 2);
+        expect.extend_from_slice(b"abc");
+        // ..01: copy 3, dist 7 (u16 = 7<<2|1) => "abc"
+        s.extend_from_slice(&((7u16 << 2) | 1).to_le_bytes());
+        expect.extend_from_slice(b"abc");
+        // ..10: copy (5+3)=8, dist 3: u16 = 3<<6 | 5<<2 | 2 => "bcabcabc"
+        s.extend_from_slice(&((3u16 << 6) | (5 << 2) | 2).to_le_bytes());
+        for _ in 0..8 {
+            let c = expect[expect.len() - 3];
+            expect.push(c);
+        }
+        // .011: copy (2+3)=5, dist 10
+        s.push((2 << 3) | 3);
+        s.extend_from_slice(&10u16.to_le_bytes());
+        for _ in 0..5 {
+            let c = expect[expect.len() - 10];
+            expect.push(c);
+        }
+        // 0111: copy (20+3)=23, dist 1 (run of last byte)
+        s.extend_from_slice(&((1u32 << 15) | (20 << 4) | 7).to_le_bytes());
+        for _ in 0..23 {
+            let c = *expect.last().unwrap();
+            expect.push(c);
+        }
+        // long: 7, len 40, dist 30
+        s.extend_from_slice(&7u32.to_le_bytes());
+        s.extend_from_slice(&40u32.to_le_bytes());
+        s.extend_from_slice(&30u32.to_le_bytes());
+        for _ in 0..40 {
+            let c = expect[expect.len() - 30];
+            expect.push(c);
+        }
+        // run: short (len 0x25: b1=2, b0>>4=5) of 0xcc
+        s.extend_from_slice(&[0x5f, 0x02, 0xcc]);
+        expect.extend(std::iter::repeat_n(0xcc, 0x25));
+        // literal
+        s.push(b'z');
+        expect.push(b'z');
+        // item 12: long run of zeros (short length 0 -> u32 length)
+        s.extend_from_slice(&[0x0f, 0x00, 0x00]);
+        s.extend_from_slice(&300u32.to_le_bytes());
+        expect.extend(std::iter::repeat_n(0u8, 300));
+        assert_eq!(decompress(&s, expect.len()).unwrap(), expect);
+    }
+
+    #[test]
+    fn decompress_rejects_bad_streams() {
+        // copy before any output
+        let mut s = 2u32.to_le_bytes().to_vec();
+        s.push(b'a');
+        s.push(4 << 2);
+        assert!(decompress(&s, 10).is_err());
+        // truncated
+        assert!(decompress(&[0, 0, 0, 0, b'a'], 5).is_err());
+        // run past the end
+        let mut s = 1u32.to_le_bytes().to_vec();
+        s.extend_from_slice(&[0x5f, 0x02, 0xcc]);
+        assert!(decompress(&s, 10).is_err());
+    }
+}

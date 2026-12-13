@@ -20,6 +20,8 @@ USAGE:
   cimg vhd-create <path.vhdx> <bytes> [--sector 512|4096]   (test target, attached)
   cimg vhd-detach <path.vhdx>
   cimg rescue-iso <out.iso> [--bootex] [--drivers <folder>]   (WinPE rescue ISO; needs the ADK)
+  cimg mrimg-info <file.mrimg> [--verify]   (Macrium Reflect image: layout; --verify decodes + MD5-checks every block)
+  cimg import-mrimg <in.mrimg> <out.cimg> [--preset ..] [--no-verify]
   cimg wim-info <file.wim|.esd>
   cimg wim-apply <file.wim|.esd> <index> <disk#> [--yes] [--allow-physical]   (erase disk, UEFI/GPT, apply, bcdboot; dry run without --yes)
   cimg restore-disk <image.cimg> <disk#> [--yes] [--grow PART#] [--allow-physical]
@@ -397,6 +399,46 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             let sector: u32 = opt(rest, "--sector").unwrap_or("512").parse()?;
             let n = wincore::vhd::create_and_attach(std::path::Path::new(pos[0]), size, sector)?;
             println!("created and attached as disk {n}");
+            Ok(())
+        }
+        "mrimg-info" => {
+            if pos.len() != 1 {
+                return Err(USAGE.into());
+            }
+            let img = imgcore::mrimg::MrImage::open(&PathBuf::from(pos[0]))?;
+            for l in wincore::jobs::mrimg_summary(&img) {
+                println!("{l}");
+            }
+            if flag(rest, "--verify") {
+                // Read every stored byte through the source: decodes and MD5-checks each block.
+                let mut src = img.source()?;
+                let ext = img.extents();
+                let total: u64 = ext.iter().filter(|e| e.kind == imgcore::ExtentKind::Data).map(|e| e.len).sum();
+                let mut p = progress_printer("check");
+                let mut done = 0u64;
+                let mut buf = vec![0u8; 1 << 20];
+                for e in ext.iter().filter(|e| e.kind == imgcore::ExtentKind::Data) {
+                    let mut at = e.offset;
+                    while at < e.offset + e.len {
+                        let n = ((e.offset + e.len - at) as usize).min(buf.len());
+                        imgcore::BlockSource::read_at(&mut src, at, &mut buf[..n])?;
+                        at += n as u64;
+                        done += n as u64;
+                        p(done, total);
+                    }
+                }
+                println!("\nall blocks decoded, MD5 matches ({} bytes)", total);
+            }
+            Ok(())
+        }
+        "import-mrimg" => {
+            if pos.len() != 2 {
+                return Err(USAGE.into());
+            }
+            let preset = wincore::jobs::Preset::parse(opt(rest, "--preset").unwrap_or("max"))
+                .ok_or("unknown preset (fast|balanced|max|ultra)")?;
+            let ui = CliUi::new();
+            wincore::jobs::import_mrimg(&PathBuf::from(pos[0]), &PathBuf::from(pos[1]), preset, !flag(rest, "--no-verify"), &ui)?;
             Ok(())
         }
         "wim-info" => {

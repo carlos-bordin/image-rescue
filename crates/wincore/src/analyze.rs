@@ -499,7 +499,7 @@ fn ntfs_extents(path: &str, part_len: u64, opts: &PlanOptions) -> io::Result<(Ve
 
 // ---------------------------------------------------------------- metadata
 
-fn jstr(s: &str) -> String {
+pub(crate) fn jstr(s: &str) -> String {
     let mut o = String::from("\"");
     for c in s.chars() {
         match c {

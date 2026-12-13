@@ -98,6 +98,25 @@ fn is_network(p: &Path) -> bool {
     root.as_bytes().get(1) == Some(&b':') && unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(wide(&root).as_ptr()) } == 4
 }
 
+/// File system of the volume holding `dir` ("NTFS", "FAT32", ...).
+fn fs_of(dir: &Path) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+    let mut root = [0u16; 512];
+    if unsafe { GetVolumePathNameW(wide(&dir.to_string_lossy()).as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
+        return None;
+    }
+    let mut fs = [0u16; 64];
+    let ok = unsafe {
+        GetVolumeInformationW(root.as_ptr(), std::ptr::null_mut(), 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), fs.as_mut_ptr(), fs.len() as u32)
+    };
+    (ok != 0).then(|| String::from_utf16_lossy(&fs[..fs.iter().position(|&c| c == 0).unwrap_or(0)]))
+}
+
+/// A virtual disk file larger than 4 GiB needs NTFS or ReFS.
+fn fs_ok(dir: &Path) -> bool {
+    fs_of(dir).is_some_and(|f| f.eq_ignore_ascii_case("NTFS") || f.eq_ignore_ascii_case("ReFS"))
+}
+
 fn free_bytes(dir: &Path) -> Option<u64> {
     let mut free = 0u64;
     let ok = unsafe {
@@ -128,6 +147,7 @@ pub fn pick_work_dir(image: &Path, disk: u32, need: u64) -> Option<PathBuf> {
     let ok = |p: &Path| {
         !is_network(p)
             && p.is_dir()
+            && fs_ok(p)
             && matches!(crate::target::disks_of_path(p), Ok(d) if !d.is_empty() && !d.contains(&disk))
             && free_bytes(p).is_some_and(|f| f >= need)
     };
@@ -161,6 +181,9 @@ pub fn prepare_shrink_restore(image: &Path, disk: u32, part: Option<u32>, work: 
             .max_by_key(|p| p.len)
             .ok_or("the image has no NTFS partition to shrink")?,
     };
+    if layout.scheme == imgcore::layout::Scheme::Mbr && layout.parts.iter().any(|q| matches!(q.type_raw[0], 0x05 | 0x0F | 0x85)) {
+        problems.push("the image's disk has an extended partition (logical drives); shrink on restore supports primary partitions only".into());
+    }
     if !ntfs(p.offset) {
         problems.push(format!("partition {} is not NTFS; only NTFS partitions can be shrunk", p.number));
     }
@@ -196,7 +219,15 @@ pub fn prepare_shrink_restore(image: &Path, disk: u32, part: Option<u32>, work: 
             fmt_bytes(margin)
         ));
     }
-    let work_need = all_data + all_data / 5 + (1 << 30);
+    // A dynamic VHDX keeps the blocks that moved files left behind: data past the new end
+    // is stored twice.
+    let cut_start = pa + new_len.min(p.len);
+    let moved: u64 = map
+        .iter()
+        .filter(|e| e.kind == ExtentKind::Data)
+        .map(|e| (e.offset + e.len).min(pb).saturating_sub(e.offset.max(cut_start)))
+        .sum();
+    let work_need = all_data + moved + all_data / 10 + (1 << 30);
     let work = match work {
         Some(w) => w.to_path_buf(),
         None => match pick_work_dir(image, disk, work_need) {
@@ -213,6 +244,11 @@ pub fn prepare_shrink_restore(image: &Path, disk: u32, part: Option<u32>, work: 
         problems.push("the work folder must be on a local disk (a virtual disk cannot be attached from a network folder)".into());
     } else if !work.is_dir() {
         problems.push(format!("work folder {} does not exist", work.display()));
+    } else if !fs_ok(work) {
+        problems.push(format!(
+            "the work folder is on a {} volume; the temporary virtual disk needs NTFS (files over 4 GiB)",
+            fs_of(work).unwrap_or_else(|| "unknown".into())
+        ));
     } else {
         match crate::target::disks_of_path(work) {
             Ok(d) if d.is_empty() => problems.push("the work folder must be on a local disk (a virtual disk cannot be attached from a network folder)".into()),

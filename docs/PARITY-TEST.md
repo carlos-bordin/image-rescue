@@ -34,7 +34,24 @@ that PC's network adapter: rebuild the stick ON that PC (item B), then try again
 - After a restore or clone, if the restored Windows lacks a working driver for this PC's
   storage controller, the result box says so and points to **New hardware...**.
 
-## E. Still pending from before
+## E. Restore onto a smaller disk (shrink on restore)
+
+Needs a spare disk SMALLER than the disk the image was made of, but larger than the data on it
+(e.g. image of a 1 TB disk with 200 GB used, restored onto a 500 GB SSD). Everything on the
+spare disk is erased.
+
+1. Rescue USB (or desktop) -> select the smaller disk -> **Restore image to disk...** -> choose
+   the `.cimg`. Instead of a refusal, the window "Restore onto a smaller disk" appears: it names
+   the partition to shrink, its data, the new size and the work folder for the temporary copy
+   (needs about the image's data size free on a local NTFS disk other than the target).
+2. Type the disk number, **Shrink and restore**. Steps: temporary copy, Windows shrinks the
+   partition (this can take long on a big disk), copy onto the target, read-back.
+3. Start the PC from that disk: Windows starts, files are there, `chkdsk C:` is clean.
+4. Report the time each step took and the final message.
+
+For a `.mrimg`, run **Import Macrium image...** first, then restore the `.cimg`.
+
+## F. Still pending from before
 
 - The fixed rescue USB writer (your SMI stick, kit 8165099 or newer) was never confirmed: write a
   stick once and report the result.

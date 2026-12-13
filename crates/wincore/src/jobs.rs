@@ -630,6 +630,12 @@ pub fn prepare_mrimg_restore(path: &Path, disk: u32, grow: Option<u32>, allow_ph
     .map_err(|e| format!("cannot check disk {disk}: {e}"))?;
     let compat = boot_compat(512, img.disk_size, &mut mr_reader(&mut src));
     drop(src);
+    let mut check = check;
+    if plan.is_none() && check.disk.size < img.disk_size {
+        check.refusals.push(
+            "this disk is smaller than the Macrium image's disk: convert it first with \"Import Macrium image...\", then restore the .cimg (that restore can shrink a partition to fit)".into(),
+        );
+    }
     Ok(MrRestorePrep { path: path.to_path_buf(), image: img, check, plan, grow, allow_physical, compat })
 }
 

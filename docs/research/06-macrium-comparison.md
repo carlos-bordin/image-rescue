@@ -21,7 +21,7 @@ so the owner decides.
 | Read back the disk after restore/clone | no | yes, byte compare, on by default | **better** |
 | Compression / size | own LZ codec; 20.86 GB on the owner's disk | zstd plus content-defined dedup; 13.52 GB on the same disk | **better** |
 | Restore onto a bigger disk | resize in the UI | `--grow`: moves later partitions, extends NTFS | have (one partition) |
-| Restore onto a smaller disk | shrinks NTFS | refused when the layout does not fit | missing (unlocked 2026-12-13) |
+| Restore onto a smaller disk | shrinks NTFS | shrinks the largest (or chosen) NTFS partition in a temporary VHDX, later partitions move left | DONE 2026-12-13 |
 | Disk-to-disk clone | yes | `clone`, VSS source, grow, read-back | have |
 | Delta restore / clone (write only changed blocks) | Rapid Delta (paid) | no | missing |
 | Differential / incremental images | differential Free, incremental paid | no | gated (DESIGN 7) |
@@ -53,6 +53,10 @@ so the owner decides.
    warnings**: a UEFI/BIOS mismatch with the PC running the restore, a 2023-signed boot manager
    when the target may not trust it, and a pointer to "Repair boot" / "New hardware".
 4. DONE 2026-12-13. **BIOS/MBR boot repair**: `bcdboot /f BIOS`, `bootsect /nt60`, active partition.
+4b. DONE 2026-12-13. **Shrink on restore** (`wincore::shrink`): restore into a temporary dynamic
+   VHDX in a local NTFS work folder, `diskpart shrink` there (Windows moves the files), clone onto
+   the target with the later partitions moved left, delete the VHDX. The target is not touched
+   until the shrink is verified. GUI offers it when the layout does not fit; CLI `--shrink`.
 5. **Delta restore**: read the target, write only the blocks that differ. This builds on the
    read-back path.
 

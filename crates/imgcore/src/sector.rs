@@ -229,3 +229,100 @@ impl<D: SectorDevice> BlockSink for CompareSink<D> {
         self.check_run()
     }
 }
+
+/// Delta write: before each write, reads the same range from the device and writes only the
+/// granules (64 KiB, or the rest of the range) that differ. The result on the device is the
+/// same as a plain write; unchanged areas are not rewritten (slow disks, SSD wear). A granule
+/// that cannot be read is written. With `enabled == false` every write passes straight on.
+pub struct DeltaDevice<D: SectorDevice> {
+    dev: D,
+    enabled: bool,
+    buf: AlignedBuf,
+    /// Bytes compared / bytes actually written (both 0 when disabled).
+    pub compared: u64,
+    pub written: u64,
+}
+
+pub const DELTA_GRANULE: usize = 64 << 10;
+
+impl<D: SectorDevice> DeltaDevice<D> {
+    pub fn new(dev: D, enabled: bool) -> DeltaDevice<D> {
+        DeltaDevice { dev, enabled, buf: AlignedBuf::new(0), compared: 0, written: 0 }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn inner(&self) -> &D {
+        &self.dev
+    }
+
+    pub fn into_inner(self) -> D {
+        self.dev
+    }
+
+    /// Reads `off..off+len` into `self.buf`; per granule on error. Returns, per granule,
+    /// whether it was read.
+    fn read_old(&mut self, off: u64, len: usize) -> Vec<bool> {
+        if self.buf.len < len {
+            self.buf = AlignedBuf::new(len);
+        }
+        let n = len.div_ceil(DELTA_GRANULE);
+        if self.dev.read_sectors(off, &mut self.buf.as_mut_slice()[..len]).is_ok() {
+            return vec![true; n];
+        }
+        (0..n)
+            .map(|g| {
+                let a = g * DELTA_GRANULE;
+                let b = (a + DELTA_GRANULE).min(len);
+                self.dev.read_sectors(off + a as u64, &mut self.buf.as_mut_slice()[a..b]).is_ok()
+            })
+            .collect()
+    }
+}
+
+impl<D: SectorDevice> SectorDevice for DeltaDevice<D> {
+    fn sector_size(&self) -> usize {
+        self.dev.sector_size()
+    }
+    fn size(&self) -> u64 {
+        self.dev.size()
+    }
+    fn read_sectors(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.dev.read_sectors(offset, buf)
+    }
+    fn write_sectors(&mut self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        if !self.enabled {
+            return self.dev.write_sectors(offset, buf);
+        }
+        let len = buf.len();
+        let ok = self.read_old(offset, len);
+        self.compared += len as u64;
+        // Runs of differing granules, each written with one call. Granule starts are
+        // multiples of 64 KiB from `buf`, so every slice keeps the buffer's alignment.
+        let mut run: Option<usize> = None;
+        for g in 0..=ok.len() {
+            let differs = g < ok.len() && {
+                let a = g * DELTA_GRANULE;
+                let b = (a + DELTA_GRANULE).min(len);
+                !ok[g] || self.buf.as_slice()[a..b] != buf[a..b]
+            };
+            match (differs, run) {
+                (true, None) => run = Some(g),
+                (false, Some(r)) => {
+                    let a = r * DELTA_GRANULE;
+                    let b = (g * DELTA_GRANULE).min(len);
+                    self.dev.write_sectors(offset + a as u64, &buf[a..b])?;
+                    self.written += (b - a) as u64;
+                    run = None;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.dev.flush()
+    }
+}

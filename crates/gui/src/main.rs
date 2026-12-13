@@ -1074,7 +1074,8 @@ fn main() {
 
 /// Result-box line for a restore/clone read-back.
 fn readback_line(r: &wincore::jobs::RestoreOutcome) -> String {
-    (match r.readback {
+    r.delta.map(|d| format!("\nOnly what differed was written ({}).", wincore::jobs::delta_result(d))).unwrap_or_default()
+        + &(match r.readback {
         Some(c) => format!("\nRead back from the disk and compared: {} identical.", fmt_bytes(c)),
         None => "\n(The disk was not read back.)".to_string(),
     })

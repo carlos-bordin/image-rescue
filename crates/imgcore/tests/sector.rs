@@ -291,3 +291,123 @@ fn readback_through_remap_compares_overrides_not_replaced_bytes() {
     }
     assert_eq!(c.compared(), size as u64);
 }
+
+/// StrictDev plus write accounting and an unreadable range.
+struct DeltaTestDev {
+    inner: StrictDev,
+    written: Vec<(u64, usize)>,
+    bad: Option<(u64, u64)>,
+}
+
+impl SectorDevice for DeltaTestDev {
+    fn sector_size(&self) -> usize {
+        self.inner.s
+    }
+    fn size(&self) -> u64 {
+        self.inner.data.len() as u64
+    }
+    fn read_sectors(&mut self, off: u64, buf: &mut [u8]) -> io::Result<()> {
+        if let Some((a, b)) = self.bad {
+            if off < b && off + buf.len() as u64 > a {
+                return Err(io::Error::other("bad sector"));
+            }
+        }
+        self.inner.read_sectors(off, buf)
+    }
+    fn write_sectors(&mut self, off: u64, buf: &[u8]) -> io::Result<()> {
+        self.written.push((off, buf.len()));
+        self.inner.write_sectors(off, buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Writes `new` over a device holding `old` through AlignedSink + DeltaDevice in uneven
+/// pieces; returns the device. The content must equal `new`.
+fn delta_run(old: Vec<u8>, new: &[u8], sector: usize, bad: Option<(u64, u64)>, seed: u64) -> DeltaDevice<DeltaTestDev> {
+    let dev = DeltaTestDev { inner: StrictDev::new(old, sector), written: Vec::new(), bad };
+    let mut sink = AlignedSink::new(DeltaDevice::new(dev, true), 1 << 20);
+    let mut rng = Rng(seed);
+    let mut off = 0usize;
+    while off < new.len() {
+        let k = (1 + rng.below(300_000) as usize).min(new.len() - off);
+        sink.write_at(off as u64, &new[off..off + k]).unwrap();
+        off += k;
+    }
+    sink.finish().unwrap();
+    let d = sink.into_device();
+    assert!(d.inner().inner.data == new, "content differs from a plain write");
+    d
+}
+
+#[test]
+fn delta_identical_writes_nothing() {
+    let data = Rng(5).bytes(4 << 20);
+    let d = delta_run(data.clone(), &data, 512, None, 1);
+    assert_eq!(d.written, 0);
+    assert_eq!(d.compared, 4 << 20);
+    assert!(d.inner().written.is_empty());
+}
+
+#[test]
+fn delta_writes_only_changed_granules() {
+    let old = Rng(6).bytes(4 << 20);
+    let mut new = old.clone();
+    // One byte in granule 3, a range across granules 20-21, the last byte.
+    new[3 * DELTA_GRANULE + 100] ^= 1;
+    for b in &mut new[21 * DELTA_GRANULE - 10..21 * DELTA_GRANULE + 10] {
+        *b ^= 0xFF;
+    }
+    let last = new.len() - 1;
+    new[last] ^= 1;
+    for sector in [512, 4096] {
+        let d = delta_run(old.clone(), &new, sector, None, 2);
+        // At most 4 granules per changed spot (a spot can straddle AlignedSink buffer
+        // boundaries, which split granules); far below the 64 granules of the disk.
+        assert!(d.written <= 8 * DELTA_GRANULE as u64, "wrote {} bytes", d.written);
+        assert!(d.written >= 3 * 512);
+        for (off, len) in &d.inner().written {
+            assert!(*len <= 2 * DELTA_GRANULE, "write of {len} at {off}");
+        }
+    }
+}
+
+#[test]
+fn delta_unreadable_range_is_written() {
+    let old = Rng(7).bytes(2 << 20);
+    let new = old.clone();
+    let bad = (5 * DELTA_GRANULE as u64 + 512, 5 * DELTA_GRANULE as u64 + 1024);
+    let d = delta_run(old, &new, 512, Some(bad), 3);
+    // Only the granule holding the bad sector is written (content was identical).
+    assert!(d.written > 0 && d.written <= 2 * DELTA_GRANULE as u64, "wrote {}", d.written);
+    assert!(d.inner().written.iter().all(|(o, l)| *o < bad.1 && o + *l as u64 > bad.0));
+}
+
+#[test]
+fn delta_disabled_passes_through() {
+    let old = Rng(8).bytes(1 << 20);
+    let dev = DeltaTestDev { inner: StrictDev::new(old.clone(), 512), written: Vec::new(), bad: None };
+    let mut sink = AlignedSink::new(DeltaDevice::new(dev, false), 1 << 20);
+    sink.write_at(0, &old).unwrap();
+    sink.finish().unwrap();
+    let d = sink.into_device();
+    assert_eq!(d.compared, 0);
+    assert_eq!(d.inner().written.iter().map(|w| w.1).sum::<usize>(), 1 << 20);
+}
+
+#[test]
+fn delta_random_partial_writes_match_plain() {
+    for seed in 300..320 {
+        let mut rng = Rng(seed);
+        let old = rng.bytes(1 << 20);
+        let mut new = old.clone();
+        for _ in 0..rng.below(20) {
+            let a = rng.below(new.len() as u64) as usize;
+            let k = (1 + rng.below(5000) as usize).min(new.len() - a);
+            let fresh = rng.bytes(k);
+            new[a..a + k].copy_from_slice(&fresh);
+        }
+        delta_run(old, &new, if seed % 2 == 0 { 512 } else { 4096 }, None, seed);
+    }
+}

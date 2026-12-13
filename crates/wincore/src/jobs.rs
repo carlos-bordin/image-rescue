@@ -10,7 +10,7 @@ use crate::target::{check_target, extend_partition, CheckOptions, DiskTarget, Ta
 use imgcore::format::{Extent, ExtentKind};
 use imgcore::layout::{guid_bytes, LayoutPlan, Region, RemapSink, SourceLayout};
 use imgcore::{
-    create_image, AlignedSink, BlockSink, BlockSource, CompareSink, Compression, CreateOptions, Image, RestoreOptions,
+    create_image, AlignedSink, BlockSink, DeltaDevice, BlockSource, CompareSink, Compression, CreateOptions, Image, RestoreOptions,
     VerifyLevel,
 };
 use std::io;
@@ -311,6 +311,8 @@ pub struct ClonePrep {
     pub allow_physical: bool,
     /// Rescue environment: boot mode of the image vs this PC.
     pub compat: Vec<String>,
+    /// Delta write: read the target first, write only what differs (see `delta_default`).
+    pub delta: bool,
 }
 
 impl ClonePrep {
@@ -335,6 +337,7 @@ impl ClonePrep {
                 s.partitions.len()
             ),
             &self.compat,
+            self.delta,
         )
     }
 }
@@ -379,7 +382,8 @@ pub fn prepare_clone(src: u32, dst: u32, grow: Option<u32>, allow_physical: bool
         raw.read_at(o, &mut b)?;
         Ok(b)
     });
-    Ok(ClonePrep { source, check, plan, grow, allow_physical, compat })
+    let delta = delta_default(&check.disk, plan.as_ref());
+    Ok(ClonePrep { source, check, plan, grow, allow_physical, compat, delta })
 }
 
 /// Clones a confirmed `prep`: re-checks right before writing, plans the source like a backup
@@ -419,9 +423,9 @@ pub fn clone_disk(prep: &ClonePrep, snapshot: bool, zero_unallocated: bool, read
     ui.message(&format!("writing to disk {n}..."));
     let t0 = std::time::Instant::now();
     // The read-back re-reads the source too, so it runs before the snapshot goes.
-    let r = stream_to_target(&fresh.check, a, &extents, &mut source, zero_unallocated, readback, ui);
+    let r = stream_to_target(&fresh.check, a, &extents, &mut source, zero_unallocated, readback, prep.delta, ui);
     drop(sp); // deletes the VSS snapshots
-    let (data, zeros, rb) = r.map_err(|e| format!("{e}. The target disk is now incomplete and must be cloned or restored again."))?;
+    let (data, zeros, rb, delta) = r.map_err(|e| format!("{e}. The target disk is now incomplete and must be cloned or restored again."))?;
     let seconds = t0.elapsed().as_secs_f64();
     ui.message(&format!("cloned {} data + {} zeros to disk {n} in {}", fmt_bytes(data), fmt_bytes(zeros), fmt_dur(seconds)));
     let compared = readback_verdict(rb, n, ui)?;
@@ -437,7 +441,7 @@ pub fn clone_disk(prep: &ClonePrep, snapshot: bool, zero_unallocated: bool, read
         ui.progress(Stage::Grow, 1, 1);
         grow_line = Some(line);
     }
-    Ok(RestoreOutcome { data_bytes: data, zero_bytes: zeros, seconds, grow: grow_line, readback: compared, boot: post_boot_check(n, ui) })
+    Ok(RestoreOutcome { data_bytes: data, zero_bytes: zeros, seconds, grow: grow_line, readback: compared, boot: post_boot_check(n, ui), delta })
 }
 
 /// Feeds `extents` read from `source` into `sink` (then `finish`): Data copied, Zero as zeros,
@@ -518,26 +522,32 @@ fn stream_to_target(
     source: &mut dyn BlockSource,
     zero_unallocated: bool,
     readback: bool,
+    delta: bool,
     ui: &dyn JobUi,
-) -> JobResult<(u64, u64, ReadBack)> {
+) -> JobResult<(u64, u64, ReadBack, Option<(u64, u64)>)> {
     let total: u64 = extents.iter().filter(|e| e.kind != ExtentKind::Unallocated || zero_unallocated).map(|e| e.len).sum();
     let mut dev = DiskTarget::open(check).map_err(s)?;
     if readback {
         dev.defer_layout_update();
     }
-    let mut aligned = AlignedSink::new(dev, 8 << 20);
+    let mut aligned = AlignedSink::new(DeltaDevice::new(dev, delta), 8 << 20);
     let (data, zeros) = {
         let mut cancel = CancelSink { inner: &mut aligned, ui };
         let mut sink = RemapSink::new(&mut cancel, plan);
         feed_extents(extents, source, zero_unallocated, &mut sink, Stage::Restore, total, ui)
             .map_err(|e| if ui.cancelled() { CANCELLED.to_string() } else { e.to_string() })?
     };
+    let dd = aligned.into_device();
+    let ds = delta_stats(&dd);
+    if let Some(d) = ds {
+        ui.message(&delta_result(d));
+    }
     if !readback {
-        aligned.into_device().close();
-        return Ok((data, zeros, None));
+        dd.into_inner().close();
+        return Ok((data, zeros, None, ds));
     }
     ui.message("reading every written byte back from the disk and comparing...");
-    let mut cmp = CompareSink::new(aligned.into_device(), 8 << 20);
+    let mut cmp = CompareSink::new(dd.into_inner(), 8 << 20);
     let r = {
         let mut cancel = CancelSink { inner: &mut cmp, ui };
         let mut sink = RemapSink::readback(&mut cancel, plan);
@@ -545,7 +555,7 @@ fn stream_to_target(
     };
     let rb = r.map(|_| cmp.compared()).map_err(|e| readback_error(e, ui));
     cmp.into_device().close();
-    Ok((data, zeros, Some(rb)))
+    Ok((data, zeros, Some(rb), ds))
 }
 
 // ---------------------------------------------------------------- Macrium image straight to a disk
@@ -560,6 +570,8 @@ pub struct MrRestorePrep {
     pub allow_physical: bool,
     /// Rescue environment: boot mode of the image vs this PC.
     pub compat: Vec<String>,
+    /// Delta write: read the target first, write only what differs (see `delta_default`).
+    pub delta: bool,
 }
 
 impl MrRestorePrep {
@@ -581,6 +593,7 @@ impl MrRestorePrep {
                 fmt_bytes(i.stored_bytes())
             ),
             &self.compat,
+            self.delta,
         )
     }
 }
@@ -636,7 +649,8 @@ pub fn prepare_mrimg_restore(path: &Path, disk: u32, grow: Option<u32>, allow_ph
             "this disk is smaller than the Macrium image's disk: convert it first with \"Import Macrium image...\", then restore the .cimg (that restore can shrink a partition to fit)".into(),
         );
     }
-    Ok(MrRestorePrep { path: path.to_path_buf(), image: img, check, plan, grow, allow_physical, compat })
+    let delta = delta_default(&check.disk, plan.as_ref());
+    Ok(MrRestorePrep { path: path.to_path_buf(), image: img, check, plan, grow, allow_physical, compat, delta })
 }
 
 /// Decodes every stored block of a Macrium image and checks its MD5 (nothing is written).
@@ -693,7 +707,7 @@ pub fn restore_mrimg(prep: &MrRestorePrep, verify_first: bool, zero_unallocated:
     let mut source = CancelSource { inner: fresh.image.source().map_err(s)?, cancel: ui.cancel_flag() };
     ui.message(&format!("writing to disk {n}..."));
     let t0 = std::time::Instant::now();
-    let (data, zeros, rb) = match stream_to_target(&fresh.check, a, &extents, &mut source, zero_unallocated, readback, ui) {
+    let (data, zeros, rb, delta) = match stream_to_target(&fresh.check, a, &extents, &mut source, zero_unallocated, readback, prep.delta, ui) {
         Ok(r) => r,
         Err(e) => {
             log.line(&format!("FAILED: {e} (the target disk is now inconsistent)"));
@@ -703,6 +717,9 @@ pub fn restore_mrimg(prep: &MrRestorePrep, verify_first: bool, zero_unallocated:
     let seconds = t0.elapsed().as_secs_f64();
     let msg = format!("restored {} data + {} zeros to disk {n} in {}", fmt_bytes(data), fmt_bytes(zeros), fmt_dur(seconds));
     log.line(&format!("OK: {msg}"));
+    if let Some(d) = delta {
+        log.line(&delta_result(d));
+    }
     ui.message(&msg);
     let compared = readback_verdict(rb, n, ui).inspect_err(|e| log.line(&format!("FAILED: {e}")))?;
     if let Some(c) = compared {
@@ -721,7 +738,7 @@ pub fn restore_mrimg(prep: &MrRestorePrep, verify_first: bool, zero_unallocated:
         ui.progress(Stage::Grow, 1, 1);
         grow_line = Some(line);
     }
-    Ok(RestoreOutcome { data_bytes: data, zero_bytes: zeros, seconds, grow: grow_line, readback: compared, boot: post_boot_check(n, ui) })
+    Ok(RestoreOutcome { data_bytes: data, zero_bytes: zeros, seconds, grow: grow_line, readback: compared, boot: post_boot_check(n, ui), delta })
 }
 
 // ---------------------------------------------------------------- browse / export to VHDX
@@ -801,6 +818,8 @@ pub struct RestorePrep {
     pub allow_physical: bool,
     /// Rescue environment: boot mode of the image vs this PC.
     pub compat: Vec<String>,
+    /// Delta write: read the target first, write only what differs (see `delta_default`).
+    pub delta: bool,
 }
 
 impl RestorePrep {
@@ -821,6 +840,7 @@ impl RestorePrep {
                 self.image.header.sector_size
             ),
             &self.compat,
+            self.delta,
         )
     }
 }
@@ -845,7 +865,28 @@ fn boot_compat(sector: u64, disk_size: u64, read: &mut dyn FnMut(u64, usize) -> 
     }]
 }
 
-fn target_summary(check: &TargetCheck, plan: Option<&LayoutPlan>, source_line: String, compat: &[String]) -> Vec<String> {
+/// Delta write pays off when the target already holds (an older state of) the same disk: its
+/// partition table equals the one being written. On any other disk nearly everything differs
+/// and reading first would only add time.
+pub fn delta_default(disk: &DiskInfo, plan: Option<&LayoutPlan>) -> bool {
+    let Some(p) = plan else { return false };
+    let mut now: Vec<(u64, u64)> = disk.partitions.iter().map(|q| (q.offset, q.len)).collect();
+    let mut then: Vec<(u64, u64)> = p.target_parts.iter().map(|t| (t.1, t.2)).collect();
+    now.sort_unstable();
+    then.sort_unstable();
+    !now.is_empty() && now == then
+}
+
+fn delta_line(delta: bool, same_layout: bool) -> String {
+    match (delta, same_layout) {
+        (true, true) => "Delta: the disk already has this partition layout, so it is read first and only the parts that differ are written".into(),
+        (true, false) => "Delta: on (chosen): the disk is read first and only the parts that differ are written".into(),
+        (false, true) => "Delta: off (chosen): every block is written".into(),
+        (false, false) => "Delta: off (every block is written)".into(),
+    }
+}
+
+fn target_summary(check: &TargetCheck, plan: Option<&LayoutPlan>, source_line: String, compat: &[String], delta: bool) -> Vec<String> {
     let d = &check.disk;
     let mut v = vec![format!(
         "Target: disk {} - {} {} [{}], serial '{}', {} ({} B sectors), currently {}",
@@ -874,6 +915,9 @@ fn target_summary(check: &TargetCheck, plan: Option<&LayoutPlan>, source_line: S
         }
     }
     v.extend(compat.iter().cloned());
+    if check.refusals.is_empty() {
+        v.push(delta_line(delta, delta_default(&check.disk, plan)));
+    }
     for r in &check.refusals {
         v.push(format!("REFUSED: {r}"));
     }
@@ -894,11 +938,16 @@ fn plan_layout(
     grow: Option<u32>,
 ) -> JobResult<LayoutPlan> {
     if target_size == disk_size && grow.is_none() {
+        // Exact copy; the partitions are listed when the table can be read (any layout,
+        // even one the planner would not move, is copied as it is).
+        let target_parts = SourceLayout::parse(sector as u64, disk_size, &mut |o, l| read(o, l))
+            .map(|l| l.parts.iter().map(|p| (p.number, p.offset, p.len)).collect())
+            .unwrap_or_default();
         return Ok(LayoutPlan {
             target_size,
             regions: vec![Region { src: 0, len: target_size, dst: 0 }],
             overrides: Vec::new(),
-            target_parts: Vec::new(),
+            target_parts,
             notes: vec!["same size as the source disk: exact copy".into()],
         });
     }
@@ -980,7 +1029,8 @@ pub fn prepare_restore(image: &Path, disk: u32, grow: Option<u32>, allow_physica
     )
     .map_err(|e| format!("cannot check disk {disk}: {e}"))?;
     let compat = boot_compat(img.header.sector_size as u64, img.header.disk_size, &mut |o, l| img.read_disk_range(o, l));
-    Ok(RestorePrep { image_path: image.to_path_buf(), image: img, check, plan, grow, allow_physical, compat })
+    let delta = delta_default(&check.disk, plan.as_ref());
+    Ok(RestorePrep { image_path: image.to_path_buf(), image: img, check, plan, grow, allow_physical, compat, delta })
 }
 
 struct CancelSink<'a> {
@@ -1023,6 +1073,22 @@ pub struct RestoreOutcome {
     pub readback: Option<u64>,
     /// Rescue environment: reasons the restored Windows may not start on this PC.
     pub boot: Vec<String>,
+    /// Delta write: (bytes compared, bytes actually written); None = every block written.
+    pub delta: Option<(u64, u64)>,
+}
+
+/// Result line for a delta write.
+pub fn delta_result(d: (u64, u64)) -> String {
+    format!(
+        "delta: {} compared, {} differed and was written, {} already identical on the disk",
+        fmt_bytes(d.0),
+        fmt_bytes(d.1),
+        fmt_bytes(d.0.saturating_sub(d.1))
+    )
+}
+
+fn delta_stats<D: imgcore::SectorDevice>(d: &DeltaDevice<D>) -> Option<(u64, u64)> {
+    d.enabled().then_some((d.compared, d.written))
 }
 
 /// Restores a confirmed `prep`. Re-checks and re-plans right before writing and refuses if
@@ -1057,12 +1123,13 @@ fn restore_impl(prep: &RestorePrep, verify_first: bool, zero_unallocated: bool, 
     let t0 = std::time::Instant::now();
     ui.message(&format!("writing to disk {n}..."));
     let ropts = RestoreOptions { zero_unallocated, target_is_zeroed };
-    let r = (|| -> JobResult<(imgcore::RestoreReport, ReadBack)> {
+    let r = (|| -> JobResult<(imgcore::RestoreReport, ReadBack, Option<(u64, u64)>)> {
         let mut dev = DiskTarget::open(&fresh.check).map_err(s)?;
         if readback {
             dev.defer_layout_update();
         }
-        let mut aligned = AlignedSink::new(dev, 8 << 20);
+        // A freshly created virtual disk holds only zeros: nothing to compare there.
+        let mut aligned = AlignedSink::new(DeltaDevice::new(dev, prep.delta && !target_is_zeroed), 8 << 20);
         let r = {
             let mut cancel = CancelSink { inner: &mut aligned, ui };
             let mut sink = RemapSink::new(&mut cancel, a);
@@ -1071,14 +1138,19 @@ fn restore_impl(prep: &RestorePrep, verify_first: bool, zero_unallocated: bool, 
                 .restore(&mut sink, &ropts, &mut |dn, t| ui.progress(Stage::Restore, dn, t))
                 .map_err(|e| if ui.cancelled() { CANCELLED.to_string() } else { e.to_string() })?
         };
+        let dd = aligned.into_device();
+        let ds = delta_stats(&dd);
+        if let Some(d) = ds {
+            ui.message(&delta_result(d));
+        }
         if !readback {
-            aligned.into_device().close();
-            return Ok((r, None));
+            dd.into_inner().close();
+            return Ok((r, None, ds));
         }
         // Same restore again, compared against the disk instead of written, before Windows
         // re-reads the new layout (nothing can mount or change the new volumes meanwhile).
         ui.message("reading every written byte back from the disk and comparing...");
-        let mut cmp = CompareSink::new(aligned.into_device(), 8 << 20);
+        let mut cmp = CompareSink::new(dd.into_inner(), 8 << 20);
         let v = {
             let mut cancel = CancelSink { inner: &mut cmp, ui };
             let mut sink = RemapSink::readback(&mut cancel, a);
@@ -1086,9 +1158,9 @@ fn restore_impl(prep: &RestorePrep, verify_first: bool, zero_unallocated: bool, 
         };
         let rb = v.map(|_| cmp.compared()).map_err(|e| readback_error(io::Error::other(e.to_string()), ui));
         cmp.into_device().close();
-        Ok((r, Some(rb)))
+        Ok((r, Some(rb), ds))
     })();
-    let (r, rb) = match r {
+    let (r, rb, delta) = match r {
         Ok(r) => r,
         Err(e) => {
             log.line(&format!("FAILED: {e} (the target disk is now inconsistent)"));
@@ -1103,6 +1175,9 @@ fn restore_impl(prep: &RestorePrep, verify_first: bool, zero_unallocated: bool, 
         fmt_dur(seconds)
     );
     log.line(&format!("OK: {msg}"));
+    if let Some(d) = delta {
+        log.line(&delta_result(d));
+    }
     ui.message(&msg);
     let compared = readback_verdict(rb, n, ui).inspect_err(|e| log.line(&format!("FAILED: {e}")))?;
     if let Some(c) = compared {
@@ -1121,7 +1196,7 @@ fn restore_impl(prep: &RestorePrep, verify_first: bool, zero_unallocated: bool, 
         ui.progress(Stage::Grow, 1, 1);
         grow_line = Some(line);
     }
-    Ok(RestoreOutcome { data_bytes: r.data_bytes, zero_bytes: r.zero_bytes, seconds, grow: grow_line, readback: compared, boot: post_boot_check(n, ui) })
+    Ok(RestoreOutcome { data_bytes: r.data_bytes, zero_bytes: r.zero_bytes, seconds, grow: grow_line, readback: compared, boot: post_boot_check(n, ui), delta })
 }
 
 /// `<image>.restore.log`, appended. Logging failures never stop a restore.

@@ -37,6 +37,8 @@ USAGE:
   cimg usb-write --build <disk#> [--bootex] [--drivers <folder>] [--no-pc-drivers] [--yes] [--no-data] [--allow-physical]   (same, but builds the rescue media from the Windows ADK first, no ISO)
   cimg restore-disk <image.cimg|.mrimg> <disk#> [--yes] [--grow PART#] [--allow-physical] [--no-readback]   (reads the disk back and compares unless --no-readback)
                                         [--zero-unallocated] [--skip-verify]
+                                        [--delta|--no-delta]   (delta: read the disk first, write only what differs;
+                                        on by default when the disk already has the image's partition layout; also for clone)
                                         [--shrink <PART#|auto> [--work <folder>]]   (disk smaller than the image's layout: the NTFS
                                         partition is shrunk by Windows in a temporary virtual disk, then copied over)
 
@@ -294,7 +296,8 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             let go = flag(rest, "--yes");
             if img_path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mrimg")) {
                 // Macrium image straight onto the disk (no .cimg in between).
-                let prep = wincore::jobs::prepare_mrimg_restore(&img_path, n, grow_opt(rest)?, flag(rest, "--allow-physical"))?;
+                let mut prep = wincore::jobs::prepare_mrimg_restore(&img_path, n, grow_opt(rest)?, flag(rest, "--allow-physical"))?;
+                prep.delta = delta_opt(rest, prep.delta);
                 for l in prep.summary() {
                     if l.starts_with("REFUSED") {
                         eprintln!("{l}");
@@ -339,7 +342,8 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             if go && !flag(rest, "--skip-verify") {
                 wincore::jobs::verify(&img_path, &ui)?;
             }
-            let prep = wincore::jobs::prepare_restore(&img_path, n, grow_opt(rest)?, flag(rest, "--allow-physical"))?;
+            let mut prep = wincore::jobs::prepare_restore(&img_path, n, grow_opt(rest)?, flag(rest, "--allow-physical"))?;
+            prep.delta = delta_opt(rest, prep.delta);
             for l in prep.summary() {
                 if l.starts_with("REFUSED") {
                     eprintln!("{l}");
@@ -495,7 +499,8 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             let src: u32 = pos[0].parse().map_err(|_| "source disk number expected")?;
             let dst: u32 = pos[1].parse().map_err(|_| "target disk number expected")?;
-            let prep = wincore::jobs::prepare_clone(src, dst, grow_opt(rest)?, flag(rest, "--allow-physical"))?;
+            let mut prep = wincore::jobs::prepare_clone(src, dst, grow_opt(rest)?, flag(rest, "--allow-physical"))?;
+            prep.delta = delta_opt(rest, prep.delta);
             for l in prep.summary() {
                 if l.starts_with("REFUSED") {
                     eprintln!("{l}");
@@ -760,6 +765,16 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Layout plan for restoring `img` onto `target_size` bytes (identity when the size matches).
+/// `--delta` forces delta write on, `--no-delta` off; else the job's choice (on when the
+/// target already has the same partition layout).
+fn delta_opt(rest: &[String], default: bool) -> bool {
+    if flag(rest, "--no-delta") {
+        false
+    } else {
+        flag(rest, "--delta") || default
+    }
+}
+
 fn grow_opt(rest: &[String]) -> Result<Option<u32>, Box<dyn std::error::Error>> {
     match opt(rest, "--grow") {
         Some(v) => Ok(Some(v.parse().map_err(|_| "--grow wants a partition number")?)),

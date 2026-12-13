@@ -178,6 +178,116 @@ fn restore_through_aligned_sink_matches_file_sink() {
     for (s, buf) in [(512usize, 1 << 20), (4096, 8192)] {
         let mut sink = AlignedSink::new(StrictDev::new(vec![0; size], s), buf);
         img.restore(&mut sink, &RestoreOptions::default(), &mut |_, _| {}).unwrap();
-        assert!(sink.into_device().data == expect, "sector {s}: differs from FileSink restore");
+        let mut dev = sink.into_device();
+        assert!(dev.data == expect, "sector {s}: differs from FileSink restore");
+        // Read-back: replaying the restore into a CompareSink must find every written byte
+        // (each target byte is written once, so the replay matches) ...
+        let mut c = CompareSink::new(dev, buf);
+        img.restore(&mut c, &RestoreOptions::default(), &mut |_, _| {}).unwrap();
+        let written = (size - 512_000) as u64; // Data + Zero extents; Unallocated is skipped
+        assert_eq!(c.compared(), written, "sector {s}: read-back did not cover every written byte");
+        // ... and a damaged byte inside a deduplicated chunk.
+        dev = c.into_device();
+        dev.data[3_600_000] ^= 1;
+        let mut c = CompareSink::new(dev, buf);
+        let e = img.restore(&mut c, &RestoreOptions::default(), &mut |_, _| {}).expect_err("damage must be found");
+        assert!(e.to_string().contains("offset 3600000:"), "sector {s}: {e}");
     }
+}
+
+/// Disjoint random pieces covering `[0, size)`, in random order (like restore placements).
+fn pieces(rng: &mut Rng, size: usize, max: usize) -> Vec<(u64, Vec<u8>)> {
+    let mut v = Vec::new();
+    let mut at = 0;
+    while at < size {
+        let len = (1 + rng.below(max as u64) as usize).min(size - at);
+        v.push((at as u64, rng.bytes(len)));
+        at += len;
+    }
+    for i in (1..v.len()).rev() {
+        let j = rng.below(i as u64 + 1) as usize;
+        if rng.below(3) == 0 {
+            v.swap(i, j);
+        }
+    }
+    v
+}
+
+#[test]
+fn compare_sink_accepts_written_data_and_finds_a_flipped_byte() {
+    for (seed, s) in [(1u64, 512usize), (2, 4096), (3, 512)] {
+        let mut rng = Rng(seed * 7919);
+        let size = 256 * 1024;
+        let ps = pieces(&mut rng, size, 5000);
+        let mut w = AlignedSink::new(StrictDev::new(rng.bytes(size), s), 16 * 1024);
+        for (o, d) in &ps {
+            w.write_at(*o, d).unwrap();
+        }
+        w.finish().unwrap();
+        let mut dev = w.into_device();
+
+        let mut c = CompareSink::new(dev, 16 * 1024);
+        for (o, d) in ps.iter().rev() {
+            c.write_at(*o, d).unwrap();
+        }
+        c.finish().unwrap();
+        assert_eq!(c.compared(), size as u64);
+        dev = c.into_device();
+
+        let bad = rng.below(size as u64) as usize;
+        dev.data[bad] ^= 0x40;
+        let mut c = CompareSink::new(dev, 16 * 1024);
+        let mut r = Ok(());
+        for (o, d) in &ps {
+            r = c.write_at(*o, d);
+            if r.is_err() {
+                break;
+            }
+        }
+        let r = r.and_then(|_| c.finish());
+        let e = r.expect_err("a flipped byte must be found").to_string();
+        assert!(e.contains(&format!("offset {bad}:")), "seed {seed}: {e}");
+    }
+}
+
+#[test]
+fn readback_through_remap_compares_overrides_not_replaced_bytes() {
+    use imgcore::layout::{LayoutPlan, Region, RemapSink};
+    let mut rng = Rng(42);
+    let size = 64 * 1024;
+    let plan = LayoutPlan {
+        target_size: size as u64,
+        regions: vec![Region { src: 0, len: size as u64, dst: 0 }],
+        overrides: vec![(0, vec![0xAA; 512]), (8192, vec![0x55; 1024])],
+        target_parts: Vec::new(),
+        notes: Vec::new(),
+    };
+    let ps = pieces(&mut rng, size, 3000);
+    let mut a = AlignedSink::new(StrictDev::new(vec![0; size], 512), 4096);
+    {
+        let mut w = RemapSink::new(&mut a, &plan);
+        for (o, d) in &ps {
+            w.write_at(*o, d).unwrap();
+        }
+        w.finish().unwrap();
+    }
+    let dev = a.into_device();
+    assert_eq!(dev.data[0], 0xAA);
+    // Plain remap replays the replaced source bytes too: must mismatch at the override.
+    let mut c = CompareSink::new(dev, 4096);
+    let plain = {
+        let mut w = RemapSink::new(&mut c, &plan);
+        ps.iter().try_for_each(|(o, d)| w.write_at(*o, d)).and_then(|_| w.finish())
+    };
+    assert!(plain.is_err());
+    let dev = c.into_device();
+    let mut c = CompareSink::new(dev, 4096);
+    {
+        let mut w = RemapSink::readback(&mut c, &plan);
+        for (o, d) in &ps {
+            w.write_at(*o, d).unwrap();
+        }
+        w.finish().unwrap();
+    }
+    assert_eq!(c.compared(), size as u64);
 }

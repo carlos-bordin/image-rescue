@@ -148,3 +148,84 @@ impl<D: SectorDevice> BlockSink for AlignedSink<D> {
         self.dev.flush()
     }
 }
+
+/// Read-back check: a `BlockSink` that, instead of writing, reads the same bytes from the
+/// device and compares them. Feeding it the exact write stream of a restore (same remap)
+/// proves the disk holds what was written. Contiguous writes are combined into runs of up to
+/// `buf_bytes`; every device read is sector-aligned in offset, length and memory. The first
+/// difference is an error naming the disk offset. `finish` does not flush the device.
+pub struct CompareSink<D: SectorDevice> {
+    dev: D,
+    want: Vec<u8>,
+    buf: AlignedBuf,
+    start: u64,
+    cap: usize,
+    s: u64,
+    compared: u64,
+}
+
+impl<D: SectorDevice> CompareSink<D> {
+    pub fn new(dev: D, buf_bytes: usize) -> CompareSink<D> {
+        let s = dev.sector_size();
+        assert!(s > 0 && s.is_power_of_two() && s <= 4096, "unsupported sector size {s}");
+        let cap = buf_bytes.max(s).div_ceil(s) * s;
+        CompareSink { dev, want: Vec::with_capacity(cap), buf: AlignedBuf::new(cap + 2 * s), start: 0, cap, s: s as u64, compared: 0 }
+    }
+
+    /// Bytes compared so far (all equal, or `write_at`/`finish` would have failed).
+    pub fn compared(&self) -> u64 {
+        self.compared
+    }
+
+    pub fn into_device(self) -> D {
+        self.dev
+    }
+
+    fn check_run(&mut self) -> io::Result<()> {
+        if self.want.is_empty() {
+            return Ok(());
+        }
+        let a = self.start / self.s * self.s;
+        let end = self.start + self.want.len() as u64;
+        let b = end.div_ceil(self.s) * self.s;
+        let n = (b - a) as usize;
+        self.dev.read_sectors(a, &mut self.buf.as_mut_slice()[..n])?;
+        let skip = (self.start - a) as usize;
+        let got = &self.buf.as_slice()[skip..skip + self.want.len()];
+        if got != self.want.as_slice() {
+            let i = got.iter().zip(&self.want).position(|(x, y)| x != y).unwrap_or(0);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("read-back mismatch at disk offset {}: the disk does not hold what was written", self.start + i as u64),
+            ));
+        }
+        self.compared += self.want.len() as u64;
+        self.want.clear();
+        Ok(())
+    }
+}
+
+impl<D: SectorDevice> BlockSink for CompareSink<D> {
+    fn write_at(&mut self, mut off: u64, mut data: &[u8]) -> io::Result<()> {
+        let end = off.checked_add(data.len() as u64);
+        if end.is_none_or(|e| e > self.dev.size()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "read-back past end of target"));
+        }
+        while !data.is_empty() {
+            let contiguous = !self.want.is_empty() && off == self.start + self.want.len() as u64;
+            if !contiguous || self.want.len() == self.cap {
+                self.check_run()?;
+                self.start = off;
+            }
+            let k = (self.cap - self.want.len()).min(data.len());
+            self.want.extend_from_slice(&data[..k]);
+            off += k as u64;
+            data = &data[k..];
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        self.check_run()
+    }
+}

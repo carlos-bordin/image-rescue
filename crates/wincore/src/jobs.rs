@@ -10,7 +10,7 @@ use crate::target::{check_target, extend_partition, CheckOptions, DiskTarget, Ta
 use imgcore::format::{Extent, ExtentKind};
 use imgcore::layout::{guid_bytes, LayoutPlan, Region, RemapSink, SourceLayout};
 use imgcore::{
-    create_image, AlignedSink, BlockSink, BlockSource, Compression, CreateOptions, Image, RestoreOptions,
+    create_image, AlignedSink, BlockSink, BlockSource, CompareSink, Compression, CreateOptions, Image, RestoreOptions,
     VerifyLevel,
 };
 use std::io;
@@ -377,7 +377,7 @@ pub fn prepare_clone(src: u32, dst: u32, grow: Option<u32>, allow_physical: bool
 /// Clones a confirmed `prep`: re-checks right before writing, plans the source like a backup
 /// (VSS snapshot of NTFS volumes when `snapshot`, used clusters only) and streams it through
 /// the layout remap onto the target. No image file is involved.
-pub fn clone_disk(prep: &ClonePrep, snapshot: bool, zero_unallocated: bool, ui: &dyn JobUi) -> JobResult<RestoreOutcome> {
+pub fn clone_disk(prep: &ClonePrep, snapshot: bool, zero_unallocated: bool, readback: bool, ui: &dyn JobUi) -> JobResult<RestoreOutcome> {
     if prep.refused() {
         return Err("the clone was refused; nothing was written".into());
     }
@@ -410,11 +410,13 @@ pub fn clone_disk(prep: &ClonePrep, snapshot: bool, zero_unallocated: bool, ui: 
     let n = d.number;
     ui.message(&format!("writing to disk {n}..."));
     let t0 = std::time::Instant::now();
-    let r = stream_to_target(&fresh.check, a, &extents, &mut source, zero_unallocated, ui);
+    // The read-back re-reads the source too, so it runs before the snapshot goes.
+    let r = stream_to_target(&fresh.check, a, &extents, &mut source, zero_unallocated, readback, ui);
     drop(sp); // deletes the VSS snapshots
-    let (data, zeros) = r.map_err(|e| format!("{e}. The target disk is now incomplete and must be cloned or restored again."))?;
+    let (data, zeros, rb) = r.map_err(|e| format!("{e}. The target disk is now incomplete and must be cloned or restored again."))?;
     let seconds = t0.elapsed().as_secs_f64();
     ui.message(&format!("cloned {} data + {} zeros to disk {n} in {}", fmt_bytes(data), fmt_bytes(zeros), fmt_dur(seconds)));
+    let compared = readback_verdict(rb, n, ui)?;
     let mut grow_line = None;
     if let Some(g) = prep.grow {
         ui.progress(Stage::Grow, 0, 1);
@@ -427,57 +429,115 @@ pub fn clone_disk(prep: &ClonePrep, snapshot: bool, zero_unallocated: bool, ui: 
         ui.progress(Stage::Grow, 1, 1);
         grow_line = Some(line);
     }
-    Ok(RestoreOutcome { data_bytes: data, zero_bytes: zeros, seconds, grow: grow_line })
+    Ok(RestoreOutcome { data_bytes: data, zero_bytes: zeros, seconds, grow: grow_line, readback: compared })
 }
 
-/// Opens the checked target (lock + dismount + identity check) and writes `extents` read from
-/// `source` through the layout remap `plan`. Data extents are copied, Zero extents written as
-/// zeros, Unallocated ones skipped unless `zero_unallocated`. Returns (data, zero) bytes.
+/// Feeds `extents` read from `source` into `sink` (then `finish`): Data copied, Zero as zeros,
+/// Unallocated skipped unless `zero_unallocated`. Returns (data, zero) bytes.
+fn feed_extents(
+    extents: &[Extent],
+    source: &mut dyn BlockSource,
+    zero_unallocated: bool,
+    sink: &mut dyn BlockSink,
+    stage: Stage,
+    total: u64,
+    ui: &dyn JobUi,
+) -> Result<(u64, u64), io::Error> {
+    let (mut data, mut zeros) = (0u64, 0u64);
+    let mut buf = vec![0u8; 4 << 20];
+    for e in extents {
+        let read = match e.kind {
+            ExtentKind::Data => true,
+            ExtentKind::Zero => false,
+            ExtentKind::Unallocated if zero_unallocated => false,
+            ExtentKind::Unallocated => continue,
+        };
+        if !read {
+            buf.fill(0);
+        }
+        let mut at = e.offset;
+        while at < e.offset + e.len {
+            let k = ((e.offset + e.len - at) as usize).min(buf.len());
+            if read {
+                source.read_at(at, &mut buf[..k])?;
+                data += k as u64;
+            } else {
+                zeros += k as u64;
+            }
+            sink.write_at(at, &buf[..k])?;
+            at += k as u64;
+            ui.progress(stage, data + zeros, total);
+        }
+    }
+    sink.finish()?;
+    Ok((data, zeros))
+}
+
+/// Outcome of a read-back pass: `None` = not asked for, `Ok(bytes compared)`, `Err(reason)`.
+type ReadBack = Option<Result<u64, String>>;
+
+fn readback_error(e: io::Error, ui: &dyn JobUi) -> String {
+    if ui.cancelled() {
+        "the read-back check was cancelled: the disk was written completely, but not checked".into()
+    } else {
+        e.to_string()
+    }
+}
+
+/// Turns a read-back outcome into the job result: a difference fails the job (grow skipped).
+fn readback_verdict(rb: ReadBack, n: u32, ui: &dyn JobUi) -> JobResult<Option<u64>> {
+    match rb {
+        None => Ok(None),
+        Some(Ok(c)) => {
+            ui.message(&format!("read back {} from disk {n}: identical to what was written", fmt_bytes(c)));
+            Ok(Some(c))
+        }
+        Some(Err(e)) if ui.cancelled() => Err(e),
+        Some(Err(e)) => Err(format!(
+            "READ-BACK FAILED: {e}. Disk {n} does not hold what was written to it: the disk, its cable or USB adapter may be faulty. Do not use it; write it again or use another disk."
+        )),
+    }
+}
+
+/// Opens the checked target (lock + dismount + identity check), writes `extents` read from
+/// `source` through the layout remap `plan` and, if `readback`, reads every written byte back
+/// from the disk and compares, before Windows re-reads the new layout (nothing can mount or
+/// change the new volumes in between). Returns (data, zero bytes, read-back outcome).
 fn stream_to_target(
     check: &TargetCheck,
     plan: &LayoutPlan,
     extents: &[Extent],
     source: &mut dyn BlockSource,
     zero_unallocated: bool,
+    readback: bool,
     ui: &dyn JobUi,
-) -> JobResult<(u64, u64)> {
+) -> JobResult<(u64, u64, ReadBack)> {
     let total: u64 = extents.iter().filter(|e| e.kind != ExtentKind::Unallocated || zero_unallocated).map(|e| e.len).sum();
-    let dev = DiskTarget::open(check).map_err(s)?;
+    let mut dev = DiskTarget::open(check).map_err(s)?;
+    if readback {
+        dev.defer_layout_update();
+    }
     let mut aligned = AlignedSink::new(dev, 8 << 20);
-    let (mut data, mut zeros) = (0u64, 0u64);
-    {
+    let (data, zeros) = {
         let mut cancel = CancelSink { inner: &mut aligned, ui };
         let mut sink = RemapSink::new(&mut cancel, plan);
-        let mut buf = vec![0u8; 4 << 20];
-        let err = |e: io::Error| if ui.cancelled() { CANCELLED.to_string() } else { e.to_string() };
-        for e in extents {
-            let read = match e.kind {
-                ExtentKind::Data => true,
-                ExtentKind::Zero => false,
-                ExtentKind::Unallocated if zero_unallocated => false,
-                ExtentKind::Unallocated => continue,
-            };
-            if !read {
-                buf.fill(0);
-            }
-            let mut at = e.offset;
-            while at < e.offset + e.len {
-                let k = ((e.offset + e.len - at) as usize).min(buf.len());
-                if read {
-                    source.read_at(at, &mut buf[..k]).map_err(err)?;
-                    data += k as u64;
-                } else {
-                    zeros += k as u64;
-                }
-                sink.write_at(at, &buf[..k]).map_err(err)?;
-                at += k as u64;
-                ui.progress(Stage::Restore, data + zeros, total);
-            }
-        }
-        sink.finish().map_err(err)?;
+        feed_extents(extents, source, zero_unallocated, &mut sink, Stage::Restore, total, ui)
+            .map_err(|e| if ui.cancelled() { CANCELLED.to_string() } else { e.to_string() })?
+    };
+    if !readback {
+        aligned.into_device().close();
+        return Ok((data, zeros, None));
     }
-    aligned.into_device().close();
-    Ok((data, zeros))
+    ui.message("reading every written byte back from the disk and comparing...");
+    let mut cmp = CompareSink::new(aligned.into_device(), 8 << 20);
+    let r = {
+        let mut cancel = CancelSink { inner: &mut cmp, ui };
+        let mut sink = RemapSink::readback(&mut cancel, plan);
+        feed_extents(extents, source, zero_unallocated, &mut sink, Stage::Verify, total, ui)
+    };
+    let rb = r.map(|_| cmp.compared()).map_err(|e| readback_error(e, ui));
+    cmp.into_device().close();
+    Ok((data, zeros, Some(rb)))
 }
 
 // ---------------------------------------------------------------- Macrium image straight to a disk
@@ -589,7 +649,7 @@ pub fn verify_mrimg(img: &imgcore::mrimg::MrImage, ui: &dyn JobUi) -> JobResult<
 /// Restores a confirmed Macrium image straight onto the target: optional full check first,
 /// fresh re-check and re-plan (must equal what was confirmed), then the image's blocks are
 /// decoded (MD5-checked) and streamed through the layout remap. Grow afterwards if asked.
-pub fn restore_mrimg(prep: &MrRestorePrep, verify_first: bool, zero_unallocated: bool, ui: &dyn JobUi) -> JobResult<RestoreOutcome> {
+pub fn restore_mrimg(prep: &MrRestorePrep, verify_first: bool, zero_unallocated: bool, readback: bool, ui: &dyn JobUi) -> JobResult<RestoreOutcome> {
     if prep.refused() {
         return Err("the target was refused; nothing was written".into());
     }
@@ -608,14 +668,14 @@ pub fn restore_mrimg(prep: &MrRestorePrep, verify_first: bool, zero_unallocated:
     let n = d.number;
     let mut log = Log::open(&prep.path);
     log.line(&format!(
-        "restore (Macrium) {} -> disk {} ({} {} serial '{}', {} B, bus {}), grow {:?}, verify {}, zero-unallocated {}",
-        prep.path.display(), n, d.vendor, d.model, d.serial, d.size, d.bus_name(), prep.grow, verify_first, zero_unallocated
+        "restore (Macrium) {} -> disk {} ({} {} serial '{}', {} B, bus {}), grow {:?}, verify {}, zero-unallocated {}, read-back {}",
+        prep.path.display(), n, d.vendor, d.model, d.serial, d.size, d.bus_name(), prep.grow, verify_first, zero_unallocated, readback
     ));
     let extents = fresh.image.extents();
     let mut source = CancelSource { inner: fresh.image.source().map_err(s)?, cancel: ui.cancel_flag() };
     ui.message(&format!("writing to disk {n}..."));
     let t0 = std::time::Instant::now();
-    let (data, zeros) = match stream_to_target(&fresh.check, a, &extents, &mut source, zero_unallocated, ui) {
+    let (data, zeros, rb) = match stream_to_target(&fresh.check, a, &extents, &mut source, zero_unallocated, readback, ui) {
         Ok(r) => r,
         Err(e) => {
             log.line(&format!("FAILED: {e} (the target disk is now inconsistent)"));
@@ -626,6 +686,10 @@ pub fn restore_mrimg(prep: &MrRestorePrep, verify_first: bool, zero_unallocated:
     let msg = format!("restored {} data + {} zeros to disk {n} in {}", fmt_bytes(data), fmt_bytes(zeros), fmt_dur(seconds));
     log.line(&format!("OK: {msg}"));
     ui.message(&msg);
+    let compared = readback_verdict(rb, n, ui).inspect_err(|e| log.line(&format!("FAILED: {e}")))?;
+    if let Some(c) = compared {
+        log.line(&format!("read-back OK: {c} bytes identical"));
+    }
     let mut grow_line = None;
     if let Some(g) = prep.grow {
         ui.progress(Stage::Grow, 0, 1);
@@ -639,7 +703,7 @@ pub fn restore_mrimg(prep: &MrRestorePrep, verify_first: bool, zero_unallocated:
         ui.progress(Stage::Grow, 1, 1);
         grow_line = Some(line);
     }
-    Ok(RestoreOutcome { data_bytes: data, zero_bytes: zeros, seconds, grow: grow_line })
+    Ok(RestoreOutcome { data_bytes: data, zero_bytes: zeros, seconds, grow: grow_line, readback: compared })
 }
 
 // ---------------------------------------------------------------- browse / export to VHDX
@@ -674,7 +738,7 @@ pub fn export_vhdx(image: &Path, out: &Path, browse: bool, ui: &dyn JobUi) -> Jo
         return Err(cleanup(format!("the new virtual disk was refused: {}", prep.check.refusals.join("; "))));
     }
     // The VHDX was created above and reads as zeros: Zero extents need not be written.
-    let outcome = restore_impl(&prep, true, false, true, ui).map_err(&cleanup)?;
+    let outcome = restore_impl(&prep, true, false, true, false, ui).map_err(&cleanup)?;
     crate::vhd::detach(out).map_err(|e| format!("restored, but could not detach {}: {e}", out.display()))?;
     let mut letters = Vec::new();
     let mut disk = disk;
@@ -895,15 +959,17 @@ pub struct RestoreOutcome {
     pub seconds: f64,
     /// Result line of the grow step, if one was requested.
     pub grow: Option<String>,
+    /// Bytes read back from the disk and found identical (None = no read-back).
+    pub readback: Option<u64>,
 }
 
 /// Restores a confirmed `prep`. Re-checks and re-plans right before writing and refuses if
 /// anything differs from what was confirmed.
-pub fn restore_to_disk(prep: &RestorePrep, verify_first: bool, zero_unallocated: bool, ui: &dyn JobUi) -> JobResult<RestoreOutcome> {
-    restore_impl(prep, verify_first, zero_unallocated, false, ui)
+pub fn restore_to_disk(prep: &RestorePrep, verify_first: bool, zero_unallocated: bool, readback: bool, ui: &dyn JobUi) -> JobResult<RestoreOutcome> {
+    restore_impl(prep, verify_first, zero_unallocated, false, readback, ui)
 }
 
-fn restore_impl(prep: &RestorePrep, verify_first: bool, zero_unallocated: bool, target_is_zeroed: bool, ui: &dyn JobUi) -> JobResult<RestoreOutcome> {
+fn restore_impl(prep: &RestorePrep, verify_first: bool, zero_unallocated: bool, target_is_zeroed: bool, readback: bool, ui: &dyn JobUi) -> JobResult<RestoreOutcome> {
     if prep.refused() {
         return Err("the target was refused; nothing was written".into());
     }
@@ -923,26 +989,44 @@ fn restore_impl(prep: &RestorePrep, verify_first: bool, zero_unallocated: bool, 
     let n = d.number;
     let mut log = Log::open(&prep.image_path);
     log.line(&format!(
-        "restore {} -> disk {} ({} {} serial '{}', {} B, bus {}), grow {:?}, verify {}, zero-unallocated {}",
-        prep.image_path.display(), n, d.vendor, d.model, d.serial, d.size, d.bus_name(), prep.grow, verify_first, zero_unallocated
+        "restore {} -> disk {} ({} {} serial '{}', {} B, bus {}), grow {:?}, verify {}, zero-unallocated {}, read-back {}",
+        prep.image_path.display(), n, d.vendor, d.model, d.serial, d.size, d.bus_name(), prep.grow, verify_first, zero_unallocated, readback
     ));
     let t0 = std::time::Instant::now();
     ui.message(&format!("writing to disk {n}..."));
-    let r = (|| -> JobResult<imgcore::RestoreReport> {
-        let dev = DiskTarget::open(&fresh.check).map_err(s)?;
+    let ropts = RestoreOptions { zero_unallocated, target_is_zeroed };
+    let r = (|| -> JobResult<(imgcore::RestoreReport, ReadBack)> {
+        let mut dev = DiskTarget::open(&fresh.check).map_err(s)?;
+        if readback {
+            dev.defer_layout_update();
+        }
         let mut aligned = AlignedSink::new(dev, 8 << 20);
         let r = {
             let mut cancel = CancelSink { inner: &mut aligned, ui };
             let mut sink = RemapSink::new(&mut cancel, a);
             fresh
                 .image
-                .restore(&mut sink, &RestoreOptions { zero_unallocated, target_is_zeroed }, &mut |dn, t| ui.progress(Stage::Restore, dn, t))
+                .restore(&mut sink, &ropts, &mut |dn, t| ui.progress(Stage::Restore, dn, t))
                 .map_err(|e| if ui.cancelled() { CANCELLED.to_string() } else { e.to_string() })?
         };
-        aligned.into_device().close();
-        Ok(r)
+        if !readback {
+            aligned.into_device().close();
+            return Ok((r, None));
+        }
+        // Same restore again, compared against the disk instead of written, before Windows
+        // re-reads the new layout (nothing can mount or change the new volumes meanwhile).
+        ui.message("reading every written byte back from the disk and comparing...");
+        let mut cmp = CompareSink::new(aligned.into_device(), 8 << 20);
+        let v = {
+            let mut cancel = CancelSink { inner: &mut cmp, ui };
+            let mut sink = RemapSink::readback(&mut cancel, a);
+            fresh.image.restore(&mut sink, &ropts, &mut |dn, t| ui.progress(Stage::Verify, dn, t))
+        };
+        let rb = v.map(|_| cmp.compared()).map_err(|e| readback_error(io::Error::other(e.to_string()), ui));
+        cmp.into_device().close();
+        Ok((r, Some(rb)))
     })();
-    let r = match r {
+    let (r, rb) = match r {
         Ok(r) => r,
         Err(e) => {
             log.line(&format!("FAILED: {e} (the target disk is now inconsistent)"));
@@ -958,6 +1042,10 @@ fn restore_impl(prep: &RestorePrep, verify_first: bool, zero_unallocated: bool, 
     );
     log.line(&format!("OK: {msg}"));
     ui.message(&msg);
+    let compared = readback_verdict(rb, n, ui).inspect_err(|e| log.line(&format!("FAILED: {e}")))?;
+    if let Some(c) = compared {
+        log.line(&format!("read-back OK: {c} bytes identical"));
+    }
     let mut grow_line = None;
     if let Some(g) = prep.grow {
         ui.progress(Stage::Grow, 0, 1);
@@ -971,7 +1059,7 @@ fn restore_impl(prep: &RestorePrep, verify_first: bool, zero_unallocated: bool, 
         ui.progress(Stage::Grow, 1, 1);
         grow_line = Some(line);
     }
-    Ok(RestoreOutcome { data_bytes: r.data_bytes, zero_bytes: r.zero_bytes, seconds, grow: grow_line })
+    Ok(RestoreOutcome { data_bytes: r.data_bytes, zero_bytes: r.zero_bytes, seconds, grow: grow_line, readback: compared })
 }
 
 /// `<image>.restore.log`, appended. Logging failures never stop a restore.

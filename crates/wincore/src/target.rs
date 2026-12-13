@@ -189,17 +189,24 @@ pub struct DiskTarget {
     size: u64,
     sector: usize,
     flushed: bool,
+    /// `flush` makes the data durable but leaves the layout re-read (which lets Windows see
+    /// and mount the new volumes) to `close`, so a read-back can run while nothing else can
+    /// touch the disk.
+    defer_update: bool,
 }
 
 impl Drop for DiskTarget {
     /// On an aborted restore, still flush and re-read the layout before the locks go,
-    /// so half-written old volumes do not remount on the stale layout.
+    /// so half-written old volumes do not remount on the stale layout. A deferred layout
+    /// re-read also happens here, before the locks go.
     fn drop(&mut self) {
         if let Some(h) = self.dev.take() {
             if !self.flushed {
                 unsafe { FlushFileBuffers(h.0) };
                 let _ = ioctl(&h, IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut []);
                 eprintln!("warning: restore did not finish; the target disk is now inconsistent");
+            } else if self.defer_update {
+                let _ = ioctl(&h, IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut []);
             }
         }
         self.locks.clear();
@@ -255,7 +262,14 @@ impl DiskTarget {
             size: check.disk.size,
             sector: check.disk.sector_size as usize,
             flushed: false,
+            defer_update: false,
         })
+    }
+
+    /// From now on `flush` only makes the data durable; Windows re-reads the new layout in
+    /// `close` (still before the volume locks go). For a read-back between the two.
+    pub fn defer_layout_update(&mut self) {
+        self.defer_update = true;
     }
 
     /// Closes the disk handle, then releases the volume locks (after `flush`).
@@ -411,13 +425,16 @@ impl SectorDevice for DiskTarget {
         }
         Ok(())
     }
-    /// Flush, then make Windows re-read the (new) partition table while volumes stay locked.
+    /// Flush, then make Windows re-read the (new) partition table while volumes stay locked
+    /// (deferred to `close` after `defer_layout_update`).
     fn flush(&mut self) -> io::Result<()> {
         let h = self.h()?;
         if unsafe { FlushFileBuffers(h.0) } == 0 {
             return Err(last_error());
         }
-        ioctl(h, IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut [])?;
+        if !self.defer_update {
+            ioctl(h, IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut [])?;
+        }
         self.flushed = true;
         Ok(())
     }

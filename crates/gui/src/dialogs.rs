@@ -189,12 +189,14 @@ struct ConfirmRestore {
     target: HWND,
     parts: Vec<(u32, u64, u64, bool)>,
     prep: Option<Prep>,
-    result: Option<(Prep, bool)>,
+    result: Option<(Prep, bool, bool)>,
     intro: HWND,
     summary: HWND,
     grow_label: HWND,
     grow: HWND,
     verify: HWND,
+    /// Read the disk back and compare after writing.
+    readback: HWND,
     /// Physical target (rescue environment only): the disk number must be typed to enable OK.
     need_typed: bool,
     typed_label: HWND,
@@ -315,6 +317,7 @@ impl Dialog for ConfirmRestore {
         } else {
             checkbox(h, "Check the whole image before writing (recommended)", 0, true)
         };
+        self.readback = checkbox(h, "Read the disk back afterwards and compare (recommended)", 0, true);
         self.typed_label = label(h, "");
         self.typed = edit(h, "", ID_TYPED, false);
         self.warn = label(h, "");
@@ -333,14 +336,15 @@ impl Dialog for ConfirmRestore {
             top += px(34.0);
         }
         let bottom = h - m - px(30.0);
-        let sum_bottom = bottom - px(120.0);
+        let sum_bottom = bottom - px(146.0);
         place(self.summary, m, top, w - 2 * m, sum_bottom - top);
         place(self.grow_label, m, sum_bottom + px(8.0), w - 2 * m, px(20.0));
         place(self.grow, m, sum_bottom + px(28.0), px(420.0), px(200.0));
         place(self.verify, m, sum_bottom + px(60.0), (w - 2 * m) / 2, px(22.0));
         place(self.typed_label, w / 2, sum_bottom + px(62.0), w / 2 - m - px(90.0), px(22.0));
         place(self.typed, w - m - px(80.0), sum_bottom + px(58.0), px(80.0), px(24.0));
-        place(self.warn, m, sum_bottom + px(88.0), w - 2 * m, px(22.0));
+        place(self.readback, m, sum_bottom + px(86.0), (w - 2 * m) / 2, px(22.0));
+        place(self.warn, m, sum_bottom + px(114.0), w - 2 * m, px(22.0));
         place(self.cancel, w - m - px(100.0), bottom, px(100.0), px(30.0));
         place(self.ok, w - m - px(100.0) - px(8.0) - px(260.0), bottom, px(260.0), px(30.0));
     }
@@ -368,7 +372,7 @@ impl Dialog for ConfirmRestore {
                 }
                 if let Some(p) = self.prep.take() {
                     if !p.refused() {
-                        self.result = Some((p, checked(self.verify)));
+                        self.result = Some((p, checked(self.verify), checked(self.readback)));
                         return true;
                     }
                     self.prep = Some(p);
@@ -385,7 +389,7 @@ impl Dialog for ConfirmRestore {
     }
 }
 
-fn run_confirm(owner: HWND, title: &str, src: Src, disk: u32, targets: Vec<(u32, String)>, parts: Vec<(u32, u64, u64, bool)>) -> Option<(Prep, bool)> {
+fn run_confirm(owner: HWND, title: &str, src: Src, disk: u32, targets: Vec<(u32, String)>, parts: Vec<(u32, u64, u64, bool)>) -> Option<(Prep, bool, bool)> {
     let n = null_hwnd();
     let d = ConfirmRestore {
         src,
@@ -400,6 +404,7 @@ fn run_confirm(owner: HWND, title: &str, src: Src, disk: u32, targets: Vec<(u32,
         grow_label: n,
         grow: n,
         verify: n,
+        readback: n,
         need_typed: false,
         typed_label: n,
         typed: n,
@@ -407,13 +412,13 @@ fn run_confirm(owner: HWND, title: &str, src: Src, disk: u32, targets: Vec<(u32,
         ok: n,
         cancel: n,
     };
-    let any = run_modal(owner, title, 900.0, 640.0, Box::new(d));
+    let any = run_modal(owner, title, 900.0, 670.0, Box::new(d));
     any.downcast::<ConfirmRestore>().ok().and_then(|c| c.result)
 }
 
 /// Shows the restore summary for `image` -> disk `disk`. Returns the confirmed plan and
 /// whether to verify first, or None if the user cancelled / the target was refused.
-pub fn confirm_restore(owner: HWND, image: &Path, disk: u32) -> Option<(RestorePrep, bool)> {
+pub fn confirm_restore(owner: HWND, image: &Path, disk: u32) -> Option<(RestorePrep, bool, bool)> {
     let parts = match imgcore::Image::open(image).map_err(|e| e.to_string()).and_then(|i| wincore::jobs::image_partitions(&i)) {
         Ok(p) => p,
         Err(e) => {
@@ -422,14 +427,14 @@ pub fn confirm_restore(owner: HWND, image: &Path, disk: u32) -> Option<(RestoreP
         }
     };
     match run_confirm(owner, "Confirm restore", Src::Image(image.to_path_buf()), disk, Vec::new(), parts)? {
-        (Prep::Restore(p), v) => Some((p, v)),
+        (Prep::Restore(p), v, r) => Some((p, v, r)),
         _ => None,
     }
 }
 
 /// Shows the clone summary for disk `source` onto a target chosen in the dialog (`targets`,
 /// first entry preselected). Returns the confirmed plan and whether to use a VSS snapshot.
-pub fn confirm_clone(owner: HWND, source: u32, targets: Vec<(u32, String)>) -> Option<(ClonePrep, bool)> {
+pub fn confirm_clone(owner: HWND, source: u32, targets: Vec<(u32, String)>) -> Option<(ClonePrep, bool, bool)> {
     let parts = match wincore::jobs::disk_partitions(source) {
         Ok(p) => p,
         Err(e) => {
@@ -443,7 +448,7 @@ pub fn confirm_clone(owner: HWND, source: u32, targets: Vec<(u32, String)>) -> O
     let mut list = vec![(NO_TARGET, "Choose the target disk...".to_string())];
     list.extend(targets);
     match run_confirm(owner, "Confirm clone", Src::Disk(source), NO_TARGET, list, parts)? {
-        (Prep::Clone(p), v) => Some((p, v)),
+        (Prep::Clone(p), v, r) => Some((p, v, r)),
         _ => None,
     }
 }
@@ -1197,7 +1202,7 @@ pub fn rescue_usb(owner: HWND, iso: Option<PathBuf>, targets: Vec<(u32, String)>
 }
 
 /// Restore summary for a Macrium `.mrimg` -> disk `disk` (written directly, no conversion).
-pub fn confirm_mrimg_restore(owner: HWND, image: &Path, disk: u32) -> Option<(wincore::jobs::MrRestorePrep, bool)> {
+pub fn confirm_mrimg_restore(owner: HWND, image: &Path, disk: u32) -> Option<(wincore::jobs::MrRestorePrep, bool, bool)> {
     let parts = match wincore::jobs::mrimg_partitions(image) {
         Ok(p) => p,
         Err(e) => {
@@ -1206,7 +1211,7 @@ pub fn confirm_mrimg_restore(owner: HWND, image: &Path, disk: u32) -> Option<(wi
         }
     };
     match run_confirm(owner, "Confirm restore", Src::Mrimg(image.to_path_buf()), disk, Vec::new(), parts)? {
-        (Prep::MrRestore(p), v) => Some((p, v)),
+        (Prep::MrRestore(p), v, r) => Some((p, v, r)),
         _ => None,
     }
 }

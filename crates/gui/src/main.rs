@@ -437,7 +437,7 @@ fn act_clone(hwnd: HWND) {
         info(hwnd, "There is no other disk to clone onto. Attach the target disk (or create a test virtual disk) first.");
         return;
     }
-    let Some((prep, snapshot)) = dialogs::confirm_clone(hwnd, src.number, targets.into_iter().map(|t| (t.0, t.1)).collect()) else {
+    let Some((prep, snapshot, readback)) = dialogs::confirm_clone(hwnd, src.number, targets.into_iter().map(|t| (t.0, t.1)).collect()) else {
         log_line("clone cancelled at the confirmation screen; nothing was written");
         return;
     };
@@ -446,12 +446,13 @@ fn act_clone(hwnd: HWND) {
         JobKind::Clone,
         &format!("Clone disk {s} to disk {n}"),
         Box::new(move |ui| {
-            let r = wincore::jobs::clone_disk(&prep, snapshot, false, ui)?;
+            let r = wincore::jobs::clone_disk(&prep, snapshot, false, readback, ui)?;
             let mut m = format!(
                 "Clone finished: {} copied from disk {s} to disk {n} in {}.",
                 fmt_bytes(r.data_bytes + r.zero_bytes),
                 fmt_dur(r.seconds)
             );
+            m.push_str(&readback_line(&r));
             if let Some(g) = r.grow {
                 m.push_str(&format!("\nGrow: {g}"));
             }
@@ -567,7 +568,7 @@ fn act_restore(hwnd: HWND) {
     let Some(img) = file_dialog(hwnd, false, "Choose the image to restore", RESTORE_FILTER, "cimg", "") else { return };
     if img.extension().is_some_and(|e| e.eq_ignore_ascii_case("mrimg")) {
         // Macrium image: written straight onto the disk, no conversion to .cimg.
-        let Some((prep, verify_first)) = dialogs::confirm_mrimg_restore(hwnd, &img, d.number) else {
+        let Some((prep, verify_first, readback)) = dialogs::confirm_mrimg_restore(hwnd, &img, d.number) else {
             log_line("restore cancelled at the confirmation screen; nothing was written");
             return;
         };
@@ -576,8 +577,9 @@ fn act_restore(hwnd: HWND) {
             JobKind::Restore,
             &format!("Restore Macrium image {} to disk {n}", img.display()),
             Box::new(move |ui| {
-                let r = wincore::jobs::restore_mrimg(&prep, verify_first, false, ui)?;
+                let r = wincore::jobs::restore_mrimg(&prep, verify_first, false, readback, ui)?;
                 let mut s = format!("Restore finished: {} written to disk {n} in {}.", fmt_bytes(r.data_bytes + r.zero_bytes), fmt_dur(r.seconds));
+                s.push_str(&readback_line(&r));
                 if let Some(g) = r.grow {
                     s.push_str(&format!("\nGrow: {g}"));
                 }
@@ -586,7 +588,7 @@ fn act_restore(hwnd: HWND) {
         );
         return;
     }
-    let Some((prep, verify_first)) = dialogs::confirm_restore(hwnd, &img, d.number) else {
+    let Some((prep, verify_first, readback)) = dialogs::confirm_restore(hwnd, &img, d.number) else {
         log_line("restore cancelled at the confirmation screen; nothing was written");
         return;
     };
@@ -595,15 +597,16 @@ fn act_restore(hwnd: HWND) {
         JobKind::Restore,
         &format!("Restore {} to disk {n}", img.display()),
         Box::new(move |ui| {
-            let r = wincore::jobs::restore_to_disk(&prep, verify_first, false, ui)?;
+            let r = wincore::jobs::restore_to_disk(&prep, verify_first, false, readback, ui)?;
             let mut s = format!(
                 "Restore finished: {} written to disk {n} in {}.",
                 fmt_bytes(r.data_bytes + r.zero_bytes),
                 fmt_dur(r.seconds)
             );
-            if let Some(g) = r.grow {
+            if let Some(g) = &r.grow {
                 s.push_str(&format!("\nGrow: {g}"));
             }
+            s.push_str(&readback_line(&r));
             s.push_str(&format!("\nA log was written to {}.restore.log", prep.image_path.display()));
             Ok(s)
         }),
@@ -989,4 +992,12 @@ fn main() {
         }
     }
     let _ = PathBuf::new();
+}
+
+/// Result-box line for a restore/clone read-back.
+fn readback_line(r: &wincore::jobs::RestoreOutcome) -> String {
+    match r.readback {
+        Some(c) => format!("\nRead back from the disk and compared: {} identical.", fmt_bytes(c)),
+        None => "\n(The disk was not read back.)".into(),
+    }
 }

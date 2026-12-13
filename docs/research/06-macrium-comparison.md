@@ -58,7 +58,7 @@ runtime UI pass (that still needs the VM, DESIGN 9b).
 
 - Import from competitors (done: `.mrimg`; next candidates: plain VHD/VHDX as a source image,
   Clonezilla partclone images if ever needed).
-- Verification that proves the restore, not only the file: after a restore, compare the target
+- DONE 2026-12-13 (read-back after restore/clone, HANDOVER 4l). Verification that proves the restore, not only the file: after a restore, compare the target
   against the image hashes (read back the written extents) - Macrium does not.
 - Pre-restore compatibility check (DESIGN 5/6: Secure Boot db vs boot manager signer, Windows
    build vs CPU/TPM) - Macrium does not warn.

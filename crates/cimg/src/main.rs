@@ -20,7 +20,7 @@ USAGE:
   cimg vhd-create <path.vhdx> <bytes> [--sector 512|4096]   (test target, attached)
   cimg vhd-detach <path.vhdx>
   cimg rescue-iso <out.iso> [--bootex] [--drivers <folder>]   (WinPE rescue ISO; needs the ADK)
-  cimg clone <src#> <dst#> [--yes] [--grow PART#] [--no-vss] [--allow-physical] [--zero-unallocated]   (disk to disk, no image file; dry run without --yes)
+  cimg clone <src#> <dst#> [--yes] [--grow PART#] [--no-vss] [--allow-physical] [--zero-unallocated] [--no-readback]   (disk to disk, no image file; dry run without --yes)
   cimg export-vhdx <image.cimg> <out.vhdx> [--browse]   (restore into a new VHDX; --browse attaches it read-only)
   cimg mrimg-info <file.mrimg> [--verify]   (Macrium Reflect image: layout; --verify decodes + MD5-checks every block)
   cimg import-mrimg <in.mrimg> <out.cimg> [--preset ..] [--no-verify]
@@ -28,7 +28,7 @@ USAGE:
   cimg wim-apply <file.wim|.esd> <index> <disk#> [--yes] [--allow-physical]   (erase disk, UEFI/GPT, apply, bcdboot; dry run without --yes)
   cimg boot-repair <disk#> [--yes] [--allow-physical]   (rebuild UEFI boot files with bcdboot; dry run without --yes)
   cimg usb-write <rescue.iso> <disk#> [--yes] [--no-data] [--allow-physical]   (rescue USB stick without Rufus: MBR, FAT32 boot + NTFS Images partition; dry run without --yes)
-  cimg restore-disk <image.cimg|.mrimg> <disk#> [--yes] [--grow PART#] [--allow-physical]
+  cimg restore-disk <image.cimg|.mrimg> <disk#> [--yes] [--grow PART#] [--allow-physical] [--no-readback]   (reads the disk back and compares unless --no-readback)
                                         [--zero-unallocated] [--skip-verify]
 
 Sources and targets are plain files for now (raw disk support comes with the
@@ -300,7 +300,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     println!("EVERYTHING ON DISK {n} WILL BE OVERWRITTEN. Re-run with --yes to restore.");
                     return Ok(());
                 }
-                wincore::jobs::restore_mrimg(&prep, !flag(rest, "--skip-verify"), flag(rest, "--zero-unallocated"), &ui)?;
+                wincore::jobs::restore_mrimg(&prep, !flag(rest, "--skip-verify"), flag(rest, "--zero-unallocated"), !flag(rest, "--no-readback"), &ui)?;
                 return Ok(());
             }
             // Verify first so check -> lock -> write happen back to back (disk numbers get reused).
@@ -322,7 +322,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 println!("EVERYTHING ON DISK {n} WILL BE OVERWRITTEN. Re-run with --yes to restore.");
                 return Ok(());
             }
-            wincore::jobs::restore_to_disk(&prep, false, flag(rest, "--zero-unallocated"), &ui)?;
+            wincore::jobs::restore_to_disk(&prep, false, flag(rest, "--zero-unallocated"), !flag(rest, "--no-readback"), &ui)?;
             Ok(())
         }
         "disks" => {
@@ -479,7 +479,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             let ui = CliUi::new();
-            wincore::jobs::clone_disk(&prep, !flag(rest, "--no-vss") && !wincore::pe::is_winpe(), flag(rest, "--zero-unallocated"), &ui)?;
+            wincore::jobs::clone_disk(&prep, !flag(rest, "--no-vss") && !wincore::pe::is_winpe(), flag(rest, "--zero-unallocated"), !flag(rest, "--no-readback"), &ui)?;
             Ok(())
         }
         "export-vhdx" => {

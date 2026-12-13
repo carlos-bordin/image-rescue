@@ -402,24 +402,65 @@ pub struct RemapSink<'a> {
     inner: &'a mut dyn crate::reader::BlockSink,
     regions: Vec<Region>,
     overrides: Vec<(u64, Vec<u8>)>,
+    /// Read-back mode: target bytes later replaced by an override are not passed on (the
+    /// disk holds the override there, which `finish` passes on and so gets compared).
+    mask_overrides: bool,
 }
 
 impl<'a> RemapSink<'a> {
     pub fn new(inner: &'a mut dyn crate::reader::BlockSink, plan: &LayoutPlan) -> RemapSink<'a> {
         let mut regions = plan.regions.clone();
         regions.sort_by_key(|r| r.src);
-        RemapSink { inner, regions, overrides: plan.overrides.clone() }
+        RemapSink { inner, regions, overrides: plan.overrides.clone(), mask_overrides: false }
+    }
+
+    /// Same mapping for a read-back pass (`inner` compares instead of writing): every target
+    /// byte is passed on exactly once, with its final content.
+    pub fn readback(inner: &'a mut dyn crate::reader::BlockSink, plan: &LayoutPlan) -> RemapSink<'a> {
+        let mut r = RemapSink::new(inner, plan);
+        r.mask_overrides = true;
+        r
+    }
+
+    /// Passes `data` at target offset `dst` on, minus the override ranges in read-back mode.
+    fn emit(&mut self, dst: u64, data: &[u8]) -> std::io::Result<()> {
+        if !self.mask_overrides {
+            return self.inner.write_at(dst, data);
+        }
+        let mut cuts: Vec<(u64, u64)> = self
+            .overrides
+            .iter()
+            .map(|(o, b)| (*o, *o + b.len() as u64))
+            .filter(|(a, b)| *a < dst + data.len() as u64 && *b > dst)
+            .collect();
+        cuts.sort_unstable();
+        let mut at = dst;
+        let end = dst + data.len() as u64;
+        for (a, b) in cuts {
+            if a > at {
+                self.inner.write_at(at, &data[(at - dst) as usize..(a.min(end) - dst) as usize])?;
+            }
+            at = at.max(b);
+            if at >= end {
+                return Ok(());
+            }
+        }
+        if at < end {
+            self.inner.write_at(at, &data[(at - dst) as usize..])?;
+        }
+        Ok(())
     }
 }
 
 impl crate::reader::BlockSink for RemapSink<'_> {
     fn write_at(&mut self, offset: u64, data: &[u8]) -> std::io::Result<()> {
         let end = offset + data.len() as u64;
-        for r in &self.regions {
+        for i in 0..self.regions.len() {
+            let r = self.regions[i];
             let (s, e) = (offset.max(r.src), end.min(r.src + r.len));
             if s < e {
                 let piece = &data[(s - offset) as usize..(e - offset) as usize];
-                self.inner.write_at(r.dst + (s - r.src), piece)?;
+                self.emit(r.dst + (s - r.src), piece)?;
             }
         }
         Ok(())

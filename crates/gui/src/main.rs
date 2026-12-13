@@ -997,7 +997,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
+/// A panic ends the program (panic = "abort"); in the rescue environment that also restarts the
+/// PC. Keep the reason: a file in %TEMP% and the log folder, and a message box before the end.
+fn crash_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let msg = format!("Image Rescue stopped because of a program error:\n{info}\n\nPlease report this text.");
+        let file = std::env::temp_dir().join("ImageRescue-crash.txt");
+        let _ = std::fs::write(&file, &msg);
+        if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
+            let _ = std::fs::write(dir.join("ImageRescue-crash.txt"), &msg);
+        }
+        let t = wide(&format!("{msg}\n\n(saved as {})", file.display()));
+        let c = wide("Image Rescue - program error");
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), 0x10 | 0x1000) };
+    }));
+}
+
 fn main() {
+    crash_hook();
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let icc = INITCOMMONCONTROLSEX {

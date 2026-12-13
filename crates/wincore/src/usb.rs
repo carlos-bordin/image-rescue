@@ -566,6 +566,11 @@ pub fn write_usb(prep: &UsbPrep, ui: &dyn JobUi) -> Result<String, String> {
         ui.message(&note);
     }
     t.close();
+    // Old GPT data behind an MBR leaves Windows-side "hidden/offline" marks on the new
+    // partitions; reset them so the volumes come up.
+    for e in crate::target::reset_partition_attributes(n, fresh.layout.len()) {
+        ui.message(&format!("note: {e}"));
+    }
 
     let offs: Vec<u64> = fresh.layout.iter().map(|p| p.0).collect();
     let vols: Vec<String> = offs

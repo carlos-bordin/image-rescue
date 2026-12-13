@@ -387,11 +387,19 @@ impl DiskTarget {
             }
         }
         let mut notes = self.make_online_writable()?;
-        // Old file system starts at the new partition offsets: a stale boot sector could be
-        // mounted before format runs.
+        // The first MiB: old MBR and, behind it, an old GPT header + entries. Windows reads a
+        // stale GPT behind an MBR as partition attributes (it made a stick's partitions offline
+        // and hidden, and silently dropped raw writes into them). Outside any partition, so
+        // never blocked.
+        let mut z = AlignedBuf::new(MIB as usize);
+        self.write_sectors(0, z.as_mut_slice())?;
+        // Old file system starts at the new partition offsets (best effort: Windows may block
+        // writes into an old partition; format overwrites them anyway).
         for (off, _, _, _) in parts {
-            let mut z = AlignedBuf::new(MIB as usize);
-            self.write_sectors(*off, z.as_mut_slice())?;
+            let keep = self.max_io;
+            if self.write_sectors(*off, z.as_mut_slice()).is_err() {
+                self.max_io = keep;
+            }
         }
         // Clear the old backup GPT at the end. Some USB bridges report a slightly larger size
         // than the drive has: then the end is written sector by sector up to where it fails.
@@ -509,8 +517,8 @@ impl SectorDevice for DiskTarget {
                     return Err(io::Error::new(
                         io::ErrorKind::WriteZero,
                         format!(
-                            "short write to target at offset {} ({n} of {want} bytes written, even one sector at a time): the disk or its USB adapter \
-                             does not store what is written. Try another USB port, cable or adapter",
+                            "short write to target at offset {} ({n} of {want} bytes written, even one sector at a time): Windows or the disk \
+                             (or its USB adapter) drops what is written there. Unplug the disk, plug it in again and retry; else try another USB port, cable or adapter",
                             offset + done as u64
                         ),
                     ))
@@ -729,4 +737,35 @@ pub(crate) fn clear_disk_marks(h: &Handle) -> io::Result<Vec<String>> {
 pub fn clear_offline_readonly(n: u32) -> io::Result<Vec<String>> {
     let h = open(&disk_path(n), GENERIC_READ | GENERIC_WRITE, 0)?;
     clear_disk_marks(&h)
+}
+
+/// Resets Windows' partition attributes (hidden, offline, read-only, no drive letter) of
+/// partitions 1..=`count` of disk `n`, persistently. For an MBR disk Windows keeps them in
+/// the registry, and it took them from a stale GPT left behind an MBR: such partitions stay
+/// offline (no volume, raw writes into them dropped) even after the disk is rewritten. Setting
+/// them also makes Windows bring the partitions online. Returns one error line per failure.
+pub fn reset_partition_attributes(n: u32, count: usize) -> Vec<String> {
+    // ntdddisk.h: CTL_CODE(IOCTL_DISK_BASE, 0x3b, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+    const IOCTL_DISK_SET_PARTITION_ATTRIBUTES: u32 = 0x0007_C0EC;
+    #[repr(C)]
+    struct SetPartAttr {
+        version: u32,
+        persist: u8,
+        r1: [u8; 3],
+        attributes: u64,
+        mask: u64,
+    }
+    let mut errs = Vec::new();
+    for k in 1..=count {
+        let path = format!(r"\\?\GLOBALROOT\Device\Harddisk{n}\Partition{k}");
+        let r = open(&path, GENERIC_READ | GENERIC_WRITE, 0).and_then(|h| {
+            let a = SetPartAttr { version: std::mem::size_of::<SetPartAttr>() as u32, persist: 1, r1: [0; 3], attributes: 0, mask: u64::MAX };
+            let b = unsafe { std::slice::from_raw_parts(&a as *const _ as *const u8, std::mem::size_of::<SetPartAttr>()) };
+            ioctl(&h, IOCTL_DISK_SET_PARTITION_ATTRIBUTES, b, &mut []).map(|_| ())
+        });
+        if let Err(e) = r {
+            errs.push(format!("partition {k}: resetting its Windows attributes failed: {e}"));
+        }
+    }
+    errs
 }

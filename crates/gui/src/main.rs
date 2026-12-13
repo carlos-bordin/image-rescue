@@ -35,6 +35,7 @@ const ID_PRESET: i32 = 108;
 const ID_TOOL: i32 = 109;
 const ID_APPLY: i32 = 110;
 const ID_IMPORT: i32 = 111;
+const ID_BROWSE: i32 = 112;
 
 const WM_JOB_PROGRESS: u32 = WM_APP + 1;
 const WM_JOB_MESSAGE: u32 = WM_APP + 2;
@@ -49,6 +50,7 @@ enum JobKind {
     Drivers,
     Apply,
     Import,
+    Browse,
 }
 
 struct DiskRow {
@@ -66,6 +68,7 @@ struct Ctl {
     restore: HWND,
     apply: HWND,
     import: HWND,
+    browse: HWND,
     newvhd: HWND,
     detach: HWND,
     tool: HWND,
@@ -305,6 +308,7 @@ fn update_buttons() {
         enable(a.c.restore, !busy && virt);
         enable(a.c.apply, !busy && virt);
         enable(a.c.import, !busy);
+        enable(a.c.browse, !busy);
         enable(a.c.newvhd, !busy);
         enable(a.c.detach, !busy);
         enable(a.c.tool, !busy);
@@ -359,7 +363,55 @@ fn act_backup(hwnd: HWND) {
     );
 }
 
-const MRIMG_FILTER: &[(&str, &str)] = &[("Macrium Reflect images (*.mrimg)", "*.mrimg"), ("All files", "*.*")];
+fn act_browse(hwnd: HWND) {
+    let Some(img) = file_dialog(hwnd, false, "Choose an image to browse", IMG_FILTER, "cimg", "") else { return };
+    let (size, data) = match imgcore::Image::open(&img) {
+        Ok(i) => (i.header.disk_size, i.footer.used_bytes),
+        Err(e) => {
+            error(hwnd, &format!("Cannot open {}:\n{e}", img.display()));
+            return;
+        }
+    };
+    let stem = img.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "image".into());
+    let Some(out) = file_dialog(hwnd, true, "Save the browsable virtual disk as", &[("Virtual disks (*.vhdx)", "*.vhdx")], "vhdx", &format!("{stem}-browse.vhdx"))
+    else {
+        return;
+    };
+    let msg = format!(
+        "Browse {}\n\nThe image is restored into a new virtual disk file\n{}\n(a {} disk; the file grows to about {}, so that much free space is needed there), \
+         then attached read-only and opened in Explorer. Copy out any files you need.\n\n\
+         When done: \"Detach test virtual disk...\" and pick that file, then delete it. \
+         The file can also be booted in Hyper-V (detach it first).",
+        img.display(),
+        out.display(),
+        fmt_bytes(size),
+        fmt_bytes(data)
+    );
+    if !confirm(hwnd, &msg) {
+        return;
+    }
+    let pe = wincore::pe::is_winpe();
+    start_job(
+        JobKind::Browse,
+        &format!("Browse {} via {}", img.display(), out.display()),
+        Box::new(move |ui| {
+            let r = wincore::jobs::export_vhdx(&img, &out, true, ui)?;
+            if !pe {
+                for c in &r.letters {
+                    let _ = std::process::Command::new("explorer.exe").arg(format!("{c}:\\")).spawn();
+                }
+            }
+            Ok(format!(
+                "The image is attached read-only as disk {}{}.\n\nClose it with \"Detach test virtual disk...\" ({}) and delete the file when done.",
+                r.disk,
+                if r.letters.is_empty() { String::new() } else { format!(", volumes {}", r.letters.iter().map(|c| format!("{c}:")).collect::<Vec<_>>().join(" ")) },
+                out.display()
+            ))
+        }),
+    );
+}
+
+const MRIMG_FILTER: &[(&str, &str)] =&[("Macrium Reflect images (*.mrimg)", "*.mrimg"), ("All files", "*.*")];
 
 fn act_import(hwnd: HWND) {
     let Some(input) = file_dialog(hwnd, false, "Choose a Macrium Reflect image (.mrimg)", MRIMG_FILTER, "mrimg", "") else { return };
@@ -581,7 +633,7 @@ fn layout(a: &App) {
     let y1 = y;
     y += bh + px(6.0);
     x = m;
-    for (b, bw) in [(a.c.verify, 110.0), (a.c.import, 170.0), (a.c.newvhd, 150.0), (a.c.detach, 160.0), (a.c.tool, 140.0)] {
+    for (b, bw) in [(a.c.verify, 110.0), (a.c.browse, 120.0), (a.c.import, 170.0), (a.c.newvhd, 150.0), (a.c.detach, 160.0), (a.c.tool, 140.0)] {
         place(b, x, y, px(bw), bh);
         x += px(bw) + px(6.0);
     }
@@ -610,6 +662,7 @@ fn create_controls(hwnd: HWND) {
         verify: button(hwnd, "Verify image...", ID_VERIFY),
         restore: button(hwnd, "Restore image to disk...", ID_RESTORE),
         apply: button(hwnd, "Apply Windows image...", ID_APPLY),
+        browse: button(hwnd, "Browse image...", ID_BROWSE),
         import: button(hwnd, "Import Macrium image...", ID_IMPORT),
         newvhd: button(hwnd, "New test virtual disk...", ID_NEWVHD),
         detach: button(hwnd, "Detach test virtual disk...", ID_DETACH),
@@ -689,6 +742,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 ID_DETACH => act_detach(hwnd),
                 ID_APPLY => act_apply(hwnd),
                 ID_IMPORT => act_import(hwnd),
+                ID_BROWSE => act_browse(hwnd),
                 ID_TOOL => act_tool(hwnd),
                 ID_CANCEL => act_cancel(hwnd),
                 _ => {}

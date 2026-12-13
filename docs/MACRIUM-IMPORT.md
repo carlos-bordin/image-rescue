@@ -13,7 +13,9 @@ Macrium does not need to be installed. Nothing is written except the new `.cimg`
 4. Save as `D:\from-macrium.cimg` (any drive with enough free space; the dialog shows how much).
    Read the summary (disk model, size, partitions), click OK. Every Macrium block is checked
    against its MD5 on the way; the new image is verified at the end.
-5. Restore the `.cimg` as in section 4 below.
+5. Restore the `.cimg` as in section 4 below. **First time: restore into a VM (section 4, second
+   bullet) and check it boots before writing a real disk**; imported images have not been
+   boot-tested yet.
 
 From a command prompt the same is: `cimg mrimg-info <file.mrimg> --verify` (check only) and
 `cimg import-mrimg <file.mrimg> D:\from-macrium.cimg`.

@@ -297,6 +297,64 @@ pub fn import_mrimg(input: &Path, out: &Path, preset: Preset, verify_after: bool
     Ok(BackupReport { data_bytes: summary.data_bytes, file_bytes: summary.file_bytes, seconds, verified: verify_after, plan_lines })
 }
 
+// ---------------------------------------------------------------- browse / export to VHDX
+
+pub struct ExportReport {
+    pub disk: u32,
+    /// Drive letters of the volumes, when attached read-only for browsing.
+    pub letters: Vec<char>,
+    pub outcome: RestoreOutcome,
+}
+
+/// Restores an image into a new dynamic VHDX (only the image's data is written to the file),
+/// the same gated path as a restore onto a test virtual disk. With `browse`, the VHDX is then
+/// re-attached read-only so the volumes can be opened in Explorer; otherwise it is left
+/// detached (e.g. to boot it in Hyper-V). The only thing written is the new `.vhdx` file.
+pub fn export_vhdx(image: &Path, out: &Path, browse: bool, ui: &dyn JobUi) -> JobResult<ExportReport> {
+    if out.exists() {
+        return Err(format!("{} already exists; choose a new file name", out.display()));
+    }
+    let img = Image::open(image).map_err(|e| format!("cannot open image: {e}"))?;
+    let (size, sector) = (img.header.disk_size, img.header.sector_size);
+    drop(img);
+    ui.message(&format!("creating {} ({} virtual disk, grows with the data written)", out.display(), fmt_bytes(size)));
+    let disk = crate::vhd::create_and_attach(out, size, sector).map_err(|e| format!("cannot create {}: {e}", out.display()))?;
+    let cleanup = |why: String| -> String {
+        let _ = crate::vhd::detach(out);
+        let _ = std::fs::remove_file(out);
+        why
+    };
+    let prep = prepare_restore(image, disk, None, false).map_err(&cleanup)?;
+    if prep.refused() {
+        return Err(cleanup(format!("the new virtual disk was refused: {}", prep.check.refusals.join("; "))));
+    }
+    let outcome = restore_to_disk(&prep, true, false, ui).map_err(&cleanup)?;
+    crate::vhd::detach(out).map_err(|e| format!("restored, but could not detach {}: {e}", out.display()))?;
+    let mut letters = Vec::new();
+    let mut disk = disk;
+    if browse {
+        disk = crate::vhd::attach_read_only(out).map_err(|e| format!("restored into {}, but attaching it read-only failed: {e}", out.display()))?;
+        // Windows mounts the volumes a moment after the attach.
+        for _ in 0..40 {
+            letters = crate::volume::list_volumes()
+                .iter()
+                .filter(|v| v.disk == disk)
+                .filter_map(|v| crate::wim::existing_letter(&v.guid_path))
+                .collect();
+            if !letters.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        letters.sort_unstable();
+        ui.message(&format!(
+            "attached read-only as disk {disk}; volumes: {}",
+            if letters.is_empty() { "none with a drive letter".to_string() } else { letters.iter().map(|c| format!("{c}:")).collect::<Vec<_>>().join(" ") }
+        ));
+    }
+    Ok(ExportReport { disk, letters, outcome })
+}
+
 // ---------------------------------------------------------------- restore
 
 /// What the user confirms: target identity, volumes that get dismounted, resulting layout.

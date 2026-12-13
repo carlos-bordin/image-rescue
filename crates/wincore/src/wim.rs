@@ -253,7 +253,7 @@ impl Drop for TempLetter {
 }
 
 /// The drive letter a volume already has, if any.
-fn existing_letter(volume: &str) -> Option<char> {
+pub(crate) fn existing_letter(volume: &str) -> Option<char> {
     use windows_sys::Win32::Storage::FileSystem::GetVolumePathNamesForVolumeNameW;
     let vol = wide(&format!("{}\\", volume.trim_end_matches('\\')));
     let mut buf = [0u16; 1024];

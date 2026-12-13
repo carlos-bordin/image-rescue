@@ -78,7 +78,7 @@ BitLocker: volumes must be unlocked; image holds the decrypted view; restored vo
 
 ## 7. Out of scope for v1
 
-Incremental/differential images, scheduling/retention, browsing an image or extracting single files, mounting as a drive letter, disk-to-disk clone without an image file, restoring to a disk too small for the layout (shrinking), Linux rescue fallback, encryption, x86/32-bit WinPE or 32-bit app.
+Incremental/differential images, scheduling/retention, a mount driver (browsing is done by restoring into a VHDX attached read-only: `cimg export-vhdx --browse`, GUI "Browse image...", added 2026-12-13 under the owner's "match Macrium" request), disk-to-disk clone without an image file, restoring to a disk too small for the layout (shrinking), Linux rescue fallback, encryption, x86/32-bit WinPE or 32-bit app.
 
 ## 8. Test hardware and facts
 

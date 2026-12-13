@@ -20,6 +20,7 @@ USAGE:
   cimg vhd-create <path.vhdx> <bytes> [--sector 512|4096]   (test target, attached)
   cimg vhd-detach <path.vhdx>
   cimg rescue-iso <out.iso> [--bootex] [--drivers <folder>]   (WinPE rescue ISO; needs the ADK)
+  cimg export-vhdx <image.cimg> <out.vhdx> [--browse]   (restore into a new VHDX; --browse attaches it read-only)
   cimg mrimg-info <file.mrimg> [--verify]   (Macrium Reflect image: layout; --verify decodes + MD5-checks every block)
   cimg import-mrimg <in.mrimg> <out.cimg> [--preset ..] [--no-verify]
   cimg wim-info <file.wim|.esd>
@@ -428,6 +429,19 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 println!("\nall blocks decoded, MD5 matches ({} bytes)", total);
+            }
+            Ok(())
+        }
+        "export-vhdx" => {
+            if pos.len() != 2 {
+                return Err(USAGE.into());
+            }
+            let ui = CliUi::new();
+            let r = wincore::jobs::export_vhdx(&PathBuf::from(pos[0]), &PathBuf::from(pos[1]), flag(rest, "--browse"), &ui)?;
+            if flag(rest, "--browse") {
+                println!("browse: disk {} (read-only), volumes {:?}; close with 'cimg vhd-detach {}'", r.disk, r.letters, pos[1]);
+            } else {
+                println!("exported to {} (detached)", pos[1]);
             }
             Ok(())
         }

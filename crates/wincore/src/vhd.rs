@@ -118,3 +118,25 @@ pub fn detach(path: &Path) -> io::Result<()> {
     }
     check(rc, "detach virtual disk")
 }
+
+/// Attaches an existing VHDX read-only (browsing a restored image without changing it) and
+/// returns its disk number.
+pub fn attach_read_only(path: &Path) -> io::Result<u32> {
+    let h = open(path, VIRTUAL_DISK_ACCESS_ATTACH_RO | VIRTUAL_DISK_ACCESS_GET_INFO)?;
+    let mut ap: ATTACH_VIRTUAL_DISK_PARAMETERS = unsafe { std::mem::zeroed() };
+    ap.Version = ATTACH_VIRTUAL_DISK_VERSION_1;
+    check(
+        unsafe {
+            AttachVirtualDisk(
+                h.0,
+                null_mut(),
+                ATTACH_VIRTUAL_DISK_FLAG_PERMANENT_LIFETIME | ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY,
+                0,
+                &ap,
+                null(),
+            )
+        },
+        "attach virtual disk read-only",
+    )?;
+    disk_number(&h)
+}

@@ -124,6 +124,8 @@ Still open:
 
 Clean-room. Document behavior and architecture only. Static analysis first (installer and rescue ISO) with REA; runtime tracing only inside a VM. Do not copy decompiled code, do not read/write `.mrimg`, do not touch licensing. Personal/internal tool.
 
+**Changed 2026-12-12 by owner decision:** reading `.mrimg` is now allowed, for interoperability (import into `.cimg`). Method: black-box analysis of `.mrimg` files made here from scratch VHDXs with known content (Macrium backups only, never a Macrium restore or clone on the dev PC), plus REA static hints (imports, strings). Still forbidden: copying decompiled code into the repo, licensing, debugger/Frida on Macrium outside a VM. Findings go to `docs/research/05-mrimg-format.md` first (each field marked observed/inferred); the importer is written from that spec, refuses unknown versions/flags/codecs and encrypted images, and never writes a disk (`cimg import-mrimg <in> <out.cimg>`). Writing `.mrimg` stays out of scope.
+
 ## 10b. Status (2026-12-11)
 
 Done: `docs/FORMAT.md` v1.0 spec; `imgcore` (writer with parallel zstd packs + CDC dedup + zero-run detection, reader, 3-level verify, uncached verify, salvage, pack-ordered restore, `AlignedSink` sector-aligned write combiner); `wincore` (disks, volumes, NTFS bitmap, VSS, planner, restore target with safety checks and volume locking); `cimg` CLI incl. `backup` and `restore-disk`; 17 passing tests. Full VSS backup of a live system disk verified (147 GiB -> 61.8 GiB). Raw-disk restore verified on VHDs: byte-identical to the file-restore reference, chkdsk clean; refusals verified for physical disks, the system disk, 4Kn targets and volumes that cannot be locked.

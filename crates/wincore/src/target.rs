@@ -290,40 +290,8 @@ impl DiskTarget {
         }
     }
 
-    /// Windows' "offline" / "read-only" disk attributes, cleared (persistently) if set. The
-    /// disk is about to be erased: an offline disk would not show its new partitions.
     fn make_online_writable(&mut self) -> io::Result<Vec<String>> {
-        use windows_sys::Win32::System::Ioctl::{DISK_ATTRIBUTE_OFFLINE, DISK_ATTRIBUTE_READ_ONLY, IOCTL_DISK_GET_DISK_ATTRIBUTES, IOCTL_DISK_SET_DISK_ATTRIBUTES};
-        #[repr(C)]
-        struct SetAttr {
-            version: u32,
-            persist: u8,
-            r1: [u8; 3],
-            attributes: u64,
-            mask: u64,
-            r2: [u32; 4],
-        }
-        let h = self.h()?;
-        let mut get = [0u8; 16];
-        if ioctl(h, IOCTL_DISK_GET_DISK_ATTRIBUTES, &[], &mut get).is_err() {
-            return Ok(Vec::new());
-        }
-        let attrs = u64::from_le_bytes(get[8..16].try_into().unwrap());
-        let mask = attrs & (DISK_ATTRIBUTE_OFFLINE | DISK_ATTRIBUTE_READ_ONLY);
-        if mask == 0 {
-            return Ok(Vec::new());
-        }
-        let set = SetAttr { version: std::mem::size_of::<SetAttr>() as u32, persist: 1, r1: [0; 3], attributes: 0, mask, r2: [0; 4] };
-        let b = unsafe { std::slice::from_raw_parts(&set as *const _ as *const u8, std::mem::size_of::<SetAttr>()) };
-        ioctl(h, IOCTL_DISK_SET_DISK_ATTRIBUTES, b, &mut []).map_err(|e| io_err(format!("cannot make the disk online and writable: {e}")))?;
-        let mut v = Vec::new();
-        if mask & DISK_ATTRIBUTE_OFFLINE != 0 {
-            v.push("note: the disk was set offline in Windows; it was brought online".into());
-        }
-        if mask & DISK_ATTRIBUTE_READ_ONLY != 0 {
-            v.push("note: the disk was marked read-only in Windows; that mark was cleared".into());
-        }
-        Ok(v)
+        clear_disk_marks(self.h()?)
     }
 
     /// From now on `flush` only makes the data durable; Windows re-reads the new layout in
@@ -719,4 +687,46 @@ pub fn extend_partition(expected: &DiskInfo, offset: u64) -> Result<String, Stri
         "the partition was grown but the filesystem could not be extended: {}; {manual}",
         last.map(|e| e.to_string()).unwrap_or_default()
     ))
+}
+
+/// Windows' "offline" / "read-only" disk attributes, cleared (persistently) if set. The
+/// disk is about to be erased: an offline disk would not show its new partitions.
+pub(crate) fn clear_disk_marks(h: &Handle) -> io::Result<Vec<String>> {
+    use windows_sys::Win32::System::Ioctl::{DISK_ATTRIBUTE_OFFLINE, DISK_ATTRIBUTE_READ_ONLY, IOCTL_DISK_GET_DISK_ATTRIBUTES, IOCTL_DISK_SET_DISK_ATTRIBUTES};
+    #[repr(C)]
+    struct SetAttr {
+        version: u32,
+        persist: u8,
+        r1: [u8; 3],
+        attributes: u64,
+        mask: u64,
+        r2: [u32; 4],
+    }
+    let mut get = [0u8; 16];
+    if ioctl(h, IOCTL_DISK_GET_DISK_ATTRIBUTES, &[], &mut get).is_err() {
+        return Ok(Vec::new());
+    }
+    let attrs = u64::from_le_bytes(get[8..16].try_into().unwrap());
+    let mask = attrs & (DISK_ATTRIBUTE_OFFLINE | DISK_ATTRIBUTE_READ_ONLY);
+    if mask == 0 {
+        return Ok(Vec::new());
+    }
+    let set = SetAttr { version: std::mem::size_of::<SetAttr>() as u32, persist: 1, r1: [0; 3], attributes: 0, mask, r2: [0; 4] };
+    let b = unsafe { std::slice::from_raw_parts(&set as *const _ as *const u8, std::mem::size_of::<SetAttr>()) };
+    ioctl(h, IOCTL_DISK_SET_DISK_ATTRIBUTES, b, &mut []).map_err(|e| io_err(format!("cannot make the disk online and writable: {e}")))?;
+    let mut v = Vec::new();
+    if mask & DISK_ATTRIBUTE_OFFLINE != 0 {
+        v.push("note: the disk was set offline in Windows; it was brought online".into());
+    }
+    if mask & DISK_ATTRIBUTE_READ_ONLY != 0 {
+        v.push("note: the disk was marked read-only in Windows; that mark was cleared".into());
+    }
+    Ok(v)
+}
+
+/// Clears Windows' offline / read-only marks of disk `n` (to be erased) before its volumes
+/// are locked: a read-only disk's volumes cannot be locked for writing.
+pub fn clear_offline_readonly(n: u32) -> io::Result<Vec<String>> {
+    let h = open(&disk_path(n), GENERIC_READ | GENERIC_WRITE, 0)?;
+    clear_disk_marks(&h)
 }

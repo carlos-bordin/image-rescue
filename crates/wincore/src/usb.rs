@@ -558,6 +558,9 @@ pub fn write_usb(prep: &UsbPrep, ui: &dyn JobUi) -> Result<String, String> {
 
     ui.progress(Stage::Usb, 0, info.bytes);
     ui.message(&format!("writing a new partition table to disk {n}..."));
+    for note in crate::target::clear_offline_readonly(n).map_err(|e| format!("disk {n}: {e}; nothing was written"))? {
+        ui.message(&note);
+    }
     let mut t = DiskTarget::open(&fresh.check).map_err(|e| format!("{e}; nothing was written"))?;
     for note in t.write_new_mbr(&fresh.layout).map_err(|e| format!("disk {n}: {e}"))? {
         ui.message(&note);

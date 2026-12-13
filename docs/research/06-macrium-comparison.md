@@ -34,7 +34,7 @@ so the owner decides.
 | Boot menu entry for rescue on the local disk | yes (WinRE/WinPE on the local disk) | no | missing |
 | Boot repair | "Fix Windows boot problems" (UEFI and BIOS) | `boot-repair`, UEFI/GPT only | partial (no BIOS/MBR) |
 | Restore to different hardware | ReDeploy (paid) | "New hardware...": DISM driver injection plus boot-start storage services | have (first version, untested on real hardware) |
-| Pre-restore warnings (firmware mode, Secure Boot signer, Windows build) | no | no; HANDOVER item 5 plans it | missing (would be better than Macrium) |
+| Boot compatibility checks | no | rescue environment: before restore/clone the image's boot mode (UEFI/GPT vs BIOS/MBR) vs how this PC started; after restore/clone the restored Windows vs this PC's storage controllers (driver present, starts at boot), pointing to "New hardware..."; `cimg boot-check` | **better** (2026-12-13; Secure Boot signer check still open) |
 | Safety | disk picker | protected disks, a typed disk number for real disks in WinPE, fresh re-check before each write | **better** |
 | BitLocker | images the volume content | decrypted view via VSS, clear refusal when locked | have |
 | Other formats | `.mrimg` only | restores and imports `.mrimg`, applies `.wim/.esd` | **better** |
@@ -49,7 +49,7 @@ so the owner decides.
    The driver package of each comes from the DriverStore (`oem*.inf` via SetupAPI); it is added
    with the same offline DISM step as the drivers folder. Without network drivers, item 1 is
    useless on most PCs. (This was a "later candidate" in DESIGN 9b.)
-3. **Windows info in the image** (build, firmware mode, boot manager signer), then **pre-restore
+3. DONE 2026-12-13 (without a format change: checks read the image layout and the restored Windows). **Windows info in the image** (build, firmware mode, boot manager signer), then **pre-restore
    warnings**: a UEFI/BIOS mismatch with the PC running the restore, a 2023-signed boot manager
    when the target may not trust it, and a pointer to "Repair boot" / "New hardware".
 4. **BIOS/MBR boot repair**: `bcdboot /f BIOS`, `bootsect /nt60`, active partition.

@@ -109,3 +109,21 @@ pub fn load_drivers() -> Vec<String> {
     }
     lines
 }
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetFirmwareType(t: *mut u32) -> i32;
+}
+
+/// How this PC started: "UEFI" or "BIOS" (legacy / CSM); None if unknown.
+pub fn firmware_mode() -> Option<&'static str> {
+    let mut t = 0u32;
+    if unsafe { GetFirmwareType(&mut t) } == 0 {
+        return None;
+    }
+    match t {
+        1 => Some("BIOS"),
+        2 => Some("UEFI"),
+        _ => None,
+    }
+}

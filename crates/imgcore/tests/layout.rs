@@ -291,3 +291,17 @@ fn mbr_grow_updates_moved_start() {
     let img2 = image_of(&ext, 512, dir2.path());
     assert!(layout_of(&img2).unwrap().plan_with(64 * MIB, Some(1)).is_err());
 }
+
+#[test]
+fn boot_mode_from_layout() {
+    const ESP: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
+    let parse = |d: &Vec<u8>| SourceLayout::parse(512, d.len() as u64, &mut |o, l| Ok(d[o as usize..o as usize + l].to_vec())).unwrap();
+    let uefi = gpt_disk(32 * MIB, 512, &[(MIB, 4 * MIB, ESP), (5 * MIB, 20 * MIB, BASIC)], false);
+    assert_eq!(parse(&uefi).boot_mode(), Some("UEFI"));
+    let data = gpt_disk(32 * MIB, 512, &[(MIB, 20 * MIB, BASIC)], false);
+    assert_eq!(parse(&data).boot_mode(), None);
+    let bios = mbr_disk(32 * MIB, &[(MIB, 20 * MIB, 0x07)]);
+    assert_eq!(parse(&bios).boot_mode(), Some("BIOS"));
+    let mbr_uefi = mbr_disk(32 * MIB, &[(MIB, 4 * MIB, 0xEF), (5 * MIB, 20 * MIB, 0x07)]);
+    assert_eq!(parse(&mbr_uefi).boot_mode(), Some("UEFI"));
+}

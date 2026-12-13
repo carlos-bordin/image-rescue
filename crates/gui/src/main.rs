@@ -1016,8 +1016,10 @@ fn main() {
 
 /// Result-box line for a restore/clone read-back.
 fn readback_line(r: &wincore::jobs::RestoreOutcome) -> String {
-    match r.readback {
+    (match r.readback {
         Some(c) => format!("\nRead back from the disk and compared: {} identical.", fmt_bytes(c)),
-        None => "\n(The disk was not read back.)".into(),
-    }
+        None => "\n(The disk was not read back.)".to_string(),
+    })
+    // Rescue environment: may the restored Windows fail to start on this PC?
+    + &r.boot.iter().map(|l| format!("\n\nWARNING: {l}")).collect::<String>()
 }

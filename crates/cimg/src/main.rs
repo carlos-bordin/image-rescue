@@ -29,7 +29,8 @@ USAGE:
   cimg wim-apply <file.wim|.esd> <index> <disk#> [--yes] [--allow-physical]   (erase disk, UEFI/GPT, apply, bcdboot; dry run without --yes)
   cimg boot-repair <disk#> [--yes] [--allow-physical]   (rebuild UEFI boot files with bcdboot; dry run without --yes)
   cimg prepare-hw <disk#> [--drivers <folder>] [--yes] [--allow-physical]   (restored Windows onto other hardware: add drivers, storage drivers start at boot; dry run without --yes)
-  cimg controllers   (this PC's storage controllers)
+  cimg controllers   (this PC's firmware mode, storage controllers, driver packages for rescue media)
+  cimg boot-check <disk#> [--allow-physical]   (read-only: would the Windows on that disk start on this PC's storage controllers?)
   cimg net-map <\\\\server\\share> [--user U] [--password P] [--letter Z]   (network folder as a drive letter, for images on a NAS)
   cimg net-list | cimg net-unmap <Z:>
   cimg usb-write <rescue.iso> <disk#> [--yes] [--no-data] [--allow-physical]   (rescue USB stick without Rufus: MBR, FAT32 boot + NTFS Images partition; dry run without --yes)
@@ -619,7 +620,19 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             println!("disconnected");
             Ok(())
         }
+        "boot-check" => {
+            let n: u32 = pos.first().ok_or(USAGE)?.parse().map_err(|_| "disk number expected")?;
+            let v = wincore::redeploy::boot_check(n, flag(rest, "--allow-physical"));
+            if v.is_empty() {
+                println!("no problem found for this PC's storage controllers (or no single Windows on disk {n})");
+            }
+            for l in v {
+                println!("warning: {l}");
+            }
+            Ok(())
+        }
         "controllers" => {
+            println!("this PC started in {} mode", wincore::pe::firmware_mode().unwrap_or("(unknown)"));
             for c in wincore::redeploy::storage_controllers() {
                 println!("{} [{}] {}", c.desc, c.kind, c.hwid);
             }

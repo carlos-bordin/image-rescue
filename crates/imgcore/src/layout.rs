@@ -37,6 +37,20 @@ pub struct SourceLayout {
     gpt_entries: Vec<u8>,
 }
 
+impl SourceLayout {
+    /// How the disk's Windows boots: "UEFI" (an EFI system partition), "BIOS" (MBR without
+    /// one), None (GPT without an EFI partition: a data disk).
+    pub fn boot_mode(&self) -> Option<&'static str> {
+        let esp = guid_bytes("C12A7328-F81F-11D2-BA4B-00A0C93EC93B");
+        match self.scheme {
+            Scheme::Gpt => self.parts.iter().any(|p| p.type_raw == esp).then_some("UEFI"),
+            Scheme::Mbr if self.parts.iter().any(|p| p.type_raw[0] == 0xEF) => Some("UEFI"),
+            Scheme::Mbr if !self.parts.is_empty() => Some("BIOS"),
+            Scheme::Mbr => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Region {
     pub src: u64,

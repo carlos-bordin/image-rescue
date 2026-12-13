@@ -461,6 +461,45 @@ impl Drop for OfflineHive {
     }
 }
 
+/// After a restore / clone in the rescue environment: would the Windows now on disk `n` start
+/// on this PC? Read-only (loads its SYSTEM hive for reading). Returns warnings (empty = no
+/// problem found, or nothing to check: no single Windows on it). `allow_physical`: as for a
+/// restore (outside WinPE only virtual disks are checked).
+pub fn boot_check(n: u32, allow_physical: bool) -> Vec<String> {
+    let Ok(prep) = prepare_hw(n, None, allow_physical) else { return Vec::new() };
+    let Some(w) = prep.windows.filter(|_| prep.check.refusals.is_empty()) else { return Vec::new() };
+    let mut issues = Vec::new();
+    for c in prep.controllers.iter().filter(|c| c.driver.is_none()) {
+        issues.push(format!("no driver for this PC's {} controller {} in that Windows", c.kind, c.desc));
+    }
+    let Some(vol) = volume_at(n, w) else { return issues };
+    let Ok(l) = TempLetter::mount(&vol) else { return issues };
+    let root = PathBuf::from(l.root());
+    if let Ok(hive) = OfflineHive::load(&root.join("Windows\\System32\\config\\SYSTEM")) {
+        if let Some(cs) = hive.dword("Select", "Current") {
+            for c in prep.controllers.iter().filter(|c| c.driver.is_some()) {
+                for svc in &c.services {
+                    let key = format!("ControlSet{cs:03}\\Services\\{svc}");
+                    let start = hive.dword(&key, "Start");
+                    let over = hive.exists(&format!("{key}\\StartOverride"));
+                    if start != Some(0) || over {
+                        issues.push(format!("the driver of this PC's {} controller ({svc}) does not start at boot in that Windows", c.kind));
+                    }
+                }
+            }
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    issues.retain(|i| seen.insert(i.clone()));
+    if issues.is_empty() {
+        return issues;
+    }
+    issues.push(format!(
+        "Windows on disk {n} may stop with INACCESSIBLE_BOOT_DEVICE on this PC. Run \"New hardware...\" for disk {n} (cimg prepare-hw {n}) before restarting"
+    ));
+    issues
+}
+
 pub fn prepare_for_hardware(prep: &HwPrep, ui: &dyn JobUi) -> Result<String, String> {
     let n = prep.check.disk.number;
     let fresh = prepare_hw(n, prep.drivers.as_deref(), prep.allow_physical)?;

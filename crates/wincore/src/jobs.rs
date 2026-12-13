@@ -309,6 +309,8 @@ pub struct ClonePrep {
     pub plan: Option<LayoutPlan>,
     pub grow: Option<u32>,
     pub allow_physical: bool,
+    /// Rescue environment: boot mode of the image vs this PC.
+    pub compat: Vec<String>,
 }
 
 impl ClonePrep {
@@ -332,6 +334,7 @@ impl ClonePrep {
                 s.style,
                 s.partitions.len()
             ),
+            &self.compat,
         )
     }
 }
@@ -371,7 +374,12 @@ pub fn prepare_clone(src: u32, dst: u32, grow: Option<u32>, allow_physical: bool
     if src == dst {
         check.refusals.push("the source and the target are the same disk".into());
     }
-    Ok(ClonePrep { source, check, plan, grow, allow_physical })
+    let compat = boot_compat(source.sector_size as u64, source.size, &mut |o, l| {
+        let mut b = vec![0u8; l];
+        raw.read_at(o, &mut b)?;
+        Ok(b)
+    });
+    Ok(ClonePrep { source, check, plan, grow, allow_physical, compat })
 }
 
 /// Clones a confirmed `prep`: re-checks right before writing, plans the source like a backup
@@ -429,7 +437,7 @@ pub fn clone_disk(prep: &ClonePrep, snapshot: bool, zero_unallocated: bool, read
         ui.progress(Stage::Grow, 1, 1);
         grow_line = Some(line);
     }
-    Ok(RestoreOutcome { data_bytes: data, zero_bytes: zeros, seconds, grow: grow_line, readback: compared })
+    Ok(RestoreOutcome { data_bytes: data, zero_bytes: zeros, seconds, grow: grow_line, readback: compared, boot: post_boot_check(n, ui) })
 }
 
 /// Feeds `extents` read from `source` into `sink` (then `finish`): Data copied, Zero as zeros,
@@ -550,6 +558,8 @@ pub struct MrRestorePrep {
     pub plan: Option<LayoutPlan>,
     pub grow: Option<u32>,
     pub allow_physical: bool,
+    /// Rescue environment: boot mode of the image vs this PC.
+    pub compat: Vec<String>,
 }
 
 impl MrRestorePrep {
@@ -570,6 +580,7 @@ impl MrRestorePrep {
                 fmt_bytes(i.disk_size),
                 fmt_bytes(i.stored_bytes())
             ),
+            &self.compat,
         )
     }
 }
@@ -617,8 +628,9 @@ pub fn prepare_mrimg_restore(path: &Path, disk: u32, grow: Option<u32>, allow_ph
         &CheckOptions { allow_physical },
     )
     .map_err(|e| format!("cannot check disk {disk}: {e}"))?;
+    let compat = boot_compat(512, img.disk_size, &mut mr_reader(&mut src));
     drop(src);
-    Ok(MrRestorePrep { path: path.to_path_buf(), image: img, check, plan, grow, allow_physical })
+    Ok(MrRestorePrep { path: path.to_path_buf(), image: img, check, plan, grow, allow_physical, compat })
 }
 
 /// Decodes every stored block of a Macrium image and checks its MD5 (nothing is written).
@@ -703,7 +715,7 @@ pub fn restore_mrimg(prep: &MrRestorePrep, verify_first: bool, zero_unallocated:
         ui.progress(Stage::Grow, 1, 1);
         grow_line = Some(line);
     }
-    Ok(RestoreOutcome { data_bytes: data, zero_bytes: zeros, seconds, grow: grow_line, readback: compared })
+    Ok(RestoreOutcome { data_bytes: data, zero_bytes: zeros, seconds, grow: grow_line, readback: compared, boot: post_boot_check(n, ui) })
 }
 
 // ---------------------------------------------------------------- browse / export to VHDX
@@ -775,6 +787,8 @@ pub struct RestorePrep {
     pub plan: Option<LayoutPlan>,
     pub grow: Option<u32>,
     pub allow_physical: bool,
+    /// Rescue environment: boot mode of the image vs this PC.
+    pub compat: Vec<String>,
 }
 
 impl RestorePrep {
@@ -794,13 +808,32 @@ impl RestorePrep {
                 fmt_bytes(self.image.footer.used_bytes),
                 self.image.header.sector_size
             ),
+            &self.compat,
         )
     }
 }
 
 /// Confirmation-screen lines shared by restore and clone: target disk, what gets dismounted,
 /// the source line, layout notes, resulting partitions, refusals.
-fn target_summary(check: &TargetCheck, plan: Option<&LayoutPlan>, source_line: String) -> Vec<String> {
+/// Rescue environment: does the image boot the way this PC started (UEFI vs legacy BIOS)?
+fn boot_compat(sector: u64, disk_size: u64, read: &mut dyn FnMut(u64, usize) -> imgcore::error::Result<Vec<u8>>) -> Vec<String> {
+    if !crate::pe::is_winpe() {
+        return Vec::new();
+    }
+    let Ok(src) = SourceLayout::parse(sector, disk_size, &mut |o, l| read(o, l)) else { return Vec::new() };
+    let (Some(img), Some(pc)) = (src.boot_mode(), crate::pe::firmware_mode()) else { return Vec::new() };
+    vec![match (img, pc) {
+        (a, b) if a == b => format!("Boot mode: the image starts in {a} mode, as this PC did: OK"),
+        ("UEFI", _) => "WARNING: the image is a UEFI system (it has an EFI partition), but this PC started the rescue USB in legacy BIOS (CSM) mode. \
+                        After restoring, set this PC's firmware to UEFI boot, or Windows will not start."
+            .into(),
+        _ => "WARNING: the image is a legacy BIOS system (MBR, no EFI partition), but this PC started the rescue USB in UEFI mode. \
+              After restoring, enable legacy (CSM) boot in this PC's firmware, or Windows will not start."
+            .into(),
+    }]
+}
+
+fn target_summary(check: &TargetCheck, plan: Option<&LayoutPlan>, source_line: String, compat: &[String]) -> Vec<String> {
     let d = &check.disk;
     let mut v = vec![format!(
         "Target: disk {} - {} {} [{}], serial '{}', {} ({} B sectors), currently {}",
@@ -828,6 +861,7 @@ fn target_summary(check: &TargetCheck, plan: Option<&LayoutPlan>, source_line: S
             v.push(format!("  afterwards: partition {num} at {off} size {}", fmt_bytes(*len)));
         }
     }
+    v.extend(compat.iter().cloned());
     for r in &check.refusals {
         v.push(format!("REFUSED: {r}"));
     }
@@ -933,7 +967,8 @@ pub fn prepare_restore(image: &Path, disk: u32, grow: Option<u32>, allow_physica
         &CheckOptions { allow_physical },
     )
     .map_err(|e| format!("cannot check disk {disk}: {e}"))?;
-    Ok(RestorePrep { image_path: image.to_path_buf(), image: img, check, plan, grow, allow_physical })
+    let compat = boot_compat(img.header.sector_size as u64, img.header.disk_size, &mut |o, l| img.read_disk_range(o, l));
+    Ok(RestorePrep { image_path: image.to_path_buf(), image: img, check, plan, grow, allow_physical, compat })
 }
 
 struct CancelSink<'a> {
@@ -953,6 +988,19 @@ impl BlockSink for CancelSink<'_> {
     }
 }
 
+/// Rescue environment: checks that the Windows just written to disk `n` can start on this PC.
+fn post_boot_check(n: u32, ui: &dyn JobUi) -> Vec<String> {
+    if !crate::pe::is_winpe() {
+        return Vec::new();
+    }
+    ui.message("checking that the restored Windows can start on this PC...");
+    let v = crate::redeploy::boot_check(n, true);
+    for l in &v {
+        ui.message(&format!("warning: {l}"));
+    }
+    v
+}
+
 pub struct RestoreOutcome {
     pub data_bytes: u64,
     pub zero_bytes: u64,
@@ -961,6 +1009,8 @@ pub struct RestoreOutcome {
     pub grow: Option<String>,
     /// Bytes read back from the disk and found identical (None = no read-back).
     pub readback: Option<u64>,
+    /// Rescue environment: reasons the restored Windows may not start on this PC.
+    pub boot: Vec<String>,
 }
 
 /// Restores a confirmed `prep`. Re-checks and re-plans right before writing and refuses if
@@ -1059,7 +1109,7 @@ fn restore_impl(prep: &RestorePrep, verify_first: bool, zero_unallocated: bool, 
         ui.progress(Stage::Grow, 1, 1);
         grow_line = Some(line);
     }
-    Ok(RestoreOutcome { data_bytes: r.data_bytes, zero_bytes: r.zero_bytes, seconds, grow: grow_line, readback: compared })
+    Ok(RestoreOutcome { data_bytes: r.data_bytes, zero_bytes: r.zero_bytes, seconds, grow: grow_line, readback: compared, boot: post_boot_check(n, ui) })
 }
 
 /// `<image>.restore.log`, appended. Logging failures never stop a restore.

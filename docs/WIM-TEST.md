@@ -5,7 +5,8 @@ the UEFI layout (EFI system 260 MiB FAT32, MSR 16 MiB, Windows NTFS for the rest
 chosen edition with DISM and installs the boot files with bcdboot. UEFI/GPT only for now.
 
 Works with `install.wim` / `install.esd` from Windows setup media (`sources\` folder of the ISO)
-and with your own captures. Split images (`.swm`) are refused.
+and with your own captures (`dism /Capture-Image`). Split images (`.swm`) are refused. Macrium Reflect
+images (`.mrimg`) are not Windows images and are refused: restore those with Macrium's own rescue media.
 
 ## A. Into a virtual disk, from the running Windows (safe, no physical disk touched)
 

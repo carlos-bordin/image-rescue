@@ -60,6 +60,18 @@ pub fn list_images(wim: &Path) -> Result<Vec<WimImage>, String> {
     if !wim.is_file() {
         return Err(format!("{} not found", wim.display()));
     }
+    if ext == "mrimg" {
+        return Err(format!(
+            "{} is a Macrium Reflect image, not a Windows image (.wim/.esd). Image Rescue cannot open it: restore it with Macrium Reflect's own rescue media, or back up the source disk with Image Rescue (.cimg) instead",
+            wim.display()
+        ));
+    }
+    // .wim and .esd both start with "MSWIM\0\0\0"; anything else would only get a cryptic DISM error.
+    let mut magic = [0u8; 8];
+    let ok = std::fs::File::open(wim).and_then(|mut f| f.read_exact(&mut magic)).is_ok();
+    if !ok || &magic != b"MSWIM\0\0\0" {
+        return Err(format!("{} is not a Windows image (.wim/.esd): no WIM header", wim.display()));
+    }
     let out = run("dism.exe", &["/English", "/Get-WimInfo", &format!("/WimFile:{}", wim.display())])?;
     let mut v: Vec<WimImage> = Vec::new();
     for l in out.lines() {

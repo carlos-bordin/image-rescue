@@ -29,7 +29,7 @@ so the owner decides.
 | Browse an image | mount as a drive letter (driver) | restore into a read-only VHDX, then Explorer opens it | have (needs free space; a driver is out of scope) |
 | Convert to VHD(X) | yes | `export-vhdx` | have |
 | Rescue media builder | WinPE/WinRE, USB or ISO | WinPE ISO or USB built directly; 2011- and 2023-signed variants; robust stick writer (see HANDOVER 4o-4r) | have |
-| Drivers of this PC in rescue media | auto-harvested (storage + network) | only a user-chosen folder | **missing** |
+| Drivers of this PC in rescue media | auto-harvested (storage + network) | auto-harvested, on by default: present PCI/USB storage, network (not Wi-Fi) and USB controllers whose INF WinPE lacks, copied from the DriverStore, added with offline DISM; plus an optional drivers folder | have (2026-12-13) |
 | Network shares | "map network drive" in the rescue UI | "Network folder..." (GUI) / `net-map` (CLI): native WNet calls, works in WinPE; images on a share can be backed up to and restored from; a share of this PC is matched to its local disk by volume serial (protection still applies) | have (2026-12-13) |
 | Boot menu entry for rescue on the local disk | yes (WinRE/WinPE on the local disk) | no | missing |
 | Boot repair | "Fix Windows boot problems" (UEFI and BIOS) | `boot-repair`, UEFI/GPT only | partial (no BIOS/MBR) |
@@ -45,7 +45,7 @@ so the owner decides.
 
 1. DONE 2026-12-13. **Network shares** (rescue and desktop): a "Map network folder..." dialog (`WNetAddConnection2W`,
    UNC path, user and password, drive letter), so the image pickers can use the share.
-2. **Driver harvest into rescue media**: the build PC's present storage and network devices.
+2. DONE 2026-12-13. **Driver harvest into rescue media**: the build PC's present storage and network devices.
    The driver package of each comes from the DriverStore (`oem*.inf` via SetupAPI); it is added
    with the same offline DISM step as the drivers folder. Without network drivers, item 1 is
    useless on most PCs. (This was a "later candidate" in DESIGN 9b.)

@@ -277,7 +277,11 @@ fn estimate_build(o: &RescueOptions) -> Result<IsoInfo, String> {
     let size = |p: PathBuf| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
     let (media, files) = tree_size(&adk.pe.join("Media"));
     let exes = size(gui) + size(o.exe_dir.join("cimg.exe"));
-    let drivers = o.drivers.as_ref().map(|d| tree_size(d).0).unwrap_or(0);
+    let mut drivers = o.drivers.as_ref().map(|d| tree_size(d).0).unwrap_or(0);
+    if o.this_pc {
+        // Upper bound: WinPE already has some of them.
+        drivers += crate::harvest::this_pc_packages(&|_| false).0.iter().map(|p| p.bytes).sum::<u64>();
+    }
     let wim = size(adk.wim.clone()) + exes + drivers + 64 * MIB;
     Ok(IsoInfo {
         files: files + 6,

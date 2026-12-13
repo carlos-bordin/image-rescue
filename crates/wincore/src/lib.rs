@@ -4,6 +4,7 @@
 pub mod analyze;
 pub mod disk;
 pub mod handle;
+pub mod harvest;
 pub mod jobs;
 pub mod ntfs;
 pub mod pe;

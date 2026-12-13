@@ -619,6 +619,7 @@ struct RescueIso {
     drivers: HWND,
     drv_browse: HWND,
     bootex: HWND,
+    pcdrv: HWND,
     note: HWND,
     ok: HWND,
     cancel: HWND,
@@ -634,6 +635,7 @@ impl Dialog for RescueIso {
         self.drivers = edit(h, "", 0, false);
         self.drv_browse = button(h, "Choose...", ID_DRIVERS);
         self.bootex = checkbox(h, "Use boot files signed with the 2023 Microsoft certificate (only for PCs whose firmware trusts it)", 0, false);
+        self.pcdrv = checkbox(h, "Add this PC's storage and network drivers that Windows PE lacks (so the rescue USB sees this PC's disks and network)", 0, true);
         self.note = label(
             h,
             "The ISO holds Windows PE (from the Windows ADK installed on this computer) with Image Rescue, which starts \
@@ -659,7 +661,8 @@ impl Dialog for RescueIso {
         place(self.drv_browse, w - m - px(100.0), y - px(1.0), px(100.0), px(27.0));
         let y = y + px(40.0);
         place(self.bootex, m, y, w - 2 * m, px(24.0));
-        place(self.note, m, y + px(36.0), w - 2 * m, px(130.0));
+        place(self.pcdrv, m, y + px(28.0), w - 2 * m, px(24.0));
+        place(self.note, m, y + px(64.0), w - 2 * m, px(130.0));
         place(self.cancel, w - m - px(100.0), h - m - px(30.0), px(100.0), px(30.0));
         place(self.ok, w - m - px(100.0) - px(8.0) - px(140.0), h - m - px(30.0), px(140.0), px(30.0));
     }
@@ -704,6 +707,7 @@ impl Dialog for RescueIso {
                     out,
                     bootex: checked(self.bootex),
                     drivers,
+                    this_pc: checked(self.pcdrv),
                     exe_dir: exe.parent().map(Path::to_path_buf).unwrap_or_default(),
                 });
                 true
@@ -729,11 +733,12 @@ pub fn rescue_iso(owner: HWND) -> Option<wincore::rescue::RescueOptions> {
         drivers: n,
         drv_browse: n,
         bootex: n,
+        pcdrv: n,
         note: n,
         ok: n,
         cancel: n,
     };
-    let any = run_modal(owner, "Create rescue ISO", 760.0, 380.0, Box::new(d));
+    let any = run_modal(owner, "Create rescue ISO", 760.0, 410.0, Box::new(d));
     any.downcast::<RescueIso>().ok().and_then(|c| c.result)
 }
 
@@ -1023,6 +1028,7 @@ pub fn repair_boot(owner: HWND, disk: u32) -> Option<wincore::wim::BootRepairPre
 const ID_DATA: i32 = 307;
 const ID_SOURCE: i32 = 308;
 const ID_BOOTEX: i32 = 309;
+const ID_PCDRV: i32 = 313;
 const ID_USB_DRIVERS: i32 = 310;
 
 struct UsbWriter {
@@ -1033,6 +1039,7 @@ struct UsbWriter {
     l_source: HWND,
     source: HWND,
     bootex: HWND,
+    pcdrv: HWND,
     l_drv: HWND,
     drivers: HWND,
     drv_browse: HWND,
@@ -1079,6 +1086,7 @@ impl UsbWriter {
                 out: PathBuf::new(),
                 bootex: checked(self.bootex),
                 drivers: if drv.is_empty() { None } else { Some(PathBuf::from(drv)) },
+                this_pc: checked(self.pcdrv),
                 exe_dir: exe.parent()?.to_path_buf(),
             }))
         } else {
@@ -1090,7 +1098,7 @@ impl UsbWriter {
         self.prep = None;
         self.need_typed = false;
         let b = self.building();
-        for (c, on) in [(self.file, !b), (self.browse, !b), (self.bootex, b), (self.drivers, b), (self.drv_browse, b)] {
+        for (c, on) in [(self.file, !b), (self.browse, !b), (self.bootex, b), (self.pcdrv, b), (self.drivers, b), (self.drv_browse, b)] {
             enable(c, on);
         }
         let src = self.source_now();
@@ -1140,6 +1148,7 @@ impl Dialog for UsbWriter {
         }
         combo_set(self.source, &items, 0);
         self.bootex = checkbox(h, "Use boot files signed with the 2023 Microsoft certificate (only for PCs whose firmware trusts it)", ID_BOOTEX, false);
+        self.pcdrv = checkbox(h, "Add this PC's storage and network drivers that Windows PE lacks (so the rescue USB sees this PC's disks and network)", ID_PCDRV, true);
         self.l_drv = label(h, "Extra drivers:");
         self.drivers = edit(h, "", 0, false);
         self.drv_browse = button(h, "Choose...", ID_USB_DRIVERS);
@@ -1171,6 +1180,8 @@ impl Dialog for UsbWriter {
         place(self.source, m + lw, m, w - 2 * m - lw, px(200.0));
         let y = m + px(34.0);
         place(self.bootex, m + lw, y, w - 2 * m - lw, px(22.0));
+        let y = y + px(28.0);
+        place(self.pcdrv, m + lw, y, w - 2 * m - lw, px(22.0));
         let y = y + px(28.0);
         place(self.l_drv, m + lw, y + px(4.0), px(100.0), px(20.0));
         place(self.drivers, m + lw + px(100.0), y, w - 3 * m - lw - px(200.0), px(24.0));
@@ -1220,7 +1231,7 @@ impl Dialog for UsbWriter {
                 }
                 false
             }
-            ID_DATA | ID_BOOTEX => {
+            ID_DATA | ID_BOOTEX | ID_PCDRV => {
                 self.recompute();
                 false
             }
@@ -1268,6 +1279,7 @@ pub fn rescue_usb(owner: HWND, iso: Option<PathBuf>, targets: Vec<(u32, String)>
         l_source: n,
         source: n,
         bootex: n,
+        pcdrv: n,
         l_drv: n,
         drivers: n,
         drv_browse: n,
@@ -1287,7 +1299,7 @@ pub fn rescue_usb(owner: HWND, iso: Option<PathBuf>, targets: Vec<(u32, String)>
         ok: n,
         cancel: n,
     };
-    let any = run_modal(owner, "Create a rescue USB stick", 900.0, 680.0, Box::new(d));
+    let any = run_modal(owner, "Create a rescue USB stick", 900.0, 710.0, Box::new(d));
     any.downcast::<UsbWriter>().ok().and_then(|c| c.result)
 }
 

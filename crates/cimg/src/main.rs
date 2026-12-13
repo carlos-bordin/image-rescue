@@ -19,7 +19,8 @@ USAGE:
   cimg salvage <image.cimg>
   cimg vhd-create <path.vhdx> <bytes> [--sector 512|4096]   (test target, attached)
   cimg vhd-detach <path.vhdx>
-  cimg rescue-iso <out.iso> [--bootex] [--drivers <folder>]   (WinPE rescue ISO; needs the ADK)
+  cimg rescue-iso <out.iso> [--bootex] [--drivers <folder>] [--no-pc-drivers]   (WinPE rescue ISO; needs the ADK;
+                                        this PC's storage/network drivers missing in WinPE are added unless --no-pc-drivers)
   cimg clone <src#> <dst#> [--yes] [--grow PART#] [--no-vss] [--allow-physical] [--zero-unallocated] [--no-readback]   (disk to disk, no image file; dry run without --yes)
   cimg export-vhdx <image.cimg> <out.vhdx> [--browse]   (restore into a new VHDX; --browse attaches it read-only)
   cimg mrimg-info <file.mrimg> [--verify]   (Macrium Reflect image: layout; --verify decodes + MD5-checks every block)
@@ -32,7 +33,7 @@ USAGE:
   cimg net-map <\\\\server\\share> [--user U] [--password P] [--letter Z]   (network folder as a drive letter, for images on a NAS)
   cimg net-list | cimg net-unmap <Z:>
   cimg usb-write <rescue.iso> <disk#> [--yes] [--no-data] [--allow-physical]   (rescue USB stick without Rufus: MBR, FAT32 boot + NTFS Images partition; dry run without --yes)
-  cimg usb-write --build <disk#> [--bootex] [--drivers <folder>] [--yes] [--no-data] [--allow-physical]   (same, but builds the rescue media from the Windows ADK first, no ISO)
+  cimg usb-write --build <disk#> [--bootex] [--drivers <folder>] [--no-pc-drivers] [--yes] [--no-data] [--allow-physical]   (same, but builds the rescue media from the Windows ADK first, no ISO)
   cimg restore-disk <image.cimg|.mrimg> <disk#> [--yes] [--grow PART#] [--allow-physical] [--no-readback]   (reads the disk back and compares unless --no-readback)
                                         [--zero-unallocated] [--skip-verify]
 
@@ -553,6 +554,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     out: std::path::PathBuf::new(),
                     bootex: flag(rest, "--bootex"),
                     drivers: opt(rest, "--drivers").map(std::path::PathBuf::from),
+                    this_pc: !flag(rest, "--no-pc-drivers"),
                     exe_dir: exe.parent().unwrap_or(std::path::Path::new(".")).to_path_buf(),
                 })
             } else {
@@ -621,6 +623,14 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             for c in wincore::redeploy::storage_controllers() {
                 println!("{} [{}] {}", c.desc, c.kind, c.hwid);
             }
+            println!("driver packages for the rescue media (storage, network, USB):");
+            let (pkgs, notes) = wincore::harvest::this_pc_packages(&|_| false);
+            for p in pkgs {
+                println!("  {} [{}] {} ({}): {}", p.inf, p.class, p.folder.display(), wincore::jobs::fmt_bytes(p.bytes), p.devices.join(", "));
+            }
+            for n in notes {
+                println!("  note: {n}");
+            }
             Ok(())
         }
         "boot-repair" => {
@@ -652,6 +662,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 out: std::path::PathBuf::from(pos[0]),
                 bootex: flag(rest, "--bootex"),
                 drivers: opt(rest, "--drivers").map(std::path::PathBuf::from),
+                this_pc: !flag(rest, "--no-pc-drivers"),
                 exe_dir: exe.parent().unwrap_or(std::path::Path::new(".")).to_path_buf(),
             };
             let r = wincore::rescue::build_iso(&opts, &CliUi::new())?;

@@ -83,6 +83,9 @@ pub struct RescueOptions {
     pub bootex: bool,
     /// Folder of drivers (.inf, searched recursively) added to the WinPE image.
     pub drivers: Option<PathBuf>,
+    /// Also add this PC's storage / network / USB controller drivers that WinPE lacks
+    /// (`harvest`), as Macrium does.
+    pub this_pc: bool,
     /// Folder holding ImageRescue.exe (and optionally cimg.exe) to put on the media.
     pub exe_dir: PathBuf,
 }
@@ -299,6 +302,28 @@ pub fn build_media(opts: &RescueOptions, total: u64, ui: &dyn JobUi) -> Result<B
                 )?;
                 let n = out.lines().filter(|l| l.trim_start().starts_with("Installing")).count();
                 notes.push(format!("drivers added at build time: {n} from {}", d.display()));
+            }
+            check_cancel()?;
+            if opts.this_pc {
+                step(3, "adding this PC's storage and network drivers...");
+                let infs = mount.join("Windows").join("INF");
+                let (pkgs, hn) = crate::harvest::this_pc_packages(&|inf| infs.join(inf).is_file());
+                for n in hn {
+                    ui.message(&format!("note: {n}"));
+                }
+                if pkgs.is_empty() {
+                    notes.push("this PC's drivers: Windows PE already has all of them".into());
+                } else {
+                    let dir = work.join("pcdrivers");
+                    let copied = crate::harvest::copy_packages(&pkgs, &dir)?;
+                    let r = run(&adk.dism, &["/English", &format!("/Image:{}", mount.display()), "/Add-Driver", &format!("/Driver:{}", dir.display()), "/Recurse"]);
+                    let names: Vec<String> = copied.iter().map(|p| format!("{} ({})", p.devices[0], p.inf)).collect();
+                    match r {
+                        Ok(_) => notes.push(format!("this PC's drivers added: {}", names.join(", "))),
+                        // Not fatal: the media works without them on most PCs.
+                        Err(e) => notes.push(format!("adding this PC's drivers failed ({}); the media is built without them: {e}", names.join(", "))),
+                    }
+                }
             }
             check_cancel()?;
             step(4, "adding Image Rescue to the image...");

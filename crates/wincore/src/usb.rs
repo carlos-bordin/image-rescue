@@ -494,6 +494,21 @@ enum Files {
     Built(BuiltMedia),
 }
 
+/// Why the new partition at `off` on disk `n` has no volume.
+fn no_volume_reason(n: u32, off: u64) -> String {
+    let whole = crate::volume::all_volumes()
+        .into_iter()
+        .any(|(_, ext)| ext.is_ok_and(|v| v.iter().any(|e| e.disk == n && e.offset == 0)));
+    if whole {
+        format!(
+            "the new partition at {off} did not appear: Windows still treats disk {n} as one whole-disk volume (removable media). \
+             Unplug the stick, plug it in again and write it again"
+        )
+    } else {
+        format!("the new partition at {off} did not appear (unplug the stick, plug it in again and write it again)")
+    }
+}
+
 pub fn write_usb(prep: &UsbPrep, ui: &dyn JobUi) -> Result<String, String> {
     let t0 = Instant::now();
     let n = prep.check.disk.number;
@@ -552,7 +567,7 @@ pub fn write_usb(prep: &UsbPrep, ui: &dyn JobUi) -> Result<String, String> {
     let offs: Vec<u64> = fresh.layout.iter().map(|p| p.0).collect();
     let vols: Vec<String> = offs
         .iter()
-        .map(|o| volume_at(n, *o).ok_or_else(|| format!("the new partition at {o} did not appear")))
+        .map(|o| volume_at(n, *o).ok_or_else(|| no_volume_reason(n, *o)))
         .collect::<Result<_, _>>()?;
     let now = query_disk(n).map_err(|e| format!("cannot re-check disk {n}: {e}"))?;
     if !same_disk(&now, &fresh.check.disk) || now.partitions.iter().map(|p| p.offset).collect::<Vec<_>>() != offs {

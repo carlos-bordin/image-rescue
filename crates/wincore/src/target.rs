@@ -402,9 +402,12 @@ impl DiskTarget {
     /// active), all 1 MiB-aligned, below 2 TiB. Zeroes the first MiB of every new partition and
     /// the last MiB of the disk (a stale backup GPT there would make tools see a GPT disk).
     /// Erases the partition table and writes a new MBR one with `parts` (offset, length, type,
-    /// active): Windows' offline / read-only marks cleared, CREATE_DISK (the old partitions
-    /// and volumes go first, so nothing can block the next writes), partition starts and the
-    /// end of the disk zeroed, layout set. Returns notes for the log.
+    /// active). Order matters on removable media: while the old volumes are locked, Windows'
+    /// offline / read-only marks are cleared and the partition starts and the end of the disk
+    /// zeroed; then the new table is written in one go (CREATE_DISK only for a non-MBR disk,
+    /// immediately followed by the layout, no re-read in between). A removable disk that
+    /// Windows sees without partitions even for a moment gets a whole-disk "superfloppy"
+    /// volume, and the new partitions then stay offline. Returns notes for the log.
     pub fn write_new_mbr(&mut self, parts: &[(u64, u64, u8, bool)]) -> io::Result<Vec<String>> {
         use windows_sys::Win32::System::Ioctl::*;
         if parts.is_empty() || parts.len() > 4 {
@@ -416,17 +419,8 @@ impl DiskTarget {
             }
         }
         let mut notes = self.make_online_writable()?;
-        let h = self.h()?;
-        let mut create: CREATE_DISK = unsafe { std::mem::zeroed() };
-        create.PartitionStyle = PARTITION_STYLE_MBR;
-        create.Anonymous.Mbr = CREATE_DISK_MBR { Signature: new_guid().data1 | 1 };
-        let cb = unsafe {
-            std::slice::from_raw_parts(&create as *const _ as *const u8, std::mem::size_of::<CREATE_DISK>())
-        };
-        ioctl(h, IOCTL_DISK_CREATE_DISK, cb, &mut []).map_err(|e| io_err(format!("creating the MBR failed: {e}")))?;
-        ioctl(h, IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut [])?;
-        // Old file system starts at the new partition offsets (format would not need it, but a
-        // stale boot sector could be mounted before format runs).
+        // Old file system starts at the new partition offsets: a stale boot sector could be
+        // mounted before format runs.
         for (off, _, _, _) in parts {
             let mut z = AlignedBuf::new(MIB as usize);
             self.write_sectors(*off, z.as_mut_slice())?;
@@ -456,17 +450,25 @@ impl DiskTarget {
             }
         }
         let h = self.h()?;
+        let signature = new_guid().data1 | 1;
         let mut cur = vec![0u8; 64 * 1024];
-        ioctl(h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut cur)?;
-        let sig = unsafe { (*(cur.as_ptr() as *const DRIVE_LAYOUT_INFORMATION_EX)).Anonymous.Mbr };
-        // MBR layouts are passed in groups of 4 entries.
+        let is_mbr = ioctl(h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut cur).is_ok()
+            && unsafe { (*(cur.as_ptr() as *const DRIVE_LAYOUT_INFORMATION_EX)).PartitionStyle } == PARTITION_STYLE_MBR as u32;
+        if !is_mbr {
+            let mut create: CREATE_DISK = unsafe { std::mem::zeroed() };
+            create.PartitionStyle = PARTITION_STYLE_MBR;
+            create.Anonymous.Mbr = CREATE_DISK_MBR { Signature: signature };
+            let cb = unsafe { std::slice::from_raw_parts(&create as *const _ as *const u8, std::mem::size_of::<CREATE_DISK>()) };
+            ioctl(h, IOCTL_DISK_CREATE_DISK, cb, &mut []).map_err(|e| io_err(format!("creating the MBR failed: {e}")))?;
+        }
+        // MBR layouts are passed in groups of 4 entries; all 4 rewritten (old ones cleared).
         let hdr = std::mem::offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry);
         let esz = std::mem::size_of::<PARTITION_INFORMATION_EX>();
         let mut buf = vec![0u8; hdr + esz * 4];
         let li = unsafe { &mut *(buf.as_mut_ptr() as *mut DRIVE_LAYOUT_INFORMATION_EX) };
         li.PartitionStyle = PARTITION_STYLE_MBR as u32;
         li.PartitionCount = 4;
-        li.Anonymous.Mbr = sig;
+        li.Anonymous.Mbr = DRIVE_LAYOUT_INFORMATION_MBR { Signature: signature, CheckSum: 0 };
         for i in 0..4 {
             let e = unsafe { &mut *(buf.as_mut_ptr().add(hdr + i * esz) as *mut PARTITION_INFORMATION_EX) };
             e.PartitionStyle = PARTITION_STYLE_MBR;
@@ -483,7 +485,6 @@ impl DiskTarget {
                 e.Anonymous.Mbr = m;
             }
         }
-        let h = self.h()?;
         ioctl(h, IOCTL_DISK_SET_DRIVE_LAYOUT_EX, &buf, &mut []).map_err(|e| io_err(format!("writing the partition table failed: {e}")))?;
         self.flush()?;
         notes.extend(self.io_note());

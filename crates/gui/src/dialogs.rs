@@ -955,6 +955,9 @@ impl Dialog for RepairBoot {
         };
         set_text(self.summary, &text);
         let ok = self.allowed();
+        if !(ok && self.need_typed) {
+            unsafe { ShowWindow(self.typed, SW_HIDE) };
+        }
         enable(self.typed, ok && self.need_typed);
         set_text(self.typed_label, if ok && self.need_typed { "This is a real disk. To confirm, type its disk number:" } else { "" });
         enable(self.ok, ok && self.typed_ok());

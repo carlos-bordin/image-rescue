@@ -1,4 +1,4 @@
-# New in this kit: Clone disk, Browse image (run by the owner on the test machine)
+# New in this kit: Clone disk, Browse image, Repair boot (run by the owner on the test machine)
 
 ## A. Browse an image (safe: writes only a new file)
 
@@ -24,3 +24,13 @@ as large as the used part of the source layout. Everything on the spare disk is 
 5. Shut down, remove the USB and the source disk, boot from the cloned disk.
 
 Report: time taken, whether the clone boots, `reagentc /info` in the booted clone, and the log pane text.
+
+## C. Repair boot (rescue USB, on a disk you can afford to lose, e.g. the clone from B)
+
+1. Boot the rescue USB. Select the cloned (or restored) disk, click **Repair boot...**.
+2. The dialog names the Windows partition and the EFI system partition it found. Type the disk
+   number, click **Rebuild boot files on disk N**.
+3. Shut down, boot from that disk.
+
+Report: does it boot, and is there a new "Windows Boot Manager" entry in the firmware boot menu
+(there should be one for that disk).

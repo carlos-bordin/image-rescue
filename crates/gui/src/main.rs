@@ -37,6 +37,7 @@ const ID_APPLY: i32 = 110;
 const ID_IMPORT: i32 = 111;
 const ID_BROWSE: i32 = 112;
 const ID_CLONE: i32 = 113;
+const ID_REPAIR: i32 = 114;
 
 const WM_JOB_PROGRESS: u32 = WM_APP + 1;
 const WM_JOB_MESSAGE: u32 = WM_APP + 2;
@@ -53,6 +54,7 @@ enum JobKind {
     Import,
     Browse,
     Clone,
+    Repair,
 }
 
 struct DiskRow {
@@ -67,6 +69,7 @@ struct Ctl {
     refresh: HWND,
     backup: HWND,
     clone: HWND,
+    repair: HWND,
     verify: HWND,
     restore: HWND,
     apply: HWND,
@@ -311,6 +314,7 @@ fn update_buttons() {
         enable(a.c.verify, !busy);
         enable(a.c.restore, !busy && virt);
         enable(a.c.apply, !busy && virt);
+        enable(a.c.repair, !busy && virt);
         enable(a.c.import, !busy);
         enable(a.c.browse, !busy);
         enable(a.c.newvhd, !busy);
@@ -365,6 +369,16 @@ fn act_backup(hwnd: HWND) {
             Ok(s)
         }),
     );
+}
+
+fn act_repair(_hwnd: HWND) {
+    let Some(d) = selected_disk() else { return };
+    let Some(prep) = dialogs::repair_boot(_hwnd, d.number) else {
+        log_line("boot repair cancelled; nothing was written");
+        return;
+    };
+    let n = d.number;
+    start_job(JobKind::Repair, &format!("Repair boot files on disk {n}"), Box::new(move |ui| wincore::wim::repair_boot(&prep, ui)));
 }
 
 fn act_clone(hwnd: HWND) {
@@ -675,7 +689,7 @@ fn layout(a: &App) {
     let mut y = list_top + list_h + px(8.0);
     let mut x = m;
     // Row 1: disk actions; row 2: image files and tools.
-    for (b, bw) in [(a.c.refresh, 80.0), (a.c.backup, 120.0), (a.c.clone, 110.0), (a.c.restore, 165.0), (a.c.apply, 160.0)] {
+    for (b, bw) in [(a.c.refresh, 80.0), (a.c.backup, 120.0), (a.c.clone, 110.0), (a.c.restore, 165.0), (a.c.apply, 160.0), (a.c.repair, 120.0)] {
         place(b, x, y, px(bw), bh);
         x += px(bw) + px(6.0);
     }
@@ -709,6 +723,7 @@ fn create_controls(hwnd: HWND) {
         refresh: button(hwnd, "Refresh", ID_REFRESH),
         backup: button(hwnd, "Back up disk...", ID_BACKUP),
         clone: button(hwnd, "Clone disk...", ID_CLONE),
+        repair: button(hwnd, "Repair boot...", ID_REPAIR),
         verify: button(hwnd, "Verify image...", ID_VERIFY),
         restore: button(hwnd, "Restore image to disk...", ID_RESTORE),
         apply: button(hwnd, "Apply Windows image...", ID_APPLY),
@@ -787,6 +802,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 ID_REFRESH => refresh_disks(),
                 ID_BACKUP => act_backup(hwnd),
                 ID_CLONE => act_clone(hwnd),
+                ID_REPAIR => act_repair(hwnd),
                 ID_VERIFY => act_verify(hwnd),
                 ID_RESTORE => act_restore(hwnd),
                 ID_NEWVHD => act_newvhd(hwnd),

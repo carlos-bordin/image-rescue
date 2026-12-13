@@ -909,3 +909,95 @@ pub fn apply_wim(owner: HWND, disk: u32) -> Option<wincore::wim::ApplyPrep> {
     let any = run_modal(owner, "Apply a Windows image to a disk", 900.0, 560.0, Box::new(d));
     any.downcast::<ApplyWim>().ok().and_then(|c| c.result)
 }
+
+// ---------------------------------------------------------------- boot repair
+
+struct RepairBoot {
+    disk: u32,
+    prep: Option<wincore::wim::BootRepairPrep>,
+    result: Option<wincore::wim::BootRepairPrep>,
+    need_typed: bool,
+    summary: HWND,
+    typed_label: HWND,
+    typed: HWND,
+    ok: HWND,
+    cancel: HWND,
+}
+
+impl RepairBoot {
+    fn typed_ok(&self) -> bool {
+        !self.need_typed || get_text(self.typed).trim() == self.disk.to_string()
+    }
+    fn allowed(&self) -> bool {
+        self.prep.as_ref().is_some_and(|p| !p.refused())
+    }
+}
+
+impl Dialog for RepairBoot {
+    fn fonts(&mut self, s: f32) {
+        send(self.summary, WM_SETFONT, mono_font(s) as usize, 1);
+    }
+
+    fn create(&mut self, h: HWND) {
+        self.summary = edit(h, "", 0, true);
+        self.typed_label = label(h, "");
+        self.typed = edit(h, "", ID_TYPED, false);
+        self.ok = button(h, &format!("Rebuild boot files on disk {}", self.disk), ID_OK);
+        self.cancel = button(h, "Cancel", ID_CANCEL);
+        let text = match wincore::wim::prepare_boot_repair(self.disk, wincore::pe::is_winpe()) {
+            Ok(p) => {
+                self.need_typed = p.check.disk.bus_type != wincore::target::BUS_FILE_BACKED_VIRTUAL;
+                let t = p.summary().join("\r\n");
+                self.prep = Some(p);
+                t
+            }
+            Err(e) => format!("Cannot use disk {}:\r\n{e}", self.disk),
+        };
+        set_text(self.summary, &text);
+        let ok = self.allowed();
+        enable(self.typed, ok && self.need_typed);
+        set_text(self.typed_label, if ok && self.need_typed { "This is a real disk. To confirm, type its disk number:" } else { "" });
+        enable(self.ok, ok && self.typed_ok());
+    }
+
+    fn layout(&self, w: i32, h: i32, s: f32) {
+        let px = |v: f32| (v * s) as i32;
+        let m = px(12.0);
+        let bottom = h - m - px(30.0);
+        place(self.summary, m, m, w - 2 * m, bottom - px(40.0) - m);
+        place(self.typed_label, m, bottom - px(30.0), w - 2 * m - px(90.0), px(22.0));
+        place(self.typed, w - m - px(80.0), bottom - px(34.0), px(80.0), px(24.0));
+        place(self.cancel, w - m - px(100.0), bottom, px(100.0), px(30.0));
+        place(self.ok, w - m - px(100.0) - px(8.0) - px(240.0), bottom, px(240.0), px(30.0));
+    }
+
+    fn command(&mut self, _h: HWND, id: i32, code: u32) -> bool {
+        match id {
+            ID_TYPED if code == EN_CHANGE => {
+                enable(self.ok, self.allowed() && self.typed_ok());
+                false
+            }
+            ID_OK => {
+                if !self.allowed() || !self.typed_ok() {
+                    return false;
+                }
+                self.result = self.prep.take();
+                true
+            }
+            ID_CANCEL => true,
+            _ => false,
+        }
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+/// Show what a boot repair of `disk` would do, confirm.
+pub fn repair_boot(owner: HWND, disk: u32) -> Option<wincore::wim::BootRepairPrep> {
+    let n = null_hwnd();
+    let d = RepairBoot { disk, prep: None, result: None, need_typed: false, summary: n, typed_label: n, typed: n, ok: n, cancel: n };
+    let any = run_modal(owner, "Repair Windows boot", 820.0, 340.0, Box::new(d));
+    any.downcast::<RepairBoot>().ok().and_then(|c| c.result)
+}

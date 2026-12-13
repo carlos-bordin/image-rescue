@@ -18,21 +18,25 @@ runtime UI pass (that still needs the VM, DESIGN 9b).
 | Safety | disk picker | protected disks (system, image drive, boot stick), typed disk number in WinPE, desktop restores only onto virtual disks, fresh re-check before write | **better** |
 | BitLocker | images volume content; options vary | decrypted view via VSS, clear refusal when locked, warning in result | match |
 | Other formats | `.mrimg` only | imports `.mrimg` (Reflect 8 full images), applies `.wim/.esd` | **better** |
+| Browse an image | mount as drive letter (driver) | restore into a read-only VHDX, Explorer opens (`export-vhdx --browse`; zero areas not written) | match (needs free space) |
+| Disk-to-disk clone | yes | `cimg clone`, GUI "Clone disk...", VSS source, grow, same gates as restore | match |
+| Boot repair | "Fix Windows boot problems" | `cimg boot-repair`, GUI "Repair boot..." (bcdboot onto the ESP, UEFI) | match (UEFI only) |
+| Backup size on the same disk | 20.86 GB (high) | 13.52 GB (max) on the owner's 61.6 GiB image; VSS shadow-storage files left out | **better** |
 | Portability | installer, service, drivers | one static `.exe`, no install, no service | **better** |
 
 ## Gaps, ranked by value for how the owner uses it (backup PCs, restore/clone onto other machines)
 
-1. **Browse an image / restore single files** (Macrium: mount image as a drive letter, Free).
+1. DONE 2026-12-13 (`export-vhdx`). **Browse an image / restore single files** (Macrium: mount image as a drive letter, Free).
    Plan: `cimg export-vhdx <img> <out.vhdx>` restores the image into a new dynamic VHDX (only
    data is written; same code path as a verified restore), and "Browse image..." in the GUI
    attaches it read-only and opens Explorer; "Detach test virtual disk..." closes it. Costs the
    data size in free space and restore time; a real block-device driver is out of scope. Also
    gives Macrium's "convert image to VHD" (boot the VHDX in Hyper-V to test an image).
-2. **Disk-to-disk clone** (Macrium Free). Today: backup + restore (two steps, needs space).
+2. DONE 2026-12-13 (`clone`). **Disk-to-disk clone** (Macrium Free). Today: backup + restore (two steps, needs space).
    Plan: stream the backup planner's extents straight into the restore target with the layout
    engine (grow supported), same gates as restore (virtual disks on the desktop, physical only
    in WinPE with typed number). Reuses `plan_disk` + `RemapSink`; no image file.
-3. **Boot repair after restore** ("Fix Windows boot problems", Free). Plan: `bcdboot` from the
+3. DONE 2026-12-13 (`boot-repair`, GPT/UEFI only). **Boot repair after restore** ("Fix Windows boot problems", Free). Plan: `bcdboot` from the
    restored Windows onto the restored ESP, `/offline`, same rules as WIM apply (DESIGN 5/6);
    button in WinPE "Repair boot of disk N". Needed when the ESP was lost or the target firmware
    differs; a same-mode restore already boots (owner verified).

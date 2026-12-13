@@ -425,3 +425,154 @@ pub fn apply_to_disk(prep: &ApplyPrep, ui: &dyn JobUi) -> Result<String, String>
         boot
     ))
 }
+
+// ---------------------------------------------------------------- boot repair
+
+/// A confirmed boot repair: rebuild the UEFI boot files of the Windows on `disk` with bcdboot
+/// (Macrium's "Fix Windows boot problems"). Only the EFI system partition's files change; the
+/// partition is briefly marked as basic data so it can get a drive letter, then marked back.
+pub struct BootRepairPrep {
+    pub check: TargetCheck,
+    pub allow_physical: bool,
+    /// Offsets of the EFI system partition and the Windows partition.
+    pub esp: Option<u64>,
+    pub windows: Option<u64>,
+    pub problems: Vec<String>,
+}
+
+impl BootRepairPrep {
+    pub fn refused(&self) -> bool {
+        !self.check.refusals.is_empty() || !self.problems.is_empty() || self.esp.is_none() || self.windows.is_none()
+    }
+
+    pub fn summary(&self) -> Vec<String> {
+        let d = &self.check.disk;
+        let num = |off: Option<u64>| d.partitions.iter().find(|p| Some(p.offset) == off).map(|p| p.number).unwrap_or(0);
+        let mut v = vec![format!("Disk {} - {} {} [{}], serial '{}', {}", d.number, d.vendor, d.model, d.bus_name(), d.serial, fmt_bytes(d.size))];
+        if let (Some(e), Some(w)) = (self.esp, self.windows) {
+            v.push(format!("Windows: partition {} (at {}); EFI system partition: partition {} (at {})", num(Some(w)), w, num(Some(e)), e));
+            v.push("bcdboot rebuilds the boot files (BCD store, boot manager, fallback BOOTX64.EFI) on the EFI system partition from that Windows. Nothing else is written.".into());
+            v.push(if crate::pe::is_winpe() && d.bus_type != BUS_FILE_BACKED_VIRTUAL {
+                "This computer's firmware boot menu gets a Windows Boot Manager entry for this disk.".into()
+            } else {
+                "This computer's firmware boot menu is not changed (/nofirmwaresync); the 2011-signed boot files from that Windows are used (/offline).".into()
+            });
+        }
+        for w in &self.check.warnings {
+            v.push(format!("note: {w}"));
+        }
+        for p in &self.problems {
+            v.push(format!("REFUSED: {p}"));
+        }
+        for r in &self.check.refusals {
+            v.push(format!("REFUSED: {r}"));
+        }
+        v
+    }
+}
+
+const ESP_TYPE_STR: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
+const DATA_TYPE_STR: &str = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7";
+
+/// Read-only: finds the EFI system partition and the Windows partition on `disk` and runs the
+/// same target gates as a restore (protected disks, virtual disks only on the desktop).
+pub fn prepare_boot_repair(disk: u32, allow_physical: bool) -> Result<BootRepairPrep, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let d = query_disk(disk).map_err(|e| format!("cannot open disk {disk}: {e}"))?;
+    let check = check_target(disk, &exe, d.sector_size, &mut |_| Ok(Vec::new()), &CheckOptions { allow_physical })
+        .map_err(|e| format!("cannot check disk {disk}: {e}"))?;
+    let mut problems = Vec::new();
+    let d = &check.disk;
+    if !matches!(d.style, crate::disk::Style::Gpt) {
+        problems.push("only GPT (UEFI) disks can be repaired for now".into());
+    }
+    let esps: Vec<u64> = d.partitions.iter().filter(|p| p.type_guid.eq_ignore_ascii_case(ESP_TYPE_STR)).map(|p| p.offset).collect();
+    let esp = match esps.as_slice() {
+        [one] => Some(*one),
+        [] => {
+            problems.push("no EFI system partition on this disk".into());
+            None
+        }
+        _ => {
+            problems.push("more than one EFI system partition on this disk".into());
+            None
+        }
+    };
+    // A refused disk (e.g. this computer's own) is not probed: no temporary drive letters there.
+    if !check.refusals.is_empty() {
+        return Ok(BootRepairPrep { esp, windows: None, problems, check, allow_physical });
+    }
+    let mut wins = Vec::new();
+    for p in d.partitions.iter().filter(|p| p.type_guid.eq_ignore_ascii_case(DATA_TYPE_STR)) {
+        let Some(vol) = volume_at(d.number, p.offset) else { continue };
+        let Ok(l) = TempLetter::mount(&vol) else { continue };
+        if Path::new(&format!("{}Windows\\System32\\config\\SYSTEM", l.root())).is_file() {
+            wins.push(p.offset);
+        }
+    }
+    let windows = match wins.as_slice() {
+        [one] => Some(*one),
+        [] => {
+            problems.push("no partition with a Windows folder (Windows\\System32\\config\\SYSTEM) on this disk".into());
+            None
+        }
+        _ => {
+            problems.push("more than one Windows installation on this disk; repair it with bcdboot by hand".into());
+            None
+        }
+    };
+    Ok(BootRepairPrep { check, allow_physical, esp, windows, problems })
+}
+
+/// Puts the ESP type back even when bcdboot fails halfway.
+struct EspTypeGuard<'a>(&'a DiskInfo, u64, bool);
+
+impl Drop for EspTypeGuard<'_> {
+    fn drop(&mut self) {
+        if self.2 {
+            let _ = set_gpt_type(self.0, self.1, ESP_TYPE);
+        }
+    }
+}
+
+pub fn repair_boot(prep: &BootRepairPrep, ui: &dyn JobUi) -> Result<String, String> {
+    let n = prep.check.disk.number;
+    let fresh = prepare_boot_repair(n, prep.allow_physical)?;
+    if fresh.refused() {
+        return Err(format!("disk {n} is refused:\n{}", fresh.summary().join("\n")));
+    }
+    if fresh.check.disk != prep.check.disk || fresh.esp != prep.esp || fresh.windows != prep.windows {
+        return Err(format!("disk {n} changed since you confirmed; nothing was written"));
+    }
+    let (esp, win) = (fresh.esp.unwrap(), fresh.windows.unwrap());
+    let d = &fresh.check.disk;
+    ui.progress(Stage::Apply, 0, 3);
+    ui.message("giving the EFI system partition a temporary drive letter...");
+    set_gpt_type(d, esp, DATA_TYPE)?;
+    let guard = EspTypeGuard(d, esp, true);
+    let esp_vol = volume_at(n, esp).ok_or("the EFI system partition did not appear as a volume")?;
+    let win_vol = volume_at(n, win).ok_or("the Windows partition is not a volume")?;
+    let s = TempLetter::mount(&esp_vol)?;
+    let w = TempLetter::mount(&win_vol)?;
+    ui.progress(Stage::Apply, 1, 3);
+    let windir = format!("{}Windows", w.root());
+    let sd = s.drive();
+    let mut args = vec![windir.as_str(), "/s", sd.as_str(), "/f", "UEFI"];
+    if !crate::pe::is_winpe() || d.bus_type == BUS_FILE_BACKED_VIRTUAL {
+        args.extend(["/nofirmwaresync", "/offline"]);
+    }
+    ui.message(&format!("bcdboot {}", args.join(" ")));
+    run("bcdboot.exe", &args).map_err(|e| format!("bcdboot failed: {e}"))?;
+    ui.progress(Stage::Apply, 2, 3);
+    drop(w);
+    drop(s);
+    if let Some(l) = existing_letter(&esp_vol) {
+        let mp = wide(&format!("{l}:\\"));
+        unsafe { windows_sys::Win32::Storage::FileSystem::DeleteVolumeMountPointW(mp.as_ptr()) };
+    }
+    std::mem::forget(guard);
+    ui.message("marking the partition as the EFI system partition again...");
+    set_gpt_type(d, esp, ESP_TYPE)?;
+    ui.progress(Stage::Apply, 3, 3);
+    Ok(format!("Boot files rebuilt on disk {n} (bcdboot succeeded); the firmware boot menu of this computer was {}.", if args.contains(&"/nofirmwaresync") { "not changed" } else { "given an entry for it" }))
+}

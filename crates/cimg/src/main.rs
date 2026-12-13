@@ -26,6 +26,7 @@ USAGE:
   cimg import-mrimg <in.mrimg> <out.cimg> [--preset ..] [--no-verify]
   cimg wim-info <file.wim|.esd>
   cimg wim-apply <file.wim|.esd> <index> <disk#> [--yes] [--allow-physical]   (erase disk, UEFI/GPT, apply, bcdboot; dry run without --yes)
+  cimg boot-repair <disk#> [--yes] [--allow-physical]   (rebuild UEFI boot files with bcdboot; dry run without --yes)
   cimg restore-disk <image.cimg> <disk#> [--yes] [--grow PART#] [--allow-physical]
                                         [--zero-unallocated] [--skip-verify]
 
@@ -511,6 +512,25 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             let msg = wincore::wim::apply_to_disk(&prep, &CliUi::new())?;
             println!("{msg}");
+            Ok(())
+        }
+        "boot-repair" => {
+            if pos.len() != 1 {
+                return Err(USAGE.into());
+            }
+            let n: u32 = pos[0].parse().map_err(|_| "disk number expected")?;
+            let prep = wincore::wim::prepare_boot_repair(n, flag(rest, "--allow-physical"))?;
+            for l in prep.summary() {
+                println!("{l}");
+            }
+            if prep.refused() {
+                return Err("disk refused; nothing was written".into());
+            }
+            if !flag(rest, "--yes") {
+                println!("dry run: nothing written. Add --yes to rebuild the boot files on disk {n}.");
+                return Ok(());
+            }
+            println!("{}", wincore::wim::repair_boot(&prep, &CliUi::new())?);
             Ok(())
         }
         "rescue-iso" => {

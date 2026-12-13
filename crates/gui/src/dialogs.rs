@@ -1021,10 +1021,21 @@ pub fn repair_boot(owner: HWND, disk: u32) -> Option<wincore::wim::BootRepairPre
 // ---------------------------------------------------------------- rescue USB
 
 const ID_DATA: i32 = 307;
+const ID_SOURCE: i32 = 308;
+const ID_BOOTEX: i32 = 309;
+const ID_USB_DRIVERS: i32 = 310;
 
 struct UsbWriter {
     targets: Vec<(u32, String)>,
     iso: Option<PathBuf>,
+    /// None = the ADK can build the media here; Some(why) = it cannot (ISO only).
+    no_build: Option<String>,
+    l_source: HWND,
+    source: HWND,
+    bootex: HWND,
+    l_drv: HWND,
+    drivers: HWND,
+    drv_browse: HWND,
     prep: Option<wincore::usb::UsbPrep>,
     result: Option<wincore::usb::UsbPrep>,
     need_typed: bool,
@@ -1055,13 +1066,44 @@ impl UsbWriter {
         self.prep.as_ref().is_some_and(|p| !p.refused())
     }
 
+    fn building(&self) -> bool {
+        self.no_build.is_none() && combo_sel(self.source) == 0
+    }
+
+    /// The media source as the controls say now (None = no ISO chosen yet).
+    fn source_now(&self) -> Option<wincore::usb::UsbSource> {
+        if self.building() {
+            let drv = get_text(self.drivers).trim().to_string();
+            let exe = std::env::current_exe().ok()?;
+            Some(wincore::usb::UsbSource::Build(wincore::rescue::RescueOptions {
+                out: PathBuf::new(),
+                bootex: checked(self.bootex),
+                drivers: if drv.is_empty() { None } else { Some(PathBuf::from(drv)) },
+                exe_dir: exe.parent()?.to_path_buf(),
+            }))
+        } else {
+            self.iso.clone().map(wincore::usb::UsbSource::Iso)
+        }
+    }
+
     fn recompute(&mut self) {
         self.prep = None;
         self.need_typed = false;
-        let text = match (&self.iso, self.disk()) {
+        let b = self.building();
+        for (c, on) in [(self.file, !b), (self.browse, !b), (self.bootex, b), (self.drivers, b), (self.drv_browse, b)] {
+            enable(c, on);
+        }
+        let src = self.source_now();
+        let text = match (&src, self.disk()) {
             (None, _) => "Choose the rescue ISO (ImageRescue-rescue.iso).".to_string(),
-            (Some(_), None) => "Choose the USB stick in the list above. Everything on it will be erased.".to_string(),
-            (Some(iso), Some(n)) => match wincore::usb::prepare_usb(iso, n, checked(self.data), true) {
+            (Some(_), None) => {
+                let mut t = "Choose the USB stick in the list above. Everything on it will be erased.".to_string();
+                if let Some(why) = &self.no_build {
+                    t.push_str(&format!("\r\n\r\nBuilding the rescue media here is not possible ({why}), so a rescue ISO is needed."));
+                }
+                t
+            }
+            (Some(src), Some(n)) => match wincore::usb::prepare_usb(src, n, checked(self.data), true) {
                 Ok(p) => {
                     self.need_typed = p.check.disk.bus_type != wincore::target::BUS_FILE_BACKED_VIRTUAL;
                     let t = p.summary().join("\r\n");
@@ -1090,6 +1132,17 @@ impl Dialog for UsbWriter {
     }
 
     fn create(&mut self, h: HWND) {
+        self.l_source = label(h, "Rescue media:");
+        self.source = combo(h, ID_SOURCE);
+        let mut items = vec!["Build it now from the Windows ADK (no ISO needed)".to_string(), "Copy it from a rescue ISO file".to_string()];
+        if let Some(why) = &self.no_build {
+            items = vec![format!("Copy it from a rescue ISO file (building here is not possible: {why})")];
+        }
+        combo_set(self.source, &items, 0);
+        self.bootex = checkbox(h, "Use boot files signed with the 2023 Microsoft certificate (only for PCs whose firmware trusts it)", ID_BOOTEX, false);
+        self.l_drv = label(h, "Extra drivers:");
+        self.drivers = edit(h, "", 0, false);
+        self.drv_browse = button(h, "Choose...", ID_USB_DRIVERS);
         self.l_file = label(h, "Rescue ISO:");
         self.file = edit(h, "", 0, false);
         self.browse = button(h, "Choose...", ID_BROWSE);
@@ -1114,10 +1167,19 @@ impl Dialog for UsbWriter {
         let px = |v: f32| (v * s) as i32;
         let m = px(12.0);
         let lw = px(110.0);
-        place(self.l_file, m, m + px(4.0), lw, px(20.0));
-        place(self.file, m + lw, m, w - 3 * m - lw - px(100.0), px(24.0));
-        place(self.browse, w - m - px(100.0), m - px(1.0), px(100.0), px(27.0));
-        let y = m + px(38.0);
+        place(self.l_source, m, m + px(4.0), lw, px(20.0));
+        place(self.source, m + lw, m, w - 2 * m - lw, px(200.0));
+        let y = m + px(34.0);
+        place(self.bootex, m + lw, y, w - 2 * m - lw, px(22.0));
+        let y = y + px(28.0);
+        place(self.l_drv, m + lw, y + px(4.0), px(100.0), px(20.0));
+        place(self.drivers, m + lw + px(100.0), y, w - 3 * m - lw - px(200.0), px(24.0));
+        place(self.drv_browse, w - m - px(100.0), y - px(1.0), px(100.0), px(27.0));
+        let y = y + px(34.0);
+        place(self.l_file, m, y + px(4.0), lw, px(20.0));
+        place(self.file, m + lw, y, w - 3 * m - lw - px(100.0), px(24.0));
+        place(self.browse, w - m - px(100.0), y - px(1.0), px(100.0), px(27.0));
+        let y = y + px(38.0);
         place(self.l_target, m, y + px(4.0), lw, px(20.0));
         place(self.target, m + lw, y, w - 2 * m - lw, px(300.0));
         let y = y + px(34.0);
@@ -1143,11 +1205,22 @@ impl Dialog for UsbWriter {
                 }
                 false
             }
-            ID_TARGET if code == CBN_SELCHANGE => {
+            ID_TARGET | ID_SOURCE if code == CBN_SELCHANGE => {
                 self.recompute();
                 false
             }
-            ID_DATA => {
+            ID_USB_DRIVERS => {
+                // No folder picker in plain Win32: pick any .inf, its folder (and subfolders) is used.
+                let f = [("Driver files (*.inf)", "*.inf")];
+                if let Some(p) = file_dialog(h, false, "Pick any .inf file in the drivers folder", &f, "inf", "") {
+                    if let Some(dir) = p.parent() {
+                        set_text(self.drivers, &dir.to_string_lossy());
+                        self.recompute();
+                    }
+                }
+                false
+            }
+            ID_DATA | ID_BOOTEX => {
                 self.recompute();
                 false
             }
@@ -1157,6 +1230,11 @@ impl Dialog for UsbWriter {
             }
             ID_OK => {
                 if !self.allowed() || !self.typed_ok() {
+                    return false;
+                }
+                // A typed-in drivers folder is only checked here: show the plan for it first.
+                if self.prep.as_ref().map(|p| Some(&p.source)) != Some(self.source_now().as_ref()) {
+                    self.recompute();
                     return false;
                 }
                 self.result = self.prep.take();
@@ -1172,15 +1250,27 @@ impl Dialog for UsbWriter {
     }
 }
 
-/// Choose the rescue ISO and the USB stick, show the plan, confirm. `targets` = USB/SD disks
-/// (and test virtual disks).
+/// Choose the rescue media (built now, or a rescue ISO) and the USB stick, show the plan,
+/// confirm. `targets` = USB/SD disks (and test virtual disks).
 pub fn rescue_usb(owner: HWND, iso: Option<PathBuf>, targets: Vec<(u32, String)>) -> Option<wincore::usb::UsbPrep> {
     let n = null_hwnd();
     let mut list = vec![(NO_TARGET, "Choose the USB stick...".to_string())];
     list.extend(targets);
+    let no_build = if wincore::pe::is_winpe() {
+        Some("no Windows ADK in the rescue environment".to_string())
+    } else {
+        wincore::rescue::find_adk().err().map(|e| e.split(". ").next().unwrap_or(&e).trim_end_matches('.').to_string())
+    };
     let d = UsbWriter {
         targets: list,
         iso,
+        no_build,
+        l_source: n,
+        source: n,
+        bootex: n,
+        l_drv: n,
+        drivers: n,
+        drv_browse: n,
         prep: None,
         result: None,
         need_typed: false,
@@ -1197,7 +1287,7 @@ pub fn rescue_usb(owner: HWND, iso: Option<PathBuf>, targets: Vec<(u32, String)>
         ok: n,
         cancel: n,
     };
-    let any = run_modal(owner, "Create a rescue USB stick", 900.0, 600.0, Box::new(d));
+    let any = run_modal(owner, "Create a rescue USB stick", 900.0, 680.0, Box::new(d));
     any.downcast::<UsbWriter>().ok().and_then(|c| c.result)
 }
 

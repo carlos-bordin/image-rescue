@@ -76,6 +76,7 @@ pub fn find_adk() -> Result<Adk, String> {
     Ok(Adk { pe, wim, oscdimg, dism })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RescueOptions {
     pub out: PathBuf,
     /// Boot files signed with "Windows UEFI CA 2023" instead of the 2011 CA.
@@ -86,6 +87,20 @@ pub struct RescueOptions {
     pub exe_dir: PathBuf,
 }
 
+/// The rescue media folder (what goes on the ISO or the USB stick), in a work folder that is
+/// deleted when this is dropped.
+pub struct BuiltMedia {
+    pub root: PathBuf,
+    pub summary: Vec<String>,
+    work: PathBuf,
+}
+
+impl Drop for BuiltMedia {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.work);
+    }
+}
+
 pub struct RescueReport {
     pub iso_bytes: u64,
     pub seconds: f64,
@@ -93,7 +108,7 @@ pub struct RescueReport {
 }
 
 /// `C:\ProgramData\ImageRescue\pebuild`: no spaces (oscdimg's -bootdata switch), machine-wide.
-fn build_root() -> PathBuf {
+pub(crate) fn build_root() -> PathBuf {
     PathBuf::from(std::env::var("ProgramData").unwrap_or("C:\\ProgramData".into()))
         .join("ImageRescue")
         .join("pebuild")
@@ -218,9 +233,9 @@ Put extra drivers (.inf with their files) in the drivers folder; they are loaded
 const DRIVERS_README: &str = "Drivers placed here (each .inf with its files, subfolders allowed) are loaded with drvload when the rescue environment starts.\r\n";
 
 /// Builds the rescue ISO. Needs administrator rights (DISM).
-pub fn build_iso(opts: &RescueOptions, ui: &dyn JobUi) -> Result<RescueReport, String> {
-    let t0 = Instant::now();
-    let total = 8u64;
+/// Builds the rescue media folder (steps 0-6 of the ISO build: WinPE + our programs + boot
+/// files). `opts.out` is not used. Progress: `Stage::Rescue`, `total` steps.
+pub fn build_media(opts: &RescueOptions, total: u64, ui: &dyn JobUi) -> Result<BuiltMedia, String> {
     let step = |n: u64, what: &str| {
         ui.progress(Stage::Rescue, n, total);
         ui.message(what);
@@ -236,9 +251,6 @@ pub fn build_iso(opts: &RescueOptions, ui: &dyn JobUi) -> Result<RescueReport, S
             return Err(format!("driver folder not found: {}", d.display()));
         }
     }
-    if !opts.out.extension().is_some_and(|x| x.eq_ignore_ascii_case("iso")) {
-        return Err("the output file name must end in .iso".into());
-    }
 
     step(0, "locating the Windows ADK...");
     let adk = find_adk()?;
@@ -250,7 +262,7 @@ pub fn build_iso(opts: &RescueOptions, ui: &dyn JobUi) -> Result<RescueReport, S
     let media = work.join("media");
     let mount = work.join("mount");
     let bins = work.join("bootbins");
-    let result = (|| -> Result<RescueReport, String> {
+    let result = (|| -> Result<Vec<String>, String> {
         step(1, "copying the WinPE boot files...");
         std::fs::create_dir_all(&mount).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(&bins).map_err(|e| e.to_string())?;
@@ -326,38 +338,55 @@ pub fn build_iso(opts: &RescueOptions, ui: &dyn JobUi) -> Result<RescueReport, S
         std::fs::write(media.join("drivers").join("README.txt"), DRIVERS_README).map_err(|e| e.to_string())?;
         check_cancel()?;
 
-        step(7, "writing the ISO file...");
-        if let Some(dir) = opts.out.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-        }
-        if opts.out.exists() {
-            std::fs::remove_file(&opts.out).map_err(|e| format!("cannot replace {}: {e}", opts.out.display()))?;
-        }
-        let efisys = if opts.bootex { "efisys_EX.bin" } else { "efisys.bin" };
-        let bootdata = format!(
-            "-bootdata:2#p0,e,b{}#pEF,e,b{}",
-            bins.join("etfsboot.com").display(),
-            bins.join(efisys).display()
-        );
-        let media_s = media.to_string_lossy().to_string();
-        let out_s = opts.out.to_string_lossy().to_string();
-        run(&adk.oscdimg.join("oscdimg.exe"), &[&bootdata, "-u1", "-udfver102", &media_s, &out_s])?;
-        let iso_bytes = std::fs::metadata(&opts.out).map(|m| m.len()).unwrap_or(0);
-        ui.progress(Stage::Rescue, total, total);
-
         let mut summary = vec![
             format!("WinPE {pe_version} (x64) from {}", adk.wim.display()),
             format!(
                 "UEFI boot manager signed by {}",
                 if opts.bootex { "Windows UEFI CA 2023 (for PCs that trust the 2023 certificate)" } else { "Microsoft Windows Production PCA 2011 (works on most PCs)" }
             ),
-            "boots on UEFI and legacy BIOS; write it to a USB stick with \"Create rescue USB...\"".into(),
         ];
         summary.extend(notes);
-        Ok(RescueReport { iso_bytes, seconds: 0.0, summary })
+        Ok(summary)
     })();
-    let _ = std::fs::remove_dir_all(&work);
-    let mut r = result?;
-    r.seconds = t0.elapsed().as_secs_f64();
-    Ok(r)
+    match result {
+        Ok(summary) => Ok(BuiltMedia { root: media, summary, work }),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&work);
+            Err(e)
+        }
+    }
+}
+
+pub fn build_iso(opts: &RescueOptions, ui: &dyn JobUi) -> Result<RescueReport, String> {
+    let t0 = Instant::now();
+    let total = 8u64;
+    if !opts.out.extension().is_some_and(|x| x.eq_ignore_ascii_case("iso")) {
+        return Err("the output file name must end in .iso".into());
+    }
+    let built = build_media(opts, total, ui)?;
+    let adk = find_adk()?;
+    let media = &built.root;
+    let bins = built.work.join("bootbins");
+    ui.progress(Stage::Rescue, 7, total);
+    ui.message("writing the ISO file...");
+    if let Some(dir) = opts.out.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    }
+    if opts.out.exists() {
+        std::fs::remove_file(&opts.out).map_err(|e| format!("cannot replace {}: {e}", opts.out.display()))?;
+    }
+    let efisys = if opts.bootex { "efisys_EX.bin" } else { "efisys.bin" };
+    let bootdata = format!(
+        "-bootdata:2#p0,e,b{}#pEF,e,b{}",
+        bins.join("etfsboot.com").display(),
+        bins.join(efisys).display()
+    );
+    let media_s = media.to_string_lossy().to_string();
+    let out_s = opts.out.to_string_lossy().to_string();
+    run(&adk.oscdimg.join("oscdimg.exe"), &[&bootdata, "-u1", "-udfver102", &media_s, &out_s])?;
+    let iso_bytes = std::fs::metadata(&opts.out).map(|m| m.len()).unwrap_or(0);
+    ui.progress(Stage::Rescue, total, total);
+    let mut summary = built.summary.clone();
+    summary.insert(2.min(summary.len()),"boots on UEFI and legacy BIOS; write it to a USB stick with \"Create rescue USB...\"".into());
+    Ok(RescueReport { iso_bytes, seconds: t0.elapsed().as_secs_f64(), summary })
 }

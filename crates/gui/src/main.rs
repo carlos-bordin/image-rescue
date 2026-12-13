@@ -664,7 +664,7 @@ fn act_cancel(hwnd: HWND) {
         return;
     }
     let msg = if kind == JobKind::Usb {
-        "Stop writing the rescue USB?\n\nThe stick will be left incomplete until it is written again."
+        "Stop the rescue USB?\n\nWhile the rescue media is still being built, nothing has been written to the stick yet. Once writing started, the stick is left incomplete until it is written again."
     } else if kind == JobKind::Clone {
         "Cancel the clone?\n\nThe target disk will be left incomplete and unusable until it is cloned or restored again."
     } else if kind == JobKind::Restore {

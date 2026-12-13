@@ -28,6 +28,7 @@ USAGE:
   cimg wim-apply <file.wim|.esd> <index> <disk#> [--yes] [--allow-physical]   (erase disk, UEFI/GPT, apply, bcdboot; dry run without --yes)
   cimg boot-repair <disk#> [--yes] [--allow-physical]   (rebuild UEFI boot files with bcdboot; dry run without --yes)
   cimg usb-write <rescue.iso> <disk#> [--yes] [--no-data] [--allow-physical]   (rescue USB stick without Rufus: MBR, FAT32 boot + NTFS Images partition; dry run without --yes)
+  cimg usb-write --build <disk#> [--bootex] [--drivers <folder>] [--yes] [--no-data] [--allow-physical]   (same, but builds the rescue media from the Windows ADK first, no ISO)
   cimg restore-disk <image.cimg|.mrimg> <disk#> [--yes] [--grow PART#] [--allow-physical] [--no-readback]   (reads the disk back and compares unless --no-readback)
                                         [--zero-unallocated] [--skip-verify]
 
@@ -536,11 +537,24 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         "usb-write" => {
-            if pos.len() != 2 {
+            // cimg usb-write <rescue.iso> <disk#> ... | cimg usb-write --build <disk#> [--bootex] [--drivers <folder>] ...
+            let build = flag(rest, "--build");
+            if pos.len() != if build { 1 } else { 2 } {
                 return Err(USAGE.into());
             }
-            let n: u32 = pos[1].parse().map_err(|_| "disk number expected")?;
-            let prep = wincore::usb::prepare_usb(std::path::Path::new(pos[0]), n, !flag(rest, "--no-data"), flag(rest, "--allow-physical"))?;
+            let n: u32 = pos[pos.len() - 1].parse().map_err(|_| "disk number expected")?;
+            let source = if build {
+                let exe = std::env::current_exe()?;
+                wincore::usb::UsbSource::Build(wincore::rescue::RescueOptions {
+                    out: std::path::PathBuf::new(),
+                    bootex: flag(rest, "--bootex"),
+                    drivers: opt(rest, "--drivers").map(std::path::PathBuf::from),
+                    exe_dir: exe.parent().unwrap_or(std::path::Path::new(".")).to_path_buf(),
+                })
+            } else {
+                wincore::usb::UsbSource::Iso(std::path::PathBuf::from(pos[0]))
+            };
+            let prep = wincore::usb::prepare_usb(&source, n, !flag(rest, "--no-data"), flag(rest, "--allow-physical"))?;
             for l in prep.summary() {
                 println!("{l}");
             }

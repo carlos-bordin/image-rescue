@@ -29,7 +29,7 @@ fn io_err(msg: String) -> io::Error {
 }
 
 /// Disks holding the volume that contains `path` (all extents).
-fn disks_of_path(path: &Path) -> io::Result<Vec<u32>> {
+pub(crate) fn disks_of_path(path: &Path) -> io::Result<Vec<u32>> {
     let w = wide(&path.to_string_lossy());
     let mut mount = [0u16; 1024];
     let mut vol = [0u16; 128];

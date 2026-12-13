@@ -31,7 +31,7 @@ built:   $($exe.LastWriteTime.ToString('yyyy-MM-dd HH:mm'))
 sha256 ImageRescue.exe: $((Get-FileHash $exe.FullName).Hash)
 
 Start: double-click ImageRescue.exe (accept the administrator prompt).
-Rescue USB: write ImageRescue-2011.iso with Rufus (ISO Image mode), or make one with "Create rescue ISO...".
+Rescue USB: write ImageRescue-rescue.iso (2011-signed; the -2023 one is for PCs that only trust the 2023 CA) with Rufus (ISO Image mode), or make one with "Create rescue ISO...".
 Test steps: BOOT-TEST.md, WIM-TEST.md
 "@ | Set-Content -Encoding utf8 (Join-Path $kit 'VERSION.txt')
 

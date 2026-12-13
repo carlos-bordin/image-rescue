@@ -194,6 +194,51 @@ impl SourceLayout {
         self.parts.iter().map(|p| p.offset + p.len).max().unwrap_or(0)
     }
 
+    /// End of the usable area on a target of `target_size` bytes (before the backup GPT), and
+    /// for GPT the target's last LBA and backup entry array LBA.
+    fn usable_end(&self, target_size: u64) -> Result<(u64, Option<(u64, u64)>)> {
+        let s = self.sector;
+        Ok(match self.scheme {
+            Scheme::Mbr => (target_size.min((u32::MAX as u64 + 1) * s), None),
+            Scheme::Gpt => {
+                let h = &self.gpt_header;
+                let es = (le32(h, 80) as u64 * le32(h, 84) as u64).div_ceil(s);
+                let last_lba = target_size / s - 1;
+                let backup_entries = last_lba
+                    .checked_sub(es + 1)
+                    .ok_or_else(|| bad("target too small for a GPT"))?
+                    + 1;
+                ((backup_entries) * s, Some((last_lba, backup_entries)))
+            }
+        })
+    }
+
+    /// Shrink on restore: the largest length (whole MiB) partition `part` may have so that
+    /// `plan_with(target_size, Some(part))` fits, the partitions after it moved left.
+    pub fn shrink_room(&self, target_size: u64, part: u32) -> Result<u64> {
+        const ALIGN: i64 = 1 << 20;
+        let gp = self.parts.iter().find(|p| p.number == part).ok_or_else(|| bad(format!("no partition {part}")))?;
+        let grow_end = gp.offset + gp.len;
+        let (area_end, _) = self.usable_end(target_size)?;
+        let later: Vec<&Part> = self.parts.iter().filter(|p| p.offset >= grow_end).collect();
+        if self.parts.iter().any(|p| p.offset > gp.offset && p.offset < grow_end) {
+            return Err(bad("partitions overlap"));
+        }
+        let limit = match later.iter().map(|p| p.offset).min() {
+            None => area_end as i64,
+            Some(next) => {
+                let end = self.parts_end() as i64;
+                let delta = (area_end as i64 - end).div_euclid(ALIGN) * ALIGN;
+                next as i64 + delta
+            }
+        };
+        let room = (limit - gp.offset as i64).div_euclid(ALIGN) * ALIGN;
+        if room <= 0 {
+            return Err(bad(format!("the partitions after partition {part} alone do not fit on the target")));
+        }
+        Ok(room as u64)
+    }
+
     /// Plans the restore onto a target of `target_size` bytes (partitions keep their offsets).
     pub fn plan(&self, target_size: u64) -> Result<LayoutPlan> {
         self.plan_with(target_size, None)
@@ -201,7 +246,9 @@ impl SourceLayout {
 
     /// Like `plan`; with `grow = Some(n)` every partition after partition `n` is moved to the
     /// end of the target (1 MiB aligned), leaving free space right after `n` so it can be
-    /// extended once restored. The partition table entry of `n` itself is not changed.
+    /// extended once restored. The partition table entry of `n` itself is not changed. On a
+    /// smaller target those partitions move towards the start instead (into the free space
+    /// behind a shrunk `n`), as long as they still lie after `n`.
     pub fn plan_with(&self, target_size: u64, grow: Option<u32>) -> Result<LayoutPlan> {
         const ALIGN: u64 = 1 << 20;
         let s = self.sector;
@@ -235,29 +282,18 @@ impl SourceLayout {
             }
         }
         let end = self.parts_end();
+        let signed = |v: u64| i64::try_from(v).map_err(|_| bad("disk too large"));
         // End of the usable area on the target.
-        let (area_end, gpt_geo) = match self.scheme {
-            Scheme::Mbr => (target_size.min((u32::MAX as u64 + 1) * s), None),
-            Scheme::Gpt => {
-                let h = &self.gpt_header;
-                let es = (le32(h, 80) as u64 * le32(h, 84) as u64).div_ceil(s);
-                let last_lba = target_size / s - 1;
-                let backup_entries = last_lba
-                    .checked_sub(es + 1)
-                    .ok_or_else(|| bad("target too small for a GPT"))?
-                    + 1;
-                ((backup_entries) * s, Some((last_lba, backup_entries)))
-            }
-        };
-        if end > area_end {
+        let (area_end, gpt_geo) = self.usable_end(target_size)?;
+        if end > area_end && grow.is_none() {
             return Err(bad(format!(
                 "the partitions need {end} bytes{}, the target has {target_size}",
                 if gpt_geo.is_some() { " plus the backup GPT" } else { "" }
             )));
         }
 
-        // Moves for Grow.
-        let mut delta = 0u64;
+        // Moves for Grow (signed: towards the start on a smaller target).
+        let mut delta = 0i64;
         let mut grow_end = end;
         let mut notes = Vec::new();
         if let Some(g) = grow {
@@ -275,16 +311,24 @@ impl SourceLayout {
             {
                 return Err(bad("grow is not supported on MBR disks with an extended partition"));
             }
-            let room = area_end - end;
+            let room = signed(area_end)? - signed(end)?;
             let moved: Vec<&Part> = self.parts.iter().filter(|p| p.offset >= grow_end).collect();
             let free_after = if moved.is_empty() {
                 room
             } else {
-                delta = room / ALIGN * ALIGN;
+                // Whole MiB steps (floor, also when negative) keep the moved partitions aligned.
+                delta = room.div_euclid(ALIGN as i64) * ALIGN as i64;
                 let next = moved.iter().map(|p| p.offset).min().unwrap();
-                next + delta - grow_end
+                signed(next)? + delta - signed(grow_end)?
             };
-            if (moved.is_empty() && room == 0) || (!moved.is_empty() && delta == 0) {
+            if free_after < 0 {
+                return Err(bad(format!(
+                    "the partitions need {} more bytes than the target has (partition {g} would have to be {} bytes smaller)",
+                    -free_after,
+                    -free_after
+                )));
+            }
+            if free_after == 0 && delta >= 0 {
                 return Err(bad(format!("no room to grow partition {g}: the target is not larger")));
             }
             let nums: Vec<u32> = moved.iter().map(|p| p.number).collect();
@@ -294,12 +338,15 @@ impl SourceLayout {
             ));
         }
         let moves = |p: &Part| if grow.is_some() && p.offset >= grow_end { delta } else { 0 };
-        let target_parts: Vec<_> = self.parts.iter().map(|p| (p.number, p.offset + moves(p), p.len)).collect();
+        let shift = |v: u64, d: i64| (v as i64 + d) as u64;
+        let target_parts: Vec<_> = self.parts.iter().map(|p| (p.number, shift(p.offset, moves(p)), p.len)).collect();
         let mut regions = vec![Region { src: 0, len: grow_end.min(end), dst: 0 }];
         if end > grow_end {
-            regions.push(Region { src: grow_end, len: end - grow_end, dst: grow_end + delta });
+            // Moving left, the gap behind `grow` is not copied (it would land on `grow` itself).
+            let from = if delta < 0 { self.parts.iter().filter(|p| p.offset >= grow_end).map(|p| p.offset).min().unwrap_or(grow_end) } else { grow_end };
+            regions.push(Region { src: from, len: end - from, dst: shift(from, delta) });
         }
-        let new_end = end + delta;
+        let new_end = shift(end, delta);
         let kind = if target_size > self.disk_size { "larger" } else if target_size < self.disk_size { "smaller" } else { "same-size" };
 
         match self.scheme {
@@ -308,11 +355,11 @@ impl SourceLayout {
                     notes.push("MBR cannot address space beyond 2 TiB; it stays unused".into());
                 }
                 let mut overrides = Vec::new();
-                if delta > 0 {
+                if delta != 0 {
                     let mut mbr = self.mbr.clone();
-                    for p in self.parts.iter().filter(|p| moves(p) > 0) {
+                    for p in self.parts.iter().filter(|p| moves(p) != 0) {
                         let o = 446 + 16 * (p.number as usize - 1);
-                        put32(&mut mbr, o + 8, ((p.offset + delta) / s) as u32);
+                        put32(&mut mbr, o + 8, (shift(p.offset, delta) / s) as u32);
                     }
                     overrides.push((0, mbr));
                 }
@@ -331,10 +378,10 @@ impl SourceLayout {
                     return Err(bad("target too small for the GPT"));
                 }
                 let mut entries = self.gpt_entries.clone();
-                for p in self.parts.iter().filter(|p| moves(p) > 0) {
+                for p in self.parts.iter().filter(|p| moves(p) != 0) {
                     let o = (p.number as usize - 1) * esz;
-                    let d = delta / s;
-                    let (f, l) = (le64(&entries, o + 32) + d, le64(&entries, o + 40) + d);
+                    let d = delta / s as i64;
+                    let (f, l) = ((le64(&entries, o + 32) as i64 + d) as u64, (le64(&entries, o + 40) as i64 + d) as u64);
                     put64(&mut entries, o + 32, f);
                     put64(&mut entries, o + 40, l);
                 }

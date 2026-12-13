@@ -305,3 +305,82 @@ fn boot_mode_from_layout() {
     let mbr_uefi = mbr_disk(32 * MIB, &[(MIB, 4 * MIB, 0xEF), (5 * MIB, 20 * MIB, 0x07)]);
     assert_eq!(parse(&mbr_uefi).boot_mode(), Some("UEFI"));
 }
+
+/// Like `restore_to`, with `grow` (partitions after it move to the end of the target).
+fn restore_grow(img: &Image, target_size: u64, grow: u32, dir: &std::path::Path) -> imgcore::Result<(Vec<u8>, imgcore::layout::LayoutPlan)> {
+    let plan = layout_of(img)?.plan_with(target_size, Some(grow))?;
+    let t = dir.join("target.bin");
+    std::fs::write(&t, vec![0x5Au8; target_size as usize]).unwrap();
+    let mut fs = FileSink::open_existing(&t).unwrap();
+    let mut sink = RemapSink::new(&mut fs, &plan);
+    img.restore(&mut sink, &RestoreOptions::default(), &mut |_, _| {})?;
+    Ok((std::fs::read(&t).unwrap(), plan))
+}
+
+/// After a shrink: data partition 2 ends at 15 MiB, a gap, recovery partition 3 at 25 MiB.
+/// Onto a 24 MiB target the recovery partition moves left; everything else stays.
+#[test]
+fn gpt_compaction_onto_smaller_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let parts = [(MIB, 4 * MIB, BASIC), (5 * MIB, 10 * MIB, BASIC), (25 * MIB, 3 * MIB, BASIC)];
+    let disk = gpt_disk(32 * MIB, 512, &parts, false);
+    let img = image_of(&disk, 512, dir.path());
+    let (out, plan) = restore_grow(&img, 24 * MIB, 2, dir.path()).unwrap();
+    check_gpt(&out, 512).unwrap_or_else(|e| panic!("target GPT: {e}"));
+    same_parts(&disk, &out, &[(MIB, 4 * MIB), (5 * MIB, 10 * MIB)]);
+    let moved = plan.target_parts.iter().find(|t| t.0 == 3).unwrap().1;
+    assert!(moved < 25 * MIB && moved >= 15 * MIB && moved % MIB == 0, "recovery moved to {moved}");
+    assert!(moved + 3 * MIB <= 24 * MIB - 33 * 512);
+    assert!(disk[25 * MIB as usize..28 * MIB as usize] == out[moved as usize..(moved + 3 * MIB) as usize], "recovery data moved intact");
+    // Entry 3 of the new table points at the new place.
+    let ent = 2 * 512 + 2 * 128;
+    let first = u64::from_le_bytes(out[ent + 32..ent + 40].try_into().unwrap());
+    assert_eq!(first * 512, moved);
+    // The data partition was not overwritten by the moved one.
+    assert!(moved >= 15 * MIB);
+}
+
+/// The same source onto a target where even the compacted layout does not fit.
+#[test]
+fn gpt_compaction_that_does_not_fit_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let parts = [(MIB, 4 * MIB, BASIC), (5 * MIB, 10 * MIB, BASIC), (25 * MIB, 3 * MIB, BASIC)];
+    let disk = gpt_disk(32 * MIB, 512, &parts, false);
+    let img = image_of(&disk, 512, dir.path());
+    assert!(restore_grow(&img, 18 * MIB, 2, dir.path()).is_err());
+}
+
+/// MBR: the same compaction; the start LBA of the moved partition is rewritten.
+#[test]
+fn mbr_compaction_onto_smaller_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let parts = [(MIB, 10 * MIB, 0x07), (25 * MIB, 3 * MIB, 0x27)];
+    let disk = mbr_disk(32 * MIB, &parts);
+    let img = image_of(&disk, 512, dir.path());
+    let (out, plan) = restore_grow(&img, 20 * MIB, 1, dir.path()).unwrap();
+    let moved = plan.target_parts.iter().find(|t| t.0 == 2).unwrap().1;
+    assert!(moved >= 11 * MIB && moved + 3 * MIB <= 20 * MIB, "moved to {moved}");
+    let lba = u32::from_le_bytes(out[446 + 16 + 8..446 + 16 + 12].try_into().unwrap()) as u64;
+    assert_eq!(lba * 512, moved);
+    assert!(disk[25 * MIB as usize..28 * MIB as usize] == out[moved as usize..(moved + 3 * MIB) as usize]);
+    same_parts(&disk, &out, &[(MIB, 10 * MIB)]);
+}
+
+#[test]
+fn shrink_room_matches_the_planner() {
+    let dir = tempfile::tempdir().unwrap();
+    let parts = [(MIB, 4 * MIB, BASIC), (5 * MIB, 22 * MIB, BASIC), (27 * MIB, 3 * MIB, BASIC)];
+    let disk = gpt_disk(32 * MIB, 512, &parts, false);
+    let img = image_of(&disk, 512, dir.path());
+    let l = layout_of(&img).unwrap();
+    let room = l.shrink_room(24 * MIB, 2).unwrap();
+    // Recovery (3 MiB) moves 7 MiB left to 20 MiB (whole-MiB moves, ends before the backup
+    // GPT at 24 MiB - 33 sectors): partition 2 (at 5 MiB) may keep 15 MiB.
+    assert_eq!(room, 15 * MIB);
+    // A source whose partition 2 already has that length plans onto 24 MiB; one MiB more does not.
+    for (len, ok) in [(room, true), (room + MIB, false)] {
+        let d2 = gpt_disk(32 * MIB, 512, &[(MIB, 4 * MIB, BASIC), (5 * MIB, len, BASIC), (27 * MIB, 3 * MIB, BASIC)], false);
+        let i2 = image_of(&d2, 512, dir.path());
+        assert_eq!(layout_of(&i2).unwrap().plan_with(24 * MIB, Some(2)).is_ok(), ok, "len {len}");
+    }
+}

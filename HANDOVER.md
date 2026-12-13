@@ -2,7 +2,7 @@
 
 Written 2026-12-11 by Claude Code at the owner's request (they left the machine); last updated 2026-12-13 01:20.
 
-**Start here (2026-12-13):** owner tests pending, all in the kit `dist\ImageRescue-8165099` (exes + both rescue ISOs rebuilt at that commit: Clone disk / Repair boot / Browse / Import / rescue USB / direct .mrimg restore / read-back after restore+clone / rescue USB built directly (needs the ADK; ISO-only on a PC without it) / New hardware... (test: NEW-HARDWARE-TEST.md) / USB fixes (4o-4r), silent DISM; ISOs carry `boot\bootsect.exe`): `CLONE-BROWSE-TEST.md` A-D and `MACRIUM-IMPORT.md` route A0. Next work after their results: gap 4 (driver injection, needs a hardware boot test), verify-after-restore/clone read-back, then incremental/differential (needs an owner design decision first: chained `.cimg`, retention), scheduling. Kit `ImageRescue-0e8a511` is kept as the last hardware-verified one. Everything is pushed (up to the handover commit). This file plus `docs/DESIGN.md` and `docs/FORMAT.md` is everything needed to continue.
+**Start here (2026-12-13, late):** owner tests pending, all in the kit `dist\ImageRescue-bedc8dd` (exes + both rescue ISOs built at b390ca0 code, `--no-pc-drivers`): `PARITY-TEST.md` (network folder, rescue USB with this PC's drivers, MBR boot repair, rescue warnings; 4s-4w), `NEW-HARDWARE-TEST.md`, `CLONE-BROWSE-TEST.md` A-D, `MACRIUM-IMPORT.md` route A0, and the SMI-stick USB fix (4r) still unconfirmed. Macrium-parity queue: `docs/research/06-macrium-comparison.md` (done: network folders, driver harvest, boot checks, BIOS repair; next: shrink on restore (owner-unlocked), then delta restore). Hyper-V VMs are allowed for tests (owner, 2026-12-13); physical disks never.
 
 ## 1. What this project is
 

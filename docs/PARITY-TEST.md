@@ -51,7 +51,19 @@ spare disk is erased.
 
 For a `.mrimg`, run **Import Macrium image...** first, then restore the `.cimg`.
 
-## F. Still pending from before
+## F. Delta restore (write only what changed)
+
+Best on a slow disk (USB hard disk) that you can erase.
+
+1. Back up that disk (or restore any image onto it), so it holds the image's layout.
+2. Use the disk a little (copy some files onto it, delete some).
+3. Restore the same image onto it again. The confirmation shows "Delta: the disk already has
+   this partition layout...". The result says how much was compared and how little was
+   written. Note the time.
+4. Restore again with `cimg restore-disk <image> <disk#> --yes --no-delta` (rescue USB:
+   Command prompt) and compare the time.
+
+## G. Still pending from before
 
 - The fixed rescue USB writer (your SMI stick, kit 8165099 or newer) was never confirmed: write a
   stick once and report the result.

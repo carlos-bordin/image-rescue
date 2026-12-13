@@ -23,7 +23,7 @@ so the owner decides.
 | Restore onto a bigger disk | resize in the UI | `--grow`: moves later partitions, extends NTFS | have (one partition) |
 | Restore onto a smaller disk | shrinks NTFS | shrinks the largest (or chosen) NTFS partition in a temporary VHDX, later partitions move left | DONE 2026-12-13 |
 | Disk-to-disk clone | yes | `clone`, VSS source, grow, read-back | have |
-| Delta restore / clone (write only changed blocks) | Rapid Delta (paid) | no | missing |
+| Delta restore / clone (write only changed blocks) | Rapid Delta (paid) | free; on by default when the target already has the image's layout; reads the target and writes only differing 64 KiB granules, then the full read-back | DONE 2026-12-13 (write saving only; source still read in full) |
 | Differential / incremental images | differential Free, incremental paid | no | gated (DESIGN 7) |
 | Scheduling, retention | yes (Free) | no | gated (DESIGN 7) |
 | Browse an image | mount as a drive letter (driver) | restore into a read-only VHDX, then Explorer opens it | have (needs free space; a driver is out of scope) |
@@ -57,8 +57,13 @@ so the owner decides.
    VHDX in a local NTFS work folder, `diskpart shrink` there (Windows moves the files), clone onto
    the target with the later partitions moved left, delete the VHDX. The target is not touched
    until the shrink is verified. GUI offers it when the layout does not fit; CLI `--shrink`.
-5. **Delta restore**: read the target, write only the blocks that differ. This builds on the
-   read-back path.
+5. DONE 2026-12-13. **Delta restore** (`imgcore::DeltaDevice`): restore, `.mrimg` restore and
+   clone read the target first and write only the 64 KiB granules that differ (an unreadable
+   granule is written). Default on when the target's partition table equals the one being
+   written; `--delta`/`--no-delta`. Measured on an NVMe-backed VHDX (2.4 GiB of data): plain
+   9 s, delta 10 s, 1 MiB written instead of 2.4 GiB. So it saves writes (slow USB/SMR disks,
+   SSD wear), not time on fast disks. Phase 2, not done: also skip reading and decompressing
+   the source for chunks already on the target (needs per-chunk disk offsets from the index).
 
 ## Owner decisions needed (DESIGN 7 lists these as out of v1)
 

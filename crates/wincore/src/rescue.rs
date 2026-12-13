@@ -307,7 +307,11 @@ pub fn build_media(opts: &RescueOptions, total: u64, ui: &dyn JobUi) -> Result<B
             if opts.this_pc {
                 step(3, "adding this PC's storage and network drivers...");
                 let infs = mount.join("Windows").join("INF");
-                let (pkgs, hn) = crate::harvest::this_pc_packages(&|inf| infs.join(inf).is_file());
+                // Inbox INFs keep their names; oemN.inf names are per-install counters (WinPE's
+                // own oem0.. from the drivers folder are different drivers), never skipped by name.
+                let (pkgs, hn) = crate::harvest::this_pc_packages(&|inf| {
+                    !inf.to_ascii_lowercase().starts_with("oem") && infs.join(inf).is_file()
+                });
                 for n in hn {
                     ui.message(&format!("note: {n}"));
                 }

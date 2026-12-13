@@ -764,24 +764,35 @@ fn layout(a: &App) {
     let list_top = m + px(24.0);
     let list_h = ((h as f32) * 0.36) as i32;
     place(a.c.list, m, list_top, w - 2 * m, list_h);
-    let mut y = list_top + list_h + px(8.0);
-    let mut x = m;
-    // Row 1: disk actions; row 2: image files and tools.
-    for (b, bw) in [(a.c.refresh, 80.0), (a.c.backup, 120.0), (a.c.clone, 110.0), (a.c.restore, 165.0), (a.c.apply, 160.0), (a.c.repair, 120.0), (a.c.hw, 130.0)] {
-        place(b, x, y, px(bw), bh);
-        x += px(bw) + px(6.0);
-    }
-    let y1 = y;
-    y += bh + px(6.0);
-    x = m;
-    for (b, bw) in [(a.c.verify, 110.0), (a.c.browse, 120.0), (a.c.import, 170.0), (a.c.newvhd, 150.0), (a.c.detach, 160.0), (a.c.tool, 140.0), (a.c.usb, 150.0), (a.c.net, 130.0)] {
-        place(b, x, y, px(bw), bh);
-        x += px(bw) + px(6.0);
-    }
+    let y1 = list_top + list_h + px(8.0);
     let cw = px(110.0);
     place(a.c.preset, w - m - cw, y1 + px(2.0), cw, px(200.0));
     place(a.c.preset_label, w - m - cw - px(90.0), y1 + px(6.0), px(86.0), px(20.0));
-    y += bh + px(10.0);
+    // Disk actions, then image files and tools; each group wraps to the window width (the
+    // rescue environment may run at 1024 x 768). The first line leaves room for the preset.
+    let mut y = y1;
+    for (group, right) in [
+        (
+            vec![(a.c.refresh, 80.0), (a.c.backup, 120.0), (a.c.clone, 110.0), (a.c.restore, 165.0), (a.c.apply, 160.0), (a.c.repair, 120.0), (a.c.hw, 130.0)],
+            w - m - cw - px(98.0),
+        ),
+        (
+            vec![(a.c.verify, 110.0), (a.c.browse, 120.0), (a.c.import, 170.0), (a.c.newvhd, 150.0), (a.c.detach, 160.0), (a.c.tool, 140.0), (a.c.usb, 150.0), (a.c.net, 130.0)],
+            w - m,
+        ),
+    ] {
+        let mut x = m;
+        for (b, bw) in group {
+            if x > m && x + px(bw) > right.max(w / 2) {
+                x = m;
+                y += bh + px(6.0);
+            }
+            place(b, x, y, px(bw), bh);
+            x += px(bw) + px(6.0);
+        }
+        y += bh + px(6.0);
+    }
+    y += px(4.0);
     let cbw = px(90.0);
     place(a.c.bar, m, y, w - 3 * m - cbw, px(22.0));
     place(a.c.cancel, w - m - cbw, y - px(3.0), cbw, bh);
@@ -854,7 +865,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_GETMINMAXINFO => {
             let mm = &mut *(lp as *mut MINMAXINFO);
-            mm.ptMinTrackSize = POINT { x: 1300, y: 560 };
+            mm.ptMinTrackSize = POINT { x: 760, y: 520 };
             0
         }
         WM_DPICHANGED => {
@@ -1002,7 +1013,15 @@ fn main() {
         );
         // Size for the monitor's DPI.
         let s = dpi_scale(hwnd);
-        SetWindowPos(hwnd, null_hwnd(), 0, 0, (1400.0 * s) as i32, (760.0 * s) as i32, SWP_NOMOVE | SWP_NOZORDER);
+        let mut work: RECT = std::mem::zeroed();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut _, 0);
+        let (ww, wh) = ((1400.0 * s) as i32, (760.0 * s) as i32);
+        if ww > work.right - work.left || wh > work.bottom - work.top {
+            // Small screen (the rescue environment often runs at 1024 x 768): use all of it.
+            ShowWindow(hwnd, SW_MAXIMIZE);
+        } else {
+            SetWindowPos(hwnd, null_hwnd(), 0, 0, ww, wh, SWP_NOMOVE | SWP_NOZORDER);
+        }
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             if IsDialogMessageW(hwnd, &msg) == 0 {

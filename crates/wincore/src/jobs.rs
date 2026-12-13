@@ -230,11 +230,13 @@ pub fn mrimg_summary(img: &imgcore::mrimg::MrImage) -> Vec<String> {
     ];
     for p in &img.parts {
         v.push(format!(
-            "  partition {}: {} at {}, {} blocks stored",
+            "  partition {}: {} at {}, {} blocks of {} KiB stored{}",
             p.number,
             fmt_bytes(p.len),
             fmt_bytes(p.offset),
-            p.stored_blocks()
+            p.stored_blocks(),
+            p.block / 1024,
+            if p.heap != 0 { format!(" + {} system area", fmt_bytes(p.heap)) } else { String::new() }
         ));
     }
     for n in &img.notes {

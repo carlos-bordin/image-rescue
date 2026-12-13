@@ -144,6 +144,9 @@ pub struct MrPart {
     pub len: u64,
     /// Uncompressed bytes per index record.
     pub block: u64,
+    /// Partition-relative offset of record 0. Non-zero for FAT: the area before the cluster
+    /// heap (boot sector, FATs) is stored raw and separately, the index starts after it.
+    pub heap: u64,
     pub records: Vec<MrRecord>,
 }
 
@@ -347,18 +350,43 @@ impl MrImage {
                 return Err(unsup(format!("block size {bs}")));
             }
             let rec0 = after + 42;
+            // System area: [u16 file part][u64 file offset][u32 length][MD5], stored raw (FAT;
+            // all zero for NTFS).
+            let sa = get(&m, after + 8, 30)?;
+            let (sys_off, sys_len) = (le64(sa, 2), le32(sa, 10) as u64);
+            if le16(sa, 0) != 0 {
+                return Err(unsup("split image sets (more than one file) are not supported yet"));
+            }
             let region = &m[prev_end..a];
             let hits: Vec<usize> = table
                 .iter()
                 .enumerate()
-                .filter(|(_, &(o, l))| (cnt as u64) <= l.div_ceil(bs) + 1 && find(region, &o.to_le_bytes(), 0).is_some())
+                .filter(|(_, &(o, l))| (cnt as u64) <= l.div_ceil(bs) + 16 && find(region, &o.to_le_bytes(), 0).is_some())
                 .map(|(i, _)| i)
                 .filter(|i| !parts.iter().any(|p| p.number == *i as u32 + 1))
                 .collect();
             if hits.len() != 1 {
-                return Err(fmt_err(format!("cannot match partition descriptor {} to the partition table", parts.len() + 1)));
+                let t: Vec<String> = table.iter().map(|(o, l)| format!("{o}+{l}")).collect();
+                return Err(fmt_err(format!(
+                    "cannot match partition descriptor {} ({cnt} records of {bs} bytes, {} candidates) to the partition table [{}]",
+                    parts.len() + 1,
+                    hits.len(),
+                    t.join(", ")
+                )));
             }
             let (offset, len) = table[hits[0]];
+            if sys_len >= len || sys_len % SECTOR != 0 || sys_len > 256 << 20 || (sys_len != 0 && sys_off + sys_len > meta_at) {
+                return Err(fmt_err("system area outside the partition or the data area"));
+            }
+            if sys_len != 0 {
+                let mut b = vec![0u8; sys_len as usize];
+                f.seek(SeekFrom::Start(sys_off))?;
+                f.read_exact(&mut b)?;
+                if md5(&b)[..] != sa[14..30] {
+                    return Err(Error::Corrupt(format!("Macrium image: partition {} system area: MD5 mismatch", hits[0] + 1)));
+                }
+                fixed.push((offset, b));
+            }
             let raw = get(&m, rec0, cnt * RECORD)?;
             let mut records = Vec::with_capacity(cnt);
             for r in 0..cnt {
@@ -373,7 +401,7 @@ impl MrImage {
                 }
                 let off = le64(x, 0);
                 if clen != 0 {
-                    if (r as u64) * bs >= len {
+                    if sys_len + (r as u64) * bs >= len {
                         return Err(fmt_err("stored block past the end of its partition"));
                     }
                     if off + clen as u64 > meta_at || clen as u64 > bs + bs / 8 + 64 {
@@ -382,7 +410,7 @@ impl MrImage {
                 }
                 records.push(MrRecord { off, clen: clen as u32, md5: x[8..24].try_into().unwrap() });
             }
-            parts.push(MrPart { number: hits[0] as u32 + 1, offset, len, block: bs, records });
+            parts.push(MrPart { number: hits[0] as u32 + 1, offset, len, block: bs, heap: sys_len, records });
             prev_end = rec0 + cnt * RECORD;
             at = find(&m, &anchor, prev_end);
         }
@@ -418,7 +446,7 @@ impl MrImage {
         let mut src = MrimgSource::new(self)?;
         let mut add = Vec::new();
         for p in &self.parts {
-            if p.records.first().is_none_or(|r| r.clen == 0) {
+            if p.heap != 0 || p.records.first().is_none_or(|r| r.clen == 0) {
                 continue;
             }
             let mut bs = vec![0u8; 512];
@@ -447,7 +475,7 @@ impl MrImage {
                 if r.clen == 0 {
                     continue;
                 }
-                let s = i as u64 * p.block;
+                let s = p.heap + i as u64 * p.block;
                 data.push((p.offset + s, p.offset + (s + p.block).min(p.len)));
             }
         }
@@ -510,7 +538,7 @@ impl MrimgSource {
         if self.cache.as_ref().is_none_or(|c| c.0 != pi || c.1 != bi) {
             let p = &self.parts[pi];
             let r = &p.records[bi];
-            let want = (p.len - bi as u64 * p.block).min(p.block) as usize;
+            let want = (p.len - p.heap - bi as u64 * p.block).min(p.block) as usize;
             let mut b = vec![0u8; r.clen as usize];
             self.f.seek(SeekFrom::Start(r.off))?;
             self.f.read_exact(&mut b)?;
@@ -555,7 +583,9 @@ impl BlockSource for MrimgSource {
         }
         buf.fill(0);
         for pi in 0..self.parts.len() {
-            let (po, pl) = (self.parts[pi].offset, self.parts[pi].len);
+            // Indexed range of the partition: [offset + heap, offset + len). The system area
+            // before it (FAT) is in `fixed`.
+            let (po, pl) = (self.parts[pi].offset + self.parts[pi].heap, self.parts[pi].len - self.parts[pi].heap);
             if end <= po || offset >= po + pl {
                 continue;
             }

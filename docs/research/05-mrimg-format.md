@@ -38,13 +38,21 @@ but not independently confirmed. All integers little-endian.
   (`u8 len` + path). Before it (variable layout): a pseudo MBR entry (16 bytes; type 0x99 seen
   for an unformatted partition), disk signature, `u64 partition offset`, `u8 len` volume GUID
   path, `u8 len` label, file system info (u64 length, offset, bytes/cluster, cluster count),
-  and at anchor-10 `u32 block size` (65536; 69632 on a 236.9 GiB NTFS C:). After the anchor:
-  `03 00 00 00 01 00 00 00`, 30 bytes, `u32 record count`, records.
-- Record count = ceil(partition length / block size), sometimes +1 (the extra record is empty).
+  and at anchor-10 `u32 block size` (65536 up to at least 117 GiB volumes; 69632 on a 236.9 GiB
+  and 90112 on a 298.9 GiB NTFS volume; the rule is not known, the field is read). After the anchor:
+  `03 00 00 00 01 00 00 00`, then the 30-byte system area field (below), `u32 record count`, records.
+- System area field: `u16 file part` (0), `u64 file offset`, `u32 length`, `MD5`. All zero for NTFS.
+  For FAT32 (ESP and a test volume) it is the area before the cluster heap (boot sector, reserved
+  sectors, FATs; 4 MiB seen), stored raw at that file offset, MD5 over the raw bytes; the index
+  records then start at partition offset + length (the cluster heap). Without this, FAT volumes
+  come out shifted (found by the GPT round trip).
+- Record count = ceil(partition length / block size), seen +0..+2 (the extra records are empty);
+  for FAT the records still number ceil(partition length / bs), the ones past the end are empty.
 - Index record (30 bytes): `u64 file offset`, `MD5` (16, of the uncompressed block),
   `u32 (compressed length & 0xFFFFFF) | flag << 24` (flag 1 always), `u16` (0 always; file
   number in split sets, inferred). Not-stored blocks (free space with intelligent copy) are all
-  zero except flag 1. Record i covers partition bytes [i*bs, (i+1)*bs).
+  zero except flag 1. Record i covers partition bytes [heap + i*bs, heap + (i+1)*bs), heap = system area length
+  (0 for NTFS), clipped to the partition end.
 
 ## Blocks (observed)
 
@@ -74,9 +82,12 @@ but not independently confirmed. All integers little-endian.
   medium / high. Every stored block of every sample decodes and matches its MD5. Import to
   `.cimg`, restore to a file: partition 1 byte-identical to the source; restore to a VHDX:
   all NTFS files hash-identical, chkdsk 0.
-- Owner image (Reflect 8.0.6353, high, intelligent, GPT, 256 GB LITEON disk, 5 partitions,
-  20.9 GB file): structure parsed, partitions matched to the GPT; see HANDOVER for the full
-  MD5 check result.
+- GPT sample (300 GB dynamic VHDX: 100 MB FAT32, MSR, 298.9 GiB NTFS, 1 GiB NTFS; high,
+  intelligent): import, restore to a 300 GB VHDX: LBA 0-33 and the last 33 sectors byte-identical
+  to the source (rebuilt backup GPT), FAT32 partition raw-identical, 647 files identical, chkdsk 0
+  on all volumes; restore into 400 GB with `--grow 3`: healthy GPT, chkdsk 0.
+- Owner images (Reflect 8.0.6353, high, intelligent, GPT, 256 GB LITEON, 5-6 partitions incl.
+  FAT32 ESP): all three parse; `43F692603B1091AB` (20.9 GB): all 61.57 GiB decode, every block MD5 OK.
 
 ## Not supported (refused with a message)
 

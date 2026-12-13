@@ -65,6 +65,7 @@ fn restore_into(img: &Path, size: usize, fill: u8, zero_unalloc: bool) -> Vec<u8
             &mut sink,
             &RestoreOptions {
                 zero_unallocated: zero_unalloc,
+                ..Default::default()
             },
             &mut |_, _| {},
         )

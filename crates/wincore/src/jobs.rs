@@ -497,7 +497,8 @@ pub fn export_vhdx(image: &Path, out: &Path, browse: bool, ui: &dyn JobUi) -> Jo
     if prep.refused() {
         return Err(cleanup(format!("the new virtual disk was refused: {}", prep.check.refusals.join("; "))));
     }
-    let outcome = restore_to_disk(&prep, true, false, ui).map_err(&cleanup)?;
+    // The VHDX was created above and reads as zeros: Zero extents need not be written.
+    let outcome = restore_impl(&prep, true, false, true, ui).map_err(&cleanup)?;
     crate::vhd::detach(out).map_err(|e| format!("restored, but could not detach {}: {e}", out.display()))?;
     let mut letters = Vec::new();
     let mut disk = disk;
@@ -639,6 +640,27 @@ fn plan_layout(
 }
 
 /// Partitions of the image (number, offset, len, is NTFS), for a "grow" chooser.
+/// `(number, offset, len, is_ntfs)` of the partitions of a live disk (read-only), for the
+/// clone dialog's grow choice.
+pub fn disk_partitions(n: u32) -> JobResult<Vec<(u32, u64, u64, bool)>> {
+    let d = query_disk(n).map_err(s)?;
+    let mut raw = crate::disk::RawDisk::open_disk(n).map_err(s)?;
+    let mut read = |o: u64, l: usize| -> imgcore::error::Result<Vec<u8>> {
+        let mut b = vec![0u8; l];
+        raw.read_at(o, &mut b)?;
+        Ok(b)
+    };
+    let src = SourceLayout::parse(d.sector_size as u64, d.size, &mut read).map_err(s)?;
+    Ok(src
+        .parts
+        .iter()
+        .map(|p| {
+            let ntfs = read(p.offset, 512).map(|b| &b[3..11] == b"NTFS    ").unwrap_or(false);
+            (p.number, p.offset, p.len, ntfs)
+        })
+        .collect())
+}
+
 pub fn image_partitions(img: &Image) -> JobResult<Vec<(u32, u64, u64, bool)>> {
     let src = SourceLayout::parse(img.header.sector_size as u64, img.header.disk_size, &mut |o, l| {
         img.read_disk_range(o, l)
@@ -702,6 +724,10 @@ pub struct RestoreOutcome {
 /// Restores a confirmed `prep`. Re-checks and re-plans right before writing and refuses if
 /// anything differs from what was confirmed.
 pub fn restore_to_disk(prep: &RestorePrep, verify_first: bool, zero_unallocated: bool, ui: &dyn JobUi) -> JobResult<RestoreOutcome> {
+    restore_impl(prep, verify_first, zero_unallocated, false, ui)
+}
+
+fn restore_impl(prep: &RestorePrep, verify_first: bool, zero_unallocated: bool, target_is_zeroed: bool, ui: &dyn JobUi) -> JobResult<RestoreOutcome> {
     if prep.refused() {
         return Err("the target was refused; nothing was written".into());
     }
@@ -734,7 +760,7 @@ pub fn restore_to_disk(prep: &RestorePrep, verify_first: bool, zero_unallocated:
             let mut sink = RemapSink::new(&mut cancel, a);
             fresh
                 .image
-                .restore(&mut sink, &RestoreOptions { zero_unallocated }, &mut |dn, t| ui.progress(Stage::Restore, dn, t))
+                .restore(&mut sink, &RestoreOptions { zero_unallocated, target_is_zeroed }, &mut |dn, t| ui.progress(Stage::Restore, dn, t))
                 .map_err(|e| if ui.cancelled() { CANCELLED.to_string() } else { e.to_string() })?
         };
         aligned.into_device().close();

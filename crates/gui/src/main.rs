@@ -36,6 +36,7 @@ const ID_TOOL: i32 = 109;
 const ID_APPLY: i32 = 110;
 const ID_IMPORT: i32 = 111;
 const ID_BROWSE: i32 = 112;
+const ID_CLONE: i32 = 113;
 
 const WM_JOB_PROGRESS: u32 = WM_APP + 1;
 const WM_JOB_MESSAGE: u32 = WM_APP + 2;
@@ -51,6 +52,7 @@ enum JobKind {
     Apply,
     Import,
     Browse,
+    Clone,
 }
 
 struct DiskRow {
@@ -64,6 +66,7 @@ struct Ctl {
     list: HWND,
     refresh: HWND,
     backup: HWND,
+    clone: HWND,
     verify: HWND,
     restore: HWND,
     apply: HWND,
@@ -304,6 +307,7 @@ fn update_buttons() {
         let virt = sel.map(|r| r.restorable).unwrap_or(false);
         enable(a.c.refresh, !busy);
         enable(a.c.backup, !busy && sel.is_some());
+        enable(a.c.clone, !busy && sel.is_some());
         enable(a.c.verify, !busy);
         enable(a.c.restore, !busy && virt);
         enable(a.c.apply, !busy && virt);
@@ -359,6 +363,49 @@ fn act_backup(hwnd: HWND) {
                 s.push_str(w.trim_start_matches("warning: "));
             }
             Ok(s)
+        }),
+    );
+}
+
+fn act_clone(hwnd: HWND) {
+    let Some(src) = selected_disk() else { return };
+    // Every other disk is offered; allowed targets (virtual disks here, any free disk in the
+    // rescue environment) first. Refused ones show why in the summary.
+    let mut targets: Vec<(u32, String, bool)> = with_app(|a| {
+        a.disks
+            .iter()
+            .filter(|r| r.info.number != src.number)
+            .map(|r| {
+                let d = &r.info;
+                (d.number, format!("Disk {} - {} {} [{}], {}", d.number, d.vendor, d.model, d.bus_name(), fmt_bytes(d.size)), r.restorable)
+            })
+            .collect()
+    })
+    .unwrap_or_default();
+    targets.sort_by_key(|t| (!t.2, t.0));
+    if targets.is_empty() {
+        info(hwnd, "There is no other disk to clone onto. Attach the target disk (or create a test virtual disk) first.");
+        return;
+    }
+    let Some((prep, snapshot)) = dialogs::confirm_clone(hwnd, src.number, targets.into_iter().map(|t| (t.0, t.1)).collect()) else {
+        log_line("clone cancelled at the confirmation screen; nothing was written");
+        return;
+    };
+    let (s, n) = (src.number, prep.check.disk.number);
+    start_job(
+        JobKind::Clone,
+        &format!("Clone disk {s} to disk {n}"),
+        Box::new(move |ui| {
+            let r = wincore::jobs::clone_disk(&prep, snapshot, false, ui)?;
+            let mut m = format!(
+                "Clone finished: {} copied from disk {s} to disk {n} in {}.",
+                fmt_bytes(r.data_bytes + r.zero_bytes),
+                fmt_dur(r.seconds)
+            );
+            if let Some(g) = r.grow {
+                m.push_str(&format!("\nGrow: {g}"));
+            }
+            Ok(m)
         }),
     );
 }
@@ -542,7 +589,9 @@ fn act_cancel(hwnd: HWND) {
     if kind == JobKind::Drivers {
         return;
     }
-    let msg = if kind == JobKind::Restore {
+    let msg = if kind == JobKind::Clone {
+        "Cancel the clone?\n\nThe target disk will be left incomplete and unusable until it is cloned or restored again."
+    } else if kind == JobKind::Restore {
         "Cancel the restore?\n\nThe target disk will be left incomplete and unusable until it is restored again."
     } else if kind == JobKind::Rescue {
         "Stop building the rescue ISO?"
@@ -626,7 +675,7 @@ fn layout(a: &App) {
     let mut y = list_top + list_h + px(8.0);
     let mut x = m;
     // Row 1: disk actions; row 2: image files and tools.
-    for (b, bw) in [(a.c.refresh, 80.0), (a.c.backup, 120.0), (a.c.restore, 165.0), (a.c.apply, 160.0)] {
+    for (b, bw) in [(a.c.refresh, 80.0), (a.c.backup, 120.0), (a.c.clone, 110.0), (a.c.restore, 165.0), (a.c.apply, 160.0)] {
         place(b, x, y, px(bw), bh);
         x += px(bw) + px(6.0);
     }
@@ -659,6 +708,7 @@ fn create_controls(hwnd: HWND) {
         list: lv_create(hwnd, ID_LIST),
         refresh: button(hwnd, "Refresh", ID_REFRESH),
         backup: button(hwnd, "Back up disk...", ID_BACKUP),
+        clone: button(hwnd, "Clone disk...", ID_CLONE),
         verify: button(hwnd, "Verify image...", ID_VERIFY),
         restore: button(hwnd, "Restore image to disk...", ID_RESTORE),
         apply: button(hwnd, "Apply Windows image...", ID_APPLY),
@@ -736,6 +786,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             match id {
                 ID_REFRESH => refresh_disks(),
                 ID_BACKUP => act_backup(hwnd),
+                ID_CLONE => act_clone(hwnd),
                 ID_VERIFY => act_verify(hwnd),
                 ID_RESTORE => act_restore(hwnd),
                 ID_NEWVHD => act_newvhd(hwnd),

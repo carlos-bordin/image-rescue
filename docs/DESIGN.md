@@ -78,7 +78,7 @@ BitLocker: volumes must be unlocked; image holds the decrypted view; restored vo
 
 ## 7. Out of scope for v1
 
-Incremental/differential images, scheduling/retention, a mount driver (browsing is done by restoring into a VHDX attached read-only: `cimg export-vhdx --browse`, GUI "Browse image...", added 2026-12-13 under the owner's "match Macrium" request), disk-to-disk clone without an image file, restoring to a disk too small for the layout (shrinking), Linux rescue fallback, encryption, x86/32-bit WinPE or 32-bit app.
+Incremental/differential images, scheduling/retention, a mount driver (browsing is done by restoring into a VHDX attached read-only: `cimg export-vhdx --browse`, GUI "Browse image...", added 2026-12-13 under the owner's "match Macrium" request), restoring to a disk too small for the layout (shrinking), Linux rescue fallback, encryption, x86/32-bit WinPE or 32-bit app.
 
 ## 8. Test hardware and facts
 
@@ -131,6 +131,7 @@ Clean-room. Document behavior and architecture only. Static analysis first (inst
 Done: `docs/FORMAT.md` v1.0 spec; `imgcore` (writer with parallel zstd packs + CDC dedup + zero-run detection, reader, 3-level verify, uncached verify, salvage, pack-ordered restore, `AlignedSink` sector-aligned write combiner); `wincore` (disks, volumes, NTFS bitmap, VSS, planner, restore target with safety checks and volume locking); `cimg` CLI incl. `backup` and `restore-disk`; 17 passing tests. Full VSS backup of a live system disk verified (147 GiB -> 61.8 GiB). Raw-disk restore verified on VHDs: byte-identical to the file-restore reference, chkdsk clean; refusals verified for physical disks, the system disk, 4Kn targets and volumes that cannot be locked.
 WIM apply (2026-12-11): `cimg wim-info` / `wim-apply`, GUI "Apply Windows image...", verified on a scratch VHDX with the ADK winpe.wim (17,276 files present with identical sizes, hash sample identical, chkdsk clean on both volumes, BCD loader on the Windows partition, host firmware entries unchanged). Owner test: `docs/WIM-TEST.md`.
 Macrium images: native import since 2026-12-13 (`cimg import-mrimg`, `imgcore::mrimg`, spec `docs/research/05-mrimg-format.md`); the VHDX route (`docs/MACRIUM-IMPORT.md`) remains the fallback for unsupported images.
+Added 2026-12-13 under the owner's "match or surpass Macrium" request (comparison: `docs/research/06-macrium-comparison.md`): disk-to-disk clone (`cimg clone`, GUI "Clone disk...", same restore gates, source != target; was out of scope in section 7), browse an image via a read-only VHDX (`cimg export-vhdx --browse`, GUI "Browse image..."), backups leave out VSS shadow-storage files.
 Next: restore layout engine (target larger/smaller, backup GPT relocation, GPT/MBR, boot repair, driver injection); boot test of a restored system image in a Hyper-V VM; ISO builder; GUI. Macrium runtime pass in VM before GUI.
 
 ## 11. Build order

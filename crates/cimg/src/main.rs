@@ -260,6 +260,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 &mut sink,
                 &RestoreOptions {
                     zero_unallocated: flag(rest, "--zero-unallocated"),
+                    ..Default::default()
                 },
                 &mut p,
             )?;

@@ -4,7 +4,7 @@ use crate::w::*;
 use std::any::Any;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use wincore::jobs::{fmt_bytes, RestorePrep};
+use wincore::jobs::{fmt_bytes, ClonePrep, RestorePrep};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::{COLOR_BTNFACE, HBRUSH};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -18,6 +18,9 @@ const ID_GROW: i32 = 300;
 const ID_BROWSE: i32 = 301;
 const ID_MATCH: i32 = 302;
 const ID_TYPED: i32 = 304;
+const ID_TARGET: i32 = 306;
+/// Clone dialog: no target chosen yet (placeholder entry of the target list).
+const NO_TARGET: u32 = u32::MAX;
 const EN_CHANGE: u32 = 0x0300;
 
 trait Dialog: Any {
@@ -138,14 +141,49 @@ fn run_modal(owner: HWND, title: &str, w: f32, hgt: f32, dlg: Box<dyn Dialog>) -
     DLG.with(|d| d.borrow_mut().take()).expect("dialog state").into_any()
 }
 
-// ---------------------------------------------------------------- restore confirmation
+// ---------------------------------------------------------------- restore / clone confirmation
+
+/// What is written onto the target: an image file, or another disk (clone).
+enum Src {
+    Image(PathBuf),
+    Disk(u32),
+}
+
+pub enum Prep {
+    Restore(RestorePrep),
+    Clone(ClonePrep),
+}
+
+impl Prep {
+    fn refused(&self) -> bool {
+        match self {
+            Prep::Restore(p) => p.refused(),
+            Prep::Clone(p) => p.refused(),
+        }
+    }
+    fn summary(&self) -> Vec<String> {
+        match self {
+            Prep::Restore(p) => p.summary(),
+            Prep::Clone(p) => p.summary(),
+        }
+    }
+    fn target_bus(&self) -> u32 {
+        match self {
+            Prep::Restore(p) => p.check.disk.bus_type,
+            Prep::Clone(p) => p.check.disk.bus_type,
+        }
+    }
+}
 
 struct ConfirmRestore {
-    image: PathBuf,
+    src: Src,
     disk: u32,
+    /// Clone only: candidate target disks `(number, label)` for the target combo.
+    targets: Vec<(u32, String)>,
+    target: HWND,
     parts: Vec<(u32, u64, u64, bool)>,
-    prep: Option<RestorePrep>,
-    result: Option<(RestorePrep, bool)>,
+    prep: Option<Prep>,
+    result: Option<(Prep, bool)>,
     intro: HWND,
     summary: HWND,
     grow_label: HWND,
@@ -161,6 +199,10 @@ struct ConfirmRestore {
 }
 
 impl ConfirmRestore {
+    fn is_clone(&self) -> bool {
+        matches!(self.src, Src::Disk(_))
+    }
+
     fn typed_ok(&self) -> bool {
         !self.need_typed || get_text(self.typed).trim() == self.disk.to_string()
     }
@@ -176,22 +218,40 @@ impl ConfirmRestore {
     }
 
     fn recompute(&mut self) {
+        if self.disk == NO_TARGET {
+            self.prep = None;
+            set_text(self.summary, "Choose the target disk in the list above. Everything on it will be overwritten.");
+            set_text(self.typed, "");
+            enable(self.typed, false);
+            unsafe { ShowWindow(self.typed, SW_HIDE) };
+            set_text(self.typed_label, "");
+            set_text(self.ok, "Clone");
+            enable(self.ok, false);
+            set_text(self.warn, "");
+            return;
+        }
         let grow = self.grow_choice();
         // Physical targets are allowed only in the rescue environment (WinPE).
-        let (text, ok) = match wincore::jobs::prepare_restore(&self.image, self.disk, grow, wincore::pe::is_winpe()) {
+        let pe = wincore::pe::is_winpe();
+        let r = match &self.src {
+            Src::Image(img) => wincore::jobs::prepare_restore(img, self.disk, grow, pe).map(Prep::Restore),
+            Src::Disk(s) => wincore::jobs::prepare_clone(*s, self.disk, grow, pe).map(Prep::Clone),
+        };
+        let (text, ok) = match r {
             Ok(p) => {
                 let ok = !p.refused();
-                self.need_typed = p.check.disk.bus_type != wincore::target::BUS_FILE_BACKED_VIRTUAL;
+                self.need_typed = p.target_bus() != wincore::target::BUS_FILE_BACKED_VIRTUAL;
                 let t = p.summary().join("\r\n");
                 self.prep = Some(p);
                 (t, ok)
             }
             Err(e) => {
                 self.prep = None;
-                (format!("Cannot restore to disk {}:\r\n{e}", self.disk), false)
+                (format!("Cannot write to disk {}:\r\n{e}", self.disk), false)
             }
         };
         set_text(self.summary, &text);
+        set_text(self.typed, "");
         enable(self.typed, ok && self.need_typed);
         unsafe { ShowWindow(self.typed, if ok && self.need_typed { SW_SHOW } else { SW_HIDE }) };
         set_text(
@@ -199,6 +259,10 @@ impl ConfirmRestore {
             if self.need_typed { "This is a real disk. To confirm, type its disk number:" } else { "" },
         );
         enable(self.ok, ok && self.typed_ok());
+        set_text(
+            self.ok,
+            &format!("{} and overwrite disk {}", if self.is_clone() { "Clone" } else { "Restore" }, self.disk),
+        );
         set_text(
             self.warn,
             &if ok {
@@ -216,20 +280,37 @@ impl Dialog for ConfirmRestore {
     }
 
     fn create(&mut self, h: HWND) {
-        self.intro = label(h, &format!("Restore {}\r\nonto disk {}. Please check the summary:", self.image.display(), self.disk));
+        let intro = match &self.src {
+            Src::Image(img) => format!("Restore {}\r\nonto disk {}. Please check the summary:", img.display(), self.disk),
+            Src::Disk(s) => format!("Clone disk {s} (it is only read) onto the target disk chosen below. Please check the summary:"),
+        };
+        self.intro = label(h, &intro);
+        if self.is_clone() {
+            self.target = combo(h, ID_TARGET);
+            let items: Vec<String> = self.targets.iter().map(|t| t.1.clone()).collect();
+            let sel = self.targets.iter().position(|t| t.0 == self.disk).unwrap_or(0);
+            combo_set(self.target, &items, sel);
+        }
         self.summary = edit(h, "", 0, true);
-        self.grow_label = label(h, "After restoring, grow this partition into the free space (optional):");
+        self.grow_label = label(h, "Afterwards, grow this partition into the free space (optional):");
         self.grow = combo(h, ID_GROW);
         let mut items = vec!["Do not grow any partition".to_string()];
         for p in self.parts.iter().filter(|p| p.3) {
             items.push(format!("Partition {} (NTFS, {}, at {})", p.0, fmt_bytes(p.2), fmt_bytes(p.1)));
         }
         combo_set(self.grow, &items, 0);
-        self.verify = checkbox(h, "Check the whole image before writing (recommended)", 0, true);
+        self.verify = if self.is_clone() {
+            let pe = wincore::pe::is_winpe();
+            let c = checkbox(h, "Read through a VSS snapshot (recommended)", 0, !pe);
+            enable(c, !pe);
+            c
+        } else {
+            checkbox(h, "Check the whole image before writing (recommended)", 0, true)
+        };
         self.typed_label = label(h, "");
         self.typed = edit(h, "", ID_TYPED, false);
         self.warn = label(h, "");
-        self.ok = button(h, &format!("Restore and overwrite disk {}", self.disk), ID_OK);
+        self.ok = button(h, "", ID_OK);
         self.cancel = button(h, "Cancel", ID_CANCEL);
         self.recompute();
     }
@@ -238,9 +319,14 @@ impl Dialog for ConfirmRestore {
         let px = |v: f32| (v * s) as i32;
         let m = px(12.0);
         place(self.intro, m, m, w - 2 * m, px(36.0));
+        let mut top = m + px(40.0);
+        if self.is_clone() {
+            place(self.target, m, top, px(560.0), px(300.0));
+            top += px(34.0);
+        }
         let bottom = h - m - px(30.0);
         let sum_bottom = bottom - px(120.0);
-        place(self.summary, m, m + px(40.0), w - 2 * m, sum_bottom - (m + px(40.0)));
+        place(self.summary, m, top, w - 2 * m, sum_bottom - top);
         place(self.grow_label, m, sum_bottom + px(8.0), w - 2 * m, px(20.0));
         place(self.grow, m, sum_bottom + px(28.0), px(420.0), px(200.0));
         place(self.verify, m, sum_bottom + px(60.0), (w - 2 * m) / 2, px(22.0));
@@ -258,6 +344,13 @@ impl Dialog for ConfirmRestore {
                 false
             }
             ID_GROW if code == CBN_SELCHANGE => {
+                self.recompute();
+                false
+            }
+            ID_TARGET if code == CBN_SELCHANGE => {
+                if let Some(t) = self.targets.get(combo_sel(self.target)) {
+                    self.disk = t.0;
+                }
                 self.recompute();
                 false
             }
@@ -284,20 +377,13 @@ impl Dialog for ConfirmRestore {
     }
 }
 
-/// Shows the restore summary for `image` -> disk `disk`. Returns the confirmed plan and
-/// whether to verify first, or None if the user cancelled / the target was refused.
-pub fn confirm_restore(owner: HWND, image: &Path, disk: u32) -> Option<(RestorePrep, bool)> {
-    let parts = match imgcore::Image::open(image).map_err(|e| e.to_string()).and_then(|i| wincore::jobs::image_partitions(&i)) {
-        Ok(p) => p,
-        Err(e) => {
-            error(owner, &format!("Cannot read the image:\n{e}"));
-            return None;
-        }
-    };
+fn run_confirm(owner: HWND, title: &str, src: Src, disk: u32, targets: Vec<(u32, String)>, parts: Vec<(u32, u64, u64, bool)>) -> Option<(Prep, bool)> {
     let n = null_hwnd();
     let d = ConfirmRestore {
-        image: image.to_path_buf(),
+        src,
         disk,
+        targets,
+        target: n,
         parts,
         prep: None,
         result: None,
@@ -313,8 +399,45 @@ pub fn confirm_restore(owner: HWND, image: &Path, disk: u32) -> Option<(RestoreP
         ok: n,
         cancel: n,
     };
-    let any = run_modal(owner, "Confirm restore", 900.0, 640.0, Box::new(d));
+    let any = run_modal(owner, title, 900.0, 640.0, Box::new(d));
     any.downcast::<ConfirmRestore>().ok().and_then(|c| c.result)
+}
+
+/// Shows the restore summary for `image` -> disk `disk`. Returns the confirmed plan and
+/// whether to verify first, or None if the user cancelled / the target was refused.
+pub fn confirm_restore(owner: HWND, image: &Path, disk: u32) -> Option<(RestorePrep, bool)> {
+    let parts = match imgcore::Image::open(image).map_err(|e| e.to_string()).and_then(|i| wincore::jobs::image_partitions(&i)) {
+        Ok(p) => p,
+        Err(e) => {
+            error(owner, &format!("Cannot read the image:\n{e}"));
+            return None;
+        }
+    };
+    match run_confirm(owner, "Confirm restore", Src::Image(image.to_path_buf()), disk, Vec::new(), parts)? {
+        (Prep::Restore(p), v) => Some((p, v)),
+        _ => None,
+    }
+}
+
+/// Shows the clone summary for disk `source` onto a target chosen in the dialog (`targets`,
+/// first entry preselected). Returns the confirmed plan and whether to use a VSS snapshot.
+pub fn confirm_clone(owner: HWND, source: u32, targets: Vec<(u32, String)>) -> Option<(ClonePrep, bool)> {
+    let parts = match wincore::jobs::disk_partitions(source) {
+        Ok(p) => p,
+        Err(e) => {
+            error(owner, &format!("Cannot read disk {source}:\n{e}"));
+            return None;
+        }
+    };
+    if targets.is_empty() {
+        return None;
+    }
+    let mut list = vec![(NO_TARGET, "Choose the target disk...".to_string())];
+    list.extend(targets);
+    match run_confirm(owner, "Confirm clone", Src::Disk(source), NO_TARGET, list, parts)? {
+        (Prep::Clone(p), v) => Some((p, v)),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------- new test virtual disk

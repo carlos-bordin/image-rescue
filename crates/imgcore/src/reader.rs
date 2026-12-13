@@ -355,7 +355,7 @@ impl Image {
 
         for e in &diskmap {
             match e.kind {
-                ExtentKind::Zero => {
+                ExtentKind::Zero if !opts.target_is_zeroed => {
                     write_zeros(sink, e.offset, e.len)?;
                     report.zero_bytes += e.len;
                 }
@@ -537,6 +537,9 @@ fn write_zeros(sink: &mut dyn BlockSink, offset: u64, len: u64) -> io::Result<()
 pub struct RestoreOptions {
     /// Also zero-fill Unallocated extents (default: leave them untouched).
     pub zero_unallocated: bool,
+    /// The target already reads as zeros (a dynamic VHDX created for this restore): Zero
+    /// extents are not written.
+    pub target_is_zeroed: bool,
 }
 
 #[derive(Clone, Debug, Default)]

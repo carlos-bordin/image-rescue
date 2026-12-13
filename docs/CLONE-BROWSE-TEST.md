@@ -1,0 +1,26 @@
+# New in this kit: Clone disk, Browse image (run by the owner on the test machine)
+
+## A. Browse an image (safe: writes only a new file)
+
+1. Double-click `ImageRescue.exe` (desktop Windows), accept the administrator prompt.
+2. **Browse image...**, pick a `.cimg` (e.g. `D:\sys.cimg` or one imported from Macrium).
+3. Save the virtual disk as e.g. `D:\browse.vhdx` (needs about the image's data size free).
+4. OK. When it finishes, Explorer opens the image's volumes (read-only). Copy a file out.
+5. **Detach test virtual disk...**, pick `D:\browse.vhdx`, then delete that file.
+
+Report: did Explorer open, could you copy a file, how long did it take.
+
+## B. Clone a disk onto a spare disk (rescue USB)
+
+Needs: the rescue USB, the source disk (e.g. the PC's own disk) and a **spare** disk at least
+as large as the used part of the source layout. Everything on the spare disk is overwritten.
+
+1. Boot the Image Rescue rescue USB (as in `BOOT-TEST.md`).
+2. Select the **source** disk in the list, click **Clone disk...**.
+3. In the dialog pick the **target** disk from the list at the top. Check the summary:
+   Source = the disk to copy, Target = the spare disk (model, size, serial).
+   Optional: "Afterwards, grow this partition" = C: if the spare disk is larger.
+4. Type the target disk number, click **Clone and overwrite disk N**. Wait for the result.
+5. Shut down, remove the USB and the source disk, boot from the cloned disk.
+
+Report: time taken, whether the clone boots, `reagentc /info` in the booted clone, and the log pane text.

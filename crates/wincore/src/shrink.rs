@@ -1,10 +1,10 @@
-//! Restore onto a disk smaller than the image's layout ("shrink on restore", owner-unlocked
-//! 2026-12-13, DESIGN 7).
+//! Restore or clone onto a disk smaller than the source's layout ("shrink on restore",
+//! owner-unlocked 2026-12-13, DESIGN 7; clone and direct `.mrimg` restore since batch 2).
 //!
 //! NTFS data is spread over the whole volume, so shrinking means moving files. That is left to
 //! Windows (the same relocation `diskpart shrink` / Disk Management use, also in WinPE):
-//! 1. the image is restored into a temporary dynamic VHDX in a work folder (verified restore
-//!    path, as "Browse image");
+//! 1. the source (a `.cimg`, a Macrium `.mrimg` or a disk) is written into a temporary dynamic
+//!    VHDX in a work folder (verified restore path / a normal clone);
 //! 2. the chosen NTFS partition is shrunk there with `diskpart shrink`, and its new length is
 //!    read back from the partition table;
 //! 3. the VHDX, attached read-only, is cloned onto the target: the partitions after the shrunk
@@ -18,22 +18,55 @@ use crate::handle::wide;
 use crate::jobs::{fmt_bytes, prepare_clone, JobResult, JobUi, RestoreOutcome};
 use crate::target::{check_target, CheckOptions, TargetCheck};
 use imgcore::format::ExtentKind;
-use imgcore::layout::SourceLayout;
-use imgcore::Image;
+use imgcore::layout::{Scheme, SourceLayout};
+use imgcore::{BlockSource, Image};
 use std::path::{Path, PathBuf};
 
 const MIB: u64 = 1 << 20;
 
+/// What is written onto the smaller disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShrinkSource {
+    /// An Image Rescue image.
+    Image(PathBuf),
+    /// A Macrium Reflect image (restored directly).
+    Mrimg(PathBuf),
+    /// Another disk (clone).
+    Disk(u32),
+}
+
+impl ShrinkSource {
+    pub fn describe(&self) -> String {
+        match self {
+            ShrinkSource::Image(p) => format!("Image: {}", p.display()),
+            ShrinkSource::Mrimg(p) => format!("Macrium image: {}", p.display()),
+            ShrinkSource::Disk(n) => format!("Source: disk {n} (only read; through a VSS snapshot on a running Windows)"),
+        }
+    }
+    fn file(&self) -> Option<&Path> {
+        match self {
+            ShrinkSource::Image(p) | ShrinkSource::Mrimg(p) => Some(p),
+            ShrinkSource::Disk(_) => None,
+        }
+    }
+    fn what(&self) -> &'static str {
+        match self {
+            ShrinkSource::Disk(_) => "source disk",
+            _ => "image",
+        }
+    }
+}
+
 pub struct ShrinkPrep {
-    pub image: PathBuf,
+    pub source: ShrinkSource,
     pub work: PathBuf,
     pub check: TargetCheck,
     pub allow_physical: bool,
-    /// Partition (table slot) of the image that is shrunk.
+    /// Partition (table slot) of the source that is shrunk.
     pub part: u32,
     pub part_offset: u64,
     pub part_len: u64,
-    /// Data stored for that partition in the image.
+    /// Data in that partition (exact for images; used space of the volume for a disk).
     pub part_used: u64,
     /// Largest length it may keep on the target.
     pub new_len: u64,
@@ -50,18 +83,19 @@ impl ShrinkPrep {
     pub fn summary(&self) -> Vec<String> {
         let d = &self.check.disk;
         let mut v = vec![format!(
-            "Target: disk {} - {} {} [{}], serial '{}', {} (smaller than the image's layout)",
+            "Target: disk {} - {} {} [{}], serial '{}', {} (smaller than the {}'s layout)",
             d.number,
             d.vendor,
             d.model,
             d.bus_name(),
             d.serial,
-            fmt_bytes(d.size)
+            fmt_bytes(d.size),
+            self.source.what()
         )];
         for vol in &self.check.volumes {
             v.push(format!("  volume {vol} will be locked and dismounted"));
         }
-        v.push(format!("Image: {}", self.image.display()));
+        v.push(self.source.describe());
         v.push(format!(
             "Shrink: partition {} ({} with {} of data) is shrunk to at most {} by Windows (it moves the files), in a temporary copy",
             self.part,
@@ -76,7 +110,7 @@ impl ShrinkPrep {
         ));
         v.push("Then the copy is cloned onto the target: the partitions after it move left, the shrunk partition grows into the rest of the disk.".into());
         for w in &self.check.warnings {
-            v.push(format!("note: {w}"));
+            v.push(format!("Layout: {w}"));
         }
         for p in &self.problems {
             v.push(format!("REFUSED: {p}"));
@@ -125,33 +159,101 @@ pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
     (ok != 0).then_some(free)
 }
 
-/// True when the image's layout does not fit on disk `disk` as it is (a normal restore is
-/// refused) but the disk is not empty-handed either: shrink on restore is the way.
-pub fn needs_shrink(image: &Path, disk: u32) -> bool {
-    let Ok(img) = Image::open(image) else { return false };
-    let Ok(d) = query_disk(disk) else { return false };
-    if d.size >= img.header.disk_size {
-        return false;
-    }
-    let (size, sector) = (img.header.disk_size, img.header.sector_size);
-    match SourceLayout::parse(sector as u64, size, &mut |o, l| img.read_disk_range(o, l)) {
-        Ok(l) => l.plan(d.size).is_err(),
-        Err(_) => false,
+/// Used bytes of a volume (total - free).
+fn used_bytes(vol: &str) -> Option<u64> {
+    let (mut total, mut free) = (0u64, 0u64);
+    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide(vol).as_ptr(), std::ptr::null_mut(), &mut total, &mut free) };
+    (ok != 0).then(|| total.saturating_sub(free))
+}
+
+/// What planning needs to know about a source.
+struct Facts {
+    size: u64,
+    sector: u32,
+    layout: SourceLayout,
+    /// Offsets of partitions holding NTFS.
+    ntfs: Vec<u64>,
+    /// Exact data ranges (images); None for a disk.
+    data: Option<Vec<(u64, u64)>>,
+    /// Used bytes per partition offset (a disk: from its volumes; partitions without a
+    /// volume count whole).
+    used: Vec<(u64, u64)>,
+}
+
+fn facts_from(size: u64, sector: u32, read: &mut dyn FnMut(u64, usize) -> imgcore::error::Result<Vec<u8>>) -> JobResult<(SourceLayout, Vec<u64>)> {
+    let layout = SourceLayout::parse(sector as u64, size, read).map_err(|e| e.to_string())?;
+    let ntfs = layout.parts.iter().filter(|p| read(p.offset, 512).map(|b| &b[3..11] == b"NTFS    ").unwrap_or(false)).map(|p| p.offset).collect();
+    Ok((layout, ntfs))
+}
+
+fn facts(src: &ShrinkSource) -> JobResult<Facts> {
+    let by_ranges = |layout: &SourceLayout, data: &[(u64, u64)]| -> Vec<(u64, u64)> {
+        layout.parts.iter().map(|p| (p.offset, data.iter().map(|&(a, b)| b.min(p.offset + p.len).saturating_sub(a.max(p.offset))).sum())).collect()
+    };
+    match src {
+        ShrinkSource::Image(path) => {
+            let img = Image::open(path).map_err(|e| format!("cannot open image: {e}"))?;
+            let (size, sector) = (img.header.disk_size, img.header.sector_size);
+            let (layout, ntfs) = facts_from(size, sector, &mut |o, l| img.read_disk_range(o, l))?;
+            let data: Vec<(u64, u64)> = img.diskmap().map_err(|e| e.to_string())?.iter().filter(|e| e.kind == ExtentKind::Data).map(|e| (e.offset, e.offset + e.len)).collect();
+            let used = by_ranges(&layout, &data);
+            Ok(Facts { size, sector, layout, ntfs, data: Some(data), used })
+        }
+        ShrinkSource::Mrimg(path) => {
+            let img = imgcore::mrimg::MrImage::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            let mut s = img.source().map_err(|e| e.to_string())?;
+            let size = img.disk_size;
+            let (layout, ntfs) = facts_from(size, 512, &mut |o, l| {
+                let mut b = vec![0u8; l];
+                s.read_at(o, &mut b)?;
+                Ok(b)
+            })?;
+            let data: Vec<(u64, u64)> = img.extents().iter().filter(|e| e.kind == ExtentKind::Data).map(|e| (e.offset, e.offset + e.len)).collect();
+            let used = by_ranges(&layout, &data);
+            Ok(Facts { size, sector: 512, layout, ntfs, data: Some(data), used })
+        }
+        ShrinkSource::Disk(n) => {
+            let d = query_disk(*n).map_err(|e| format!("cannot open source disk {n}: {e}"))?;
+            let mut raw = crate::disk::RawDisk::open_disk(*n).map_err(|e| format!("cannot read source disk {n}: {e}"))?;
+            let (layout, ntfs) = facts_from(d.size, d.sector_size, &mut |o, l| {
+                let mut b = vec![0u8; l];
+                raw.read_at(o, &mut b)?;
+                Ok(b)
+            })?;
+            let used = layout
+                .parts
+                .iter()
+                .map(|p| (p.offset, crate::target::volume_at(*n, p.offset).and_then(|v| used_bytes(&format!("{}\\", v.trim_end_matches('\\')))).unwrap_or(p.len)))
+                .collect();
+            Ok(Facts { size: d.size, sector: d.sector_size, layout, ntfs, data: None, used })
+        }
     }
 }
 
-/// A folder for the temporary copy: the image's own folder if it qualifies, else the root of
-/// the local volume (not on `disk`) with the most free space. None if no volume has `need`.
-pub fn pick_work_dir(image: &Path, disk: u32, need: u64) -> Option<PathBuf> {
+/// True when the source's layout does not fit on disk `disk` as it is (a normal restore /
+/// clone is refused) but a shrink might: shrink on restore is the way.
+pub fn needs_shrink_src(src: &ShrinkSource, disk: u32) -> bool {
+    let Ok(d) = query_disk(disk) else { return false };
+    let Ok(f) = facts(src) else { return false };
+    d.size < f.size && f.layout.plan(d.size).is_err()
+}
+
+pub fn needs_shrink(image: &Path, disk: u32) -> bool {
+    needs_shrink_src(&ShrinkSource::Image(image.to_path_buf()), disk)
+}
+
+/// A folder for the temporary copy: `prefer` if it qualifies, else the root of the local
+/// volume (on none of the `avoid` disks) with the most free space. None if none has `need`.
+pub fn pick_work_dir(prefer: Option<&Path>, avoid: &[u32], need: u64) -> Option<PathBuf> {
     use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
     let ok = |p: &Path| {
         !is_network(p)
             && p.is_dir()
             && fs_ok(p)
-            && matches!(crate::target::disks_of_path(p), Ok(d) if !d.is_empty() && !d.contains(&disk))
+            && matches!(crate::target::disks_of_path(p), Ok(d) if !d.is_empty() && !d.iter().any(|x| avoid.contains(x)))
             && free_bytes(p).is_some_and(|f| f >= need)
     };
-    if let Some(dir) = image.parent().filter(|p| ok(p)) {
+    if let Some(dir) = prefer.filter(|p| ok(p)) {
         return Some(dir.to_path_buf());
     }
     let mask = unsafe { GetLogicalDrives() };
@@ -163,43 +265,58 @@ pub fn pick_work_dir(image: &Path, disk: u32, need: u64) -> Option<PathBuf> {
         .max_by_key(|p| free_bytes(p).unwrap_or(0))
 }
 
+pub fn prepare_shrink_restore(image: &Path, disk: u32, part: Option<u32>, work: Option<&Path>, allow_physical: bool) -> JobResult<ShrinkPrep> {
+    prepare_shrink(&ShrinkSource::Image(image.to_path_buf()), disk, part, work, allow_physical)
+}
+
 /// Read-only: checks target disk `disk`, picks the partition to shrink (`part`, or the largest
 /// NTFS one), checks that its data fits and that `work` (None = picked here) can hold the
 /// temporary copy.
-pub fn prepare_shrink_restore(image: &Path, disk: u32, part: Option<u32>, work: Option<&Path>, allow_physical: bool) -> JobResult<ShrinkPrep> {
-    let img = Image::open(image).map_err(|e| format!("cannot open image: {e}"))?;
-    let (size, sector) = (img.header.disk_size, img.header.sector_size);
-    let layout = SourceLayout::parse(sector as u64, size, &mut |o, l| img.read_disk_range(o, l)).map_err(|e| e.to_string())?;
-    let ntfs = |off: u64| img.read_disk_range(off, 512).map(|b| &b[3..11] == b"NTFS    ").unwrap_or(false);
+pub fn prepare_shrink(src: &ShrinkSource, disk: u32, part: Option<u32>, work: Option<&Path>, allow_physical: bool) -> JobResult<ShrinkPrep> {
+    let f = facts(src)?;
+    let (size, sector, layout) = (f.size, f.sector, &f.layout);
     let mut problems = Vec::new();
     let p = match part {
-        Some(n) => layout.parts.iter().find(|p| p.number == n).ok_or_else(|| format!("the image has no partition {n}"))?,
+        Some(n) => layout.parts.iter().find(|p| p.number == n).ok_or_else(|| format!("the {} has no partition {n}", src.what()))?,
         None => layout
             .parts
             .iter()
-            .filter(|p| ntfs(p.offset))
+            .filter(|p| f.ntfs.contains(&p.offset))
             .max_by_key(|p| p.len)
-            .ok_or("the image has no NTFS partition to shrink")?,
+            .ok_or_else(|| format!("the {} has no NTFS partition to shrink", src.what()))?,
     };
-    if layout.scheme == imgcore::layout::Scheme::Mbr && layout.parts.iter().any(|q| matches!(q.type_raw[0], 0x05 | 0x0F | 0x85)) {
-        problems.push("the image's disk has an extended partition (logical drives); shrink on restore supports primary partitions only".into());
+    if layout.scheme == Scheme::Mbr && layout.parts.iter().any(|q| matches!(q.type_raw[0], 0x05 | 0x0F | 0x85)) {
+        problems.push(format!("the {} has an extended partition (logical drives); shrink supports primary partitions only", src.what()));
     }
-    if !ntfs(p.offset) {
+    if let ShrinkSource::Disk(s) = src {
+        if *s == disk {
+            problems.push("the source and the target are the same disk".into());
+        }
+        // The temporary copy carries the source's MBR disk signature while the source is
+        // online: Windows would take the copy offline or give it a new signature (which the
+        // copy's boot entries do not know). GPT disks with twin GUIDs work.
+        if layout.scheme == Scheme::Mbr {
+            problems.push(format!(
+                "disk {s} is an MBR disk: cloning it onto a smaller disk is not supported yet (the temporary copy would collide with the source's disk signature)"
+            ));
+        }
+    }
+    if !f.ntfs.contains(&p.offset) {
         problems.push(format!("partition {} is not NTFS; only NTFS partitions can be shrunk", p.number));
     }
-    let map = img.diskmap().map_err(|e| e.to_string())?;
     let (pa, pb) = (p.offset, p.offset + p.len);
-    let part_used: u64 = map
-        .iter()
-        .filter(|e| e.kind == ExtentKind::Data)
-        .map(|e| (e.offset + e.len).min(pb).saturating_sub(e.offset.max(pa)))
-        .sum();
-    let all_data: u64 = map.iter().filter(|e| e.kind == ExtentKind::Data).map(|e| e.len).sum();
-    let check = check_target(disk, image, sector, &mut |_| Ok(Vec::new()), &CheckOptions { allow_physical })
+    let part_used = f.used.iter().find(|u| u.0 == pa).map(|u| u.1).unwrap_or(p.len);
+    let all_data: u64 = f.used.iter().map(|u| u.1).sum();
+    // The program's own location is protected like an image file would be (clone).
+    let protect = match src.file() {
+        Some(p) => p.to_path_buf(),
+        None => std::env::current_exe().map_err(|e| e.to_string())?,
+    };
+    let check = check_target(disk, &protect, sector, &mut |_| Ok(Vec::new()), &CheckOptions { allow_physical })
         .map_err(|e| format!("cannot check disk {disk}: {e}"))?;
     let target = check.disk.size;
     if target >= size {
-        problems.push(format!("disk {disk} is not smaller than the image's disk; restore it normally"));
+        problems.push(format!("disk {disk} is not smaller than the {}'s disk; restore or clone normally", src.what()));
     }
     let new_len = match layout.shrink_room(target, p.number) {
         Ok(r) => r.min(p.len),
@@ -220,20 +337,27 @@ pub fn prepare_shrink_restore(image: &Path, disk: u32, part: Option<u32>, work: 
         ));
     }
     // A dynamic VHDX keeps the blocks that moved files left behind: data past the new end
-    // is stored twice.
+    // is stored twice (for a disk, where the data sits is unknown: assume all of it moves).
     let cut_start = pa + new_len.min(p.len);
-    let moved: u64 = map
-        .iter()
-        .filter(|e| e.kind == ExtentKind::Data)
-        .map(|e| (e.offset + e.len).min(pb).saturating_sub(e.offset.max(cut_start)))
-        .sum();
+    let moved: u64 = match &f.data {
+        Some(d) => d.iter().map(|&(a, b)| b.min(pb).saturating_sub(a.max(cut_start))).sum(),
+        None => part_used,
+    };
     let work_need = all_data + moved + all_data / 10 + (1 << 30);
+    let mut avoid = vec![disk];
+    if let ShrinkSource::Disk(s) = src {
+        avoid.push(*s);
+    }
     let work = match work {
         Some(w) => w.to_path_buf(),
-        None => match pick_work_dir(image, disk, work_need) {
+        None => match pick_work_dir(src.file().and_then(Path::parent), &avoid, work_need) {
             Some(w) => w,
             None => {
-                problems.push(format!("no local disk other than disk {disk} has {} free for the temporary copy", fmt_bytes(work_need)));
+                problems.push(format!(
+                    "no local disk other than {} has {} free for the temporary copy",
+                    avoid.iter().map(|d| format!("disk {d}")).collect::<Vec<_>>().join(" and "),
+                    fmt_bytes(work_need)
+                ));
                 PathBuf::new()
             }
         },
@@ -253,6 +377,7 @@ pub fn prepare_shrink_restore(image: &Path, disk: u32, part: Option<u32>, work: 
         match crate::target::disks_of_path(work) {
             Ok(d) if d.is_empty() => problems.push("the work folder must be on a local disk (a virtual disk cannot be attached from a network folder)".into()),
             Ok(d) if d.contains(&disk) => problems.push(format!("the work folder is on disk {disk}, the target")),
+            Ok(d) if avoid.iter().skip(1).any(|s| d.contains(s)) => problems.push("the work folder is on the source disk".into()),
             Ok(_) => {}
             Err(e) => problems.push(format!("cannot locate the work folder's disk: {e}")),
         }
@@ -263,7 +388,7 @@ pub fn prepare_shrink_restore(image: &Path, disk: u32, part: Option<u32>, work: 
         }
     }
     Ok(ShrinkPrep {
-        image: image.to_path_buf(),
+        source: src.clone(),
         work: work.to_path_buf(),
         check,
         allow_physical,
@@ -306,7 +431,7 @@ impl Drop for TempVhd {
 
 pub fn restore_shrink(prep: &ShrinkPrep, readback: bool, ui: &dyn JobUi) -> JobResult<(RestoreOutcome, String)> {
     let n = prep.check.disk.number;
-    let fresh = prepare_shrink_restore(&prep.image, n, Some(prep.part), Some(&prep.work), prep.allow_physical)?;
+    let fresh = prepare_shrink(&prep.source, n, Some(prep.part), Some(&prep.work), prep.allow_physical)?;
     if fresh.refused() {
         return Err(format!("refused:\n{}", fresh.summary().join("\n")));
     }
@@ -314,20 +439,48 @@ pub fn restore_shrink(prep: &ShrinkPrep, readback: bool, ui: &dyn JobUi) -> JobR
         return Err(format!("disk {n} changed since you confirmed; nothing was written"));
     }
     let started = std::time::Instant::now();
-    let img = Image::open(&prep.image).map_err(|e| format!("cannot open image: {e}"))?;
-    let (size, sector) = (img.header.disk_size, img.header.sector_size);
-    drop(img);
+    let f = facts(&prep.source)?;
+    let (size, sector) = (f.size, f.sector);
 
     // 1. Temporary copy.
     let vhd = prep.work.join(format!("ImageRescue-shrink-{}-{}.vhdx", std::process::id(), crate::jobs::unix_now()));
-    ui.message(&format!("step 1 of 3: restoring the image into a temporary virtual disk {}...", vhd.display()));
+    ui.message(&format!(
+        "step 1 of 3: {} into a temporary virtual disk {}...",
+        match prep.source {
+            ShrinkSource::Disk(s) => format!("copying disk {s}"),
+            _ => "restoring the image".into(),
+        },
+        vhd.display()
+    ));
     let vn = crate::vhd::create_and_attach(&vhd, size, sector).map_err(|e| format!("cannot create {}: {e}", vhd.display()))?;
     let guard = TempVhd(vhd.clone());
-    let rp = crate::jobs::prepare_restore(&prep.image, vn, None, false)?;
-    if rp.refused() {
-        return Err(format!("the temporary virtual disk was refused: {}", rp.check.refusals.join("; ")));
+    let refused = |r: &[String]| format!("the temporary virtual disk was refused: {}", r.join("; "));
+    match &prep.source {
+        ShrinkSource::Image(img) => {
+            let rp = crate::jobs::prepare_restore(img, vn, None, false)?;
+            if rp.refused() {
+                return Err(refused(&rp.check.refusals));
+            }
+            crate::jobs::restore_into_new_vhd(&rp, ui)?;
+        }
+        ShrinkSource::Mrimg(img) => {
+            let mut rp = crate::jobs::prepare_mrimg_restore(img, vn, None, false)?;
+            if rp.refused() {
+                return Err(refused(&rp.check.refusals));
+            }
+            // A new VHDX reads as zeros: nothing to compare. Blocks are MD5-checked as read.
+            rp.delta = false;
+            crate::jobs::restore_mrimg(&rp, false, false, false, &CopyUi(ui))?;
+        }
+        ShrinkSource::Disk(s) => {
+            let mut cp = prepare_clone(*s, vn, None, false)?;
+            if cp.refused() {
+                return Err(refused(&cp.check.refusals));
+            }
+            cp.delta = false;
+            crate::jobs::clone_disk(&cp, !crate::pe::is_winpe(), false, false, ui)?;
+        }
     }
-    crate::jobs::restore_into_new_vhd(&rp, ui)?;
 
     if ui.cancelled() {
         return Err("cancelled by the user; the target was not touched".into());

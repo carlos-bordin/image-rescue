@@ -22,6 +22,7 @@ USAGE:
   cimg rescue-iso <out.iso> [--bootex] [--drivers <folder>] [--no-pc-drivers]   (WinPE rescue ISO; needs the ADK;
                                         this PC's storage/network drivers missing in WinPE are added unless --no-pc-drivers)
   cimg clone <src#> <dst#> [--yes] [--grow PART#] [--no-vss] [--allow-physical] [--zero-unallocated] [--no-readback]   (disk to disk, no image file; dry run without --yes)
+                     [--shrink <PART#|auto> [--work <folder>]]   (target smaller than the source: GPT only; also for restore-disk of .mrimg)
   cimg export-vhdx <image.cimg> <out.vhdx> [--browse]   (restore into a new VHDX; --browse attaches it read-only)
   cimg mrimg-info <file.mrimg> [--verify]   (Macrium Reflect image: layout; --verify decodes + MD5-checks every block)
   cimg import-mrimg <in.mrimg> <out.cimg> [--preset ..] [--no-verify]
@@ -60,6 +61,31 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `--shrink <PART#|auto> [--work <folder>]`: shrink a partition in a temporary copy, then
+/// write that onto the smaller disk `n` (image, Macrium image or clone).
+fn run_shrink(src: wincore::shrink::ShrinkSource, n: u32, sv: &str, rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let part = if sv == "auto" { None } else { Some(sv.parse().map_err(|_| "--shrink wants a partition number or auto")?) };
+    let work = opt(rest, "--work").map(std::path::PathBuf::from);
+    let prep = wincore::shrink::prepare_shrink(&src, n, part, work.as_deref(), flag(rest, "--allow-physical"))?;
+    for l in prep.summary() {
+        if l.starts_with("REFUSED") {
+            eprintln!("{l}");
+        } else {
+            println!("{l}");
+        }
+    }
+    if prep.refused() {
+        return Err("refused, nothing was written".into());
+    }
+    if !flag(rest, "--yes") {
+        println!("EVERYTHING ON DISK {n} WILL BE OVERWRITTEN. Re-run with --yes.");
+        return Ok(());
+    }
+    let (_, msg) = wincore::shrink::restore_shrink(&prep, !flag(rest, "--no-readback"), &CliUi::new())?;
+    println!("{msg}");
+    Ok(())
 }
 
 fn flag(args: &[String], name: &str) -> bool {
@@ -298,7 +324,13 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             let n: u32 = pos[1].parse().map_err(|_| "disk number expected")?;
             let ui = CliUi::new();
             let go = flag(rest, "--yes");
-            if img_path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mrimg")) {
+            let mrimg = img_path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mrimg"));
+            if let Some(sv) = opt(rest, "--shrink") {
+                // Target smaller than the image's layout: shrink a partition in a temporary copy.
+                let src = if mrimg { wincore::shrink::ShrinkSource::Mrimg(img_path.clone()) } else { wincore::shrink::ShrinkSource::Image(img_path.clone()) };
+                return run_shrink(src, n, sv, rest);
+            }
+            if mrimg {
                 // Macrium image straight onto the disk (no .cimg in between).
                 let mut prep = wincore::jobs::prepare_mrimg_restore(&img_path, n, grow_opt(rest)?, flag(rest, "--allow-physical"))?;
                 prep.delta = delta_opt(rest, prep.delta);
@@ -317,29 +349,6 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     return Ok(());
                 }
                 wincore::jobs::restore_mrimg(&prep, !flag(rest, "--skip-verify"), flag(rest, "--zero-unallocated"), !flag(rest, "--no-readback"), &ui)?;
-                return Ok(());
-            }
-            if let Some(sv) = opt(rest, "--shrink") {
-                // Target smaller than the image's layout: shrink a partition in a temporary copy.
-                let part = if sv == "auto" { None } else { Some(sv.parse().map_err(|_| "--shrink wants a partition number or auto")?) };
-                let work = opt(rest, "--work").map(std::path::PathBuf::from);
-                let prep = wincore::shrink::prepare_shrink_restore(&img_path, n, part, work.as_deref(), flag(rest, "--allow-physical"))?;
-                for l in prep.summary() {
-                    if l.starts_with("REFUSED") {
-                        eprintln!("{l}");
-                    } else {
-                        println!("{l}");
-                    }
-                }
-                if prep.refused() {
-                    return Err("refused, nothing was written".into());
-                }
-                if !go {
-                    println!("EVERYTHING ON DISK {n} WILL BE OVERWRITTEN. Re-run with --yes to restore.");
-                    return Ok(());
-                }
-                let (_, msg) = wincore::shrink::restore_shrink(&prep, !flag(rest, "--no-readback"), &ui)?;
-                println!("{msg}");
                 return Ok(());
             }
             // Verify first so check -> lock -> write happen back to back (disk numbers get reused).
@@ -506,6 +515,9 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             let src: u32 = pos[0].parse().map_err(|_| "source disk number expected")?;
             let dst: u32 = pos[1].parse().map_err(|_| "target disk number expected")?;
+            if let Some(sv) = opt(rest, "--shrink") {
+                return run_shrink(wincore::shrink::ShrinkSource::Disk(src), dst, sv, rest);
+            }
             let mut prep = wincore::jobs::prepare_clone(src, dst, grow_opt(rest)?, flag(rest, "--allow-physical"))?;
             prep.delta = delta_opt(rest, prep.delta);
             for l in prep.summary() {

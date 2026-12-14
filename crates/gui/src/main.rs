@@ -525,9 +525,16 @@ fn act_clone(hwnd: HWND) {
         info(hwnd, "There is no other disk to clone onto. Attach the target disk (or create a test virtual disk) first.");
         return;
     }
-    let Some((prep, snapshot, readback)) = dialogs::confirm_clone(hwnd, src.number, targets.into_iter().map(|t| (t.0, t.1)).collect()) else {
-        log_line("clone cancelled at the confirmation screen; nothing was written");
-        return;
+    let (prep, snapshot, readback) = match dialogs::confirm_clone(hwnd, src.number, targets.into_iter().map(|t| (t.0, t.1)).collect()) {
+        Some(dialogs::CloneChoice::Clone(p, s, r)) => (p, s, r),
+        Some(dialogs::CloneChoice::Shrink(t)) => {
+            shrink_job(hwnd, wincore::shrink::ShrinkSource::Disk(src.number), t);
+            return;
+        }
+        None => {
+            log_line("clone cancelled at the confirmation screen; nothing was written");
+            return;
+        }
     };
     let (s, n) = (src.number, prep.check.disk.number);
     start_job(
@@ -654,11 +661,51 @@ fn act_verify(hwnd: HWND) {
     );
 }
 
+/// Restore / clone onto a disk smaller than the source's layout: shows the shrink plan and runs it.
+fn shrink_job(hwnd: HWND, src: wincore::shrink::ShrinkSource, n: u32) {
+    let clone = matches!(src, wincore::shrink::ShrinkSource::Disk(_));
+    let what = match &src {
+        wincore::shrink::ShrinkSource::Disk(s) => format!("Clone disk {s}"),
+        wincore::shrink::ShrinkSource::Image(p) | wincore::shrink::ShrinkSource::Mrimg(p) => format!("Restore {}", p.display()),
+    };
+    let Some((prep, readback)) = dialogs::shrink_restore(hwnd, src, n) else {
+        log_line(&format!("{} cancelled at the confirmation screen; nothing was written", if clone { "clone" } else { "restore" }));
+        return;
+    };
+    start_job(
+        if clone { JobKind::Clone } else { JobKind::Restore },
+        &format!("{what} to disk {n} (shrunk)"),
+        Box::new(move |ui| {
+            let (r, msg) = wincore::shrink::restore_shrink(&prep, readback, ui)?;
+            if !r.boot.is_empty() {
+                *HW_OFFER.lock().unwrap() = Some(n);
+            }
+            let msg = msg[..1].to_uppercase() + &msg[1..];
+            let mut s = format!(
+                "{} finished: {} written to disk {n} in {}.\n{msg}.",
+                if clone { "Clone" } else { "Restore" },
+                fmt_bytes(r.data_bytes + r.zero_bytes),
+                fmt_dur(r.seconds)
+            );
+            if let Some(g) = &r.grow {
+                s.push_str(&format!("\nGrow: {g}"));
+            }
+            s.push_str(&readback_line(&r));
+            Ok(s)
+        }),
+    );
+}
+
 fn act_restore(hwnd: HWND) {
     let Some(d) = selected_disk() else { return };
     let Some(img) = dialogs::pick_image(hwnd, "Choose the image to restore", true) else { return };
     if img.extension().is_some_and(|e| e.eq_ignore_ascii_case("mrimg")) {
         // Macrium image: written straight onto the disk, no conversion to .cimg.
+        let src = wincore::shrink::ShrinkSource::Mrimg(img.clone());
+        if wincore::shrink::needs_shrink_src(&src, d.number) {
+            shrink_job(hwnd, src, d.number);
+            return;
+        }
         let Some((prep, verify_first, readback)) = dialogs::confirm_mrimg_restore(hwnd, &img, d.number) else {
             log_line("restore cancelled at the confirmation screen; nothing was written");
             return;
@@ -684,27 +731,7 @@ fn act_restore(hwnd: HWND) {
     }
     if wincore::shrink::needs_shrink(&img, d.number) {
         // The layout does not fit: offer shrink on restore instead of a refused summary.
-        let Some((prep, readback)) = dialogs::shrink_restore(hwnd, &img, d.number) else {
-            log_line("restore cancelled at confirmation screen; nothing was written");
-            return;
-        };
-        let n = d.number;
-        start_job(
-            JobKind::Restore,
-            &format!("Restore {} to disk {n} (shrunk)", img.display()),
-            Box::new(move |ui| {
-                let (r, msg) = wincore::shrink::restore_shrink(&prep, readback, ui)?;
-                if !r.boot.is_empty() {
-                    *HW_OFFER.lock().unwrap() = Some(n);
-                }
-                let mut s = format!("Restore finished: {} restored to disk {n} in {}.\n{msg}.", fmt_bytes(r.data_bytes + r.zero_bytes), fmt_dur(r.seconds));
-                if let Some(g) = &r.grow {
-                    s.push_str(&format!("\nGrow: {g}"));
-                }
-                s.push_str(&readback_line(&r));
-                Ok(s)
-            }),
-        );
+        shrink_job(hwnd, wincore::shrink::ShrinkSource::Image(img), d.number);
         return;
     }
     let Some((prep, verify_first, readback)) = dialogs::confirm_restore(hwnd, &img, d.number) else {

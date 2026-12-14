@@ -207,6 +207,9 @@ struct ConfirmRestore {
     parts: Vec<(u32, u64, u64, bool)>,
     prep: Option<Prep>,
     result: Option<(Prep, bool, bool)>,
+    /// Clone onto a target too small for the layout: OK hands it to the shrink dialog.
+    shrink: bool,
+    shrink_chosen: Option<u32>,
     intro: HWND,
     summary: HWND,
     grow_label: HWND,
@@ -283,6 +286,17 @@ impl ConfirmRestore {
                 (format!("Cannot write to disk {}:\r\n{e}", self.disk), false)
             }
         };
+        // Clone onto a smaller target: offer shrinking (its own dialog shows the plan).
+        self.shrink = !ok
+            && match self.src {
+                Src::Disk(s) => wincore::shrink::needs_shrink_src(&wincore::shrink::ShrinkSource::Disk(s), self.disk),
+                _ => false,
+            };
+        let text = if self.shrink {
+            format!("{text}\r\n\r\nDisk {} is smaller than the source's layout: \"Shrink and clone...\" makes the largest NTFS partition smaller first (next screen shows the plan).", self.disk)
+        } else {
+            text
+        };
         set_text(self.summary, &text);
         set_text(self.typed, "");
         enable(self.typed, ok && self.need_typed);
@@ -291,15 +305,17 @@ impl ConfirmRestore {
             self.typed_label,
             if self.need_typed { "This is a real disk. To confirm, type its disk number:" } else { "" },
         );
-        enable(self.ok, ok && self.typed_ok());
+        enable(self.ok, (ok && self.typed_ok()) || self.shrink);
         set_text(
             self.ok,
-            &format!("{} and overwrite disk {}", if self.is_clone() { "Clone" } else { "Restore" }, self.disk),
+            &if self.shrink { "Shrink and clone...".to_string() } else { format!("{} and overwrite disk {}", if self.is_clone() { "Clone" } else { "Restore" }, self.disk) },
         );
         set_text(
             self.warn,
             &if ok {
                 format!("Everything currently on disk {} will be overwritten. This cannot be undone.", self.disk)
+            } else if self.shrink {
+                "Too small as it is: shrinking is offered (nothing is written before the next screen is confirmed).".into()
             } else {
                 "This target was refused (see REFUSED above). Nothing will be written.".into()
             },
@@ -400,6 +416,10 @@ impl Dialog for ConfirmRestore {
                 false
             }
             ID_OK => {
+                if self.shrink {
+                    self.shrink_chosen = Some(self.disk);
+                    return true;
+                }
                 if !self.typed_ok() {
                     return false;
                 }
@@ -422,7 +442,7 @@ impl Dialog for ConfirmRestore {
     }
 }
 
-fn run_confirm(owner: HWND, title: &str, src: Src, disk: u32, targets: Vec<(u32, String)>, parts: Vec<(u32, u64, u64, bool)>) -> Option<(Prep, bool, bool)> {
+fn run_confirm(owner: HWND, title: &str, src: Src, disk: u32, targets: Vec<(u32, String)>, parts: Vec<(u32, u64, u64, bool)>) -> Option<(Option<(Prep, bool, bool)>, Option<u32>)> {
     let n = null_hwnd();
     let d = ConfirmRestore {
         src,
@@ -432,6 +452,8 @@ fn run_confirm(owner: HWND, title: &str, src: Src, disk: u32, targets: Vec<(u32,
         parts,
         prep: None,
         result: None,
+        shrink: false,
+        shrink_chosen: None,
         intro: n,
         summary: n,
         grow_label: n,
@@ -447,7 +469,14 @@ fn run_confirm(owner: HWND, title: &str, src: Src, disk: u32, targets: Vec<(u32,
         cancel: n,
     };
     let any = run_modal(owner, title, 900.0, 670.0, Box::new(d));
-    any.downcast::<ConfirmRestore>().ok().and_then(|c| c.result)
+    any.downcast::<ConfirmRestore>().ok().map(|c| (c.result, c.shrink_chosen))
+}
+
+pub enum CloneChoice {
+    /// Plan, VSS snapshot, read back.
+    Clone(ClonePrep, bool, bool),
+    /// The target (too small) was chosen for a shrink-and-clone.
+    Shrink(u32),
 }
 
 /// Shows the restore summary for `image` -> disk `disk`. Returns the confirmed plan and
@@ -460,7 +489,7 @@ pub fn confirm_restore(owner: HWND, image: &Path, disk: u32) -> Option<(RestoreP
             return None;
         }
     };
-    match run_confirm(owner, "Confirm restore", Src::Image(image.to_path_buf()), disk, Vec::new(), parts)? {
+    match run_confirm(owner, "Confirm restore", Src::Image(image.to_path_buf()), disk, Vec::new(), parts)?.0? {
         (Prep::Restore(p), v, r) => Some((p, v, r)),
         _ => None,
     }
@@ -468,7 +497,7 @@ pub fn confirm_restore(owner: HWND, image: &Path, disk: u32) -> Option<(RestoreP
 
 /// Shows the clone summary for disk `source` onto a target chosen in the dialog (`targets`,
 /// first entry preselected). Returns the confirmed plan and whether to use a VSS snapshot.
-pub fn confirm_clone(owner: HWND, source: u32, targets: Vec<(u32, String)>) -> Option<(ClonePrep, bool, bool)> {
+pub fn confirm_clone(owner: HWND, source: u32, targets: Vec<(u32, String)>) -> Option<CloneChoice> {
     let parts = match wincore::jobs::disk_partitions(source) {
         Ok(p) => p,
         Err(e) => {
@@ -481,8 +510,12 @@ pub fn confirm_clone(owner: HWND, source: u32, targets: Vec<(u32, String)>) -> O
     }
     let mut list = vec![(NO_TARGET, "Choose the target disk...".to_string())];
     list.extend(targets);
-    match run_confirm(owner, "Confirm clone", Src::Disk(source), NO_TARGET, list, parts)? {
-        (Prep::Clone(p), v, r) => Some((p, v, r)),
+    let (r, shrink) = run_confirm(owner, "Confirm clone", Src::Disk(source), NO_TARGET, list, parts)?;
+    if let Some(t) = shrink {
+        return Some(CloneChoice::Shrink(t));
+    }
+    match r? {
+        (Prep::Clone(p), v, r) => Some(CloneChoice::Clone(p, v, r)),
         _ => None,
     }
 }
@@ -1060,7 +1093,7 @@ pub fn repair_boot(owner: HWND, disk: u32) -> Option<wincore::wim::BootRepairPre
 // ---------------------------------------------------------------- shrink on restore
 
 struct ShrinkRestore {
-    image: PathBuf,
+    src: wincore::shrink::ShrinkSource,
     disk: u32,
     prep: Option<wincore::shrink::ShrinkPrep>,
     result: Option<(wincore::shrink::ShrinkPrep, bool)>,
@@ -1092,15 +1125,18 @@ impl Dialog for ShrinkRestore {
         self.readback = checkbox(h, "Read the disk back afterwards and compare (recommended)", 0, true);
         self.typed_label = label(h, "");
         self.typed = edit(h, "", ID_TYPED, false);
-        self.ok = button(h, &format!("Shrink and restore to disk {}", self.disk), ID_OK);
+        let clone = matches!(self.src, wincore::shrink::ShrinkSource::Disk(_));
+        self.ok = button(h, &format!("Shrink and {} to disk {}", if clone { "clone" } else { "restore" }, self.disk), ID_OK);
         self.cancel = button(h, "Cancel", ID_CANCEL);
         let mut text = format!(
-            "Disk {} is smaller than the disk this image was made of, so the partitions do not fit as they are.\r\n\
+            "Disk {} is smaller than {}, so the partitions do not fit as they are.\r\n\
              The largest NTFS partition can be made smaller first, as Disk Management's \"Shrink volume\" does: \
-             Windows moves its files to the front, in a temporary copy. The image itself is not changed.\r\n\r\n",
-            self.disk
+             Windows moves its files to the front, in a temporary copy. {} is not changed.\r\n\r\n",
+            self.disk,
+            if clone { "the source disk" } else { "the disk this image was made of" },
+            if clone { "The source disk" } else { "The image itself" }
         );
-        match wincore::shrink::prepare_shrink_restore(&self.image, self.disk, None, None, wincore::pe::is_winpe()) {
+        match wincore::shrink::prepare_shrink(&self.src, self.disk, None, None, wincore::pe::is_winpe()) {
             Ok(p) => {
                 self.need_typed = p.check.disk.bus_type != wincore::target::BUS_FILE_BACKED_VIRTUAL;
                 text.push_str(&p.summary().join("\r\n"));
@@ -1158,10 +1194,11 @@ impl Dialog for ShrinkRestore {
 
 /// Restore of `image` onto a disk too small for its layout: shows the shrink plan, confirms.
 /// Returns the plan and whether to read the disk back.
-pub fn shrink_restore(owner: HWND, image: &Path, disk: u32) -> Option<(wincore::shrink::ShrinkPrep, bool)> {
+pub fn shrink_restore(owner: HWND, src: wincore::shrink::ShrinkSource, disk: u32) -> Option<(wincore::shrink::ShrinkPrep, bool)> {
     let n = null_hwnd();
-    let d = ShrinkRestore { image: image.to_path_buf(), disk, prep: None, result: None, need_typed: false, summary: n, readback: n, typed_label: n, typed: n, ok: n, cancel: n };
-    let any = run_modal(owner, "Restore onto a smaller disk", 860.0, 440.0, Box::new(d));
+    let title = if matches!(src, wincore::shrink::ShrinkSource::Disk(_)) { "Clone onto a smaller disk" } else { "Restore onto a smaller disk" };
+    let d = ShrinkRestore { src, disk, prep: None, result: None, need_typed: false, summary: n, readback: n, typed_label: n, typed: n, ok: n, cancel: n };
+    let any = run_modal(owner, title, 860.0, 440.0, Box::new(d));
     any.downcast::<ShrinkRestore>().ok().and_then(|c| c.result)
 }
 
@@ -1484,7 +1521,7 @@ pub fn confirm_mrimg_restore(owner: HWND, image: &Path, disk: u32) -> Option<(wi
             return None;
         }
     };
-    match run_confirm(owner, "Confirm restore", Src::Mrimg(image.to_path_buf()), disk, Vec::new(), parts)? {
+    match run_confirm(owner, "Confirm restore", Src::Mrimg(image.to_path_buf()), disk, Vec::new(), parts)?.0? {
         (Prep::MrRestore(p), v, r) => Some((p, v, r)),
         _ => None,
     }

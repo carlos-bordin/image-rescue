@@ -261,6 +261,7 @@ fn readback_through_remap_compares_overrides_not_replaced_bytes() {
         overrides: vec![(0, vec![0xAA; 512]), (8192, vec![0x55; 1024])],
         target_parts: Vec::new(),
         notes: Vec::new(),
+        mbr_moves: None,
     };
     let ps = pieces(&mut rng, size, 3000);
     let mut a = AlignedSink::new(StrictDev::new(vec![0; size], 512), 4096);

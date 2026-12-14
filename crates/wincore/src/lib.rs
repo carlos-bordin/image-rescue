@@ -2,6 +2,7 @@
 #![cfg(windows)]
 
 pub mod analyze;
+pub mod bootfix;
 pub mod disk;
 pub mod handle;
 pub mod harvest;

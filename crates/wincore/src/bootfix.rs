@@ -1,0 +1,323 @@
+//! After partitions of an MBR disk moved (restore or clone with grow / shrink): Windows names
+//! MBR partitions by disk signature + partition offset in its boot entries (BCD), in
+//! MountedDevices (drive letters) and in ReAgent.xml (where WinRE lives). Those references are
+//! rewritten from the old offsets to the new ones. GPT disks name partitions by GUID, which a
+//! move keeps (verified on hardware), so nothing is done there.
+//!
+//! The BCD and SYSTEM hives are edited as private application hives (RegLoadAppKey), the
+//! binary device elements byte by byte: no bcdedit, so it is the same in WinPE and on a
+//! desktop (where bcdedit would record a partition on a VHD as a VHD-relative device) and
+//! does not depend on the display language.
+
+use crate::handle::wide;
+use crate::jobs::JobUi;
+use std::path::Path;
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegEnumKeyExW, RegEnumValueW, RegFlushKey, RegLoadAppKeyW, RegOpenKeyExW, RegSetValueExW, HKEY, KEY_ALL_ACCESS, KEY_READ,
+    REG_BINARY, REG_OPTION_BACKUP_RESTORE,
+};
+
+/// In a BCD device element: every partition device on MBR disk `sig` whose offset is an old
+/// offset of `moves` gets the new one. Layout of a partition device descriptor (also inside a
+/// ramdisk / VHD device): u32 type (6) at +0, offset u64 at +16, partition style (1 = MBR) at
+/// +36, disk signature at +40. Returns the number of offsets changed.
+pub fn patch_bcd_device(blob: &mut [u8], sig: u32, moves: &[(u64, u64)]) -> usize {
+    let mut n = 0;
+    let mut i = 0;
+    while i + 44 <= blob.len() {
+        let u32_at = |o: usize| u32::from_le_bytes(blob[o..o + 4].try_into().unwrap());
+        if u32_at(i) == 6 && u32_at(i + 36) == 1 && u32_at(i + 40) == sig {
+            let off = u64::from_le_bytes(blob[i + 16..i + 24].try_into().unwrap());
+            if let Some(&(_, new)) = moves.iter().find(|m| m.0 == off) {
+                blob[i + 16..i + 24].copy_from_slice(&new.to_le_bytes());
+                n += 1;
+                i += 44;
+                continue;
+            }
+        }
+        i += 4;
+    }
+    n
+}
+
+/// A MountedDevices value of an MBR volume: signature (4) + offset (8).
+pub fn patch_mounted_device(v: &mut [u8], sig: u32, moves: &[(u64, u64)]) -> bool {
+    if v.len() != 12 || v[..4] != sig.to_le_bytes() {
+        return false;
+    }
+    let off = u64::from_le_bytes(v[4..12].try_into().unwrap());
+    match moves.iter().find(|m| m.0 == off) {
+        Some(&(_, new)) => {
+            v[4..12].copy_from_slice(&new.to_le_bytes());
+            true
+        }
+        None => false,
+    }
+}
+
+/// ReAgent.xml: `<...Location path=".." id="<signature, decimal>" offset="<old>" ..>` gets the
+/// new offset. Returns the new text and how many locations changed.
+pub fn patch_reagent_xml(text: &str, sig: u32, moves: &[(u64, u64)]) -> (String, usize) {
+    let id = format!("id=\"{sig}\"");
+    let mut out = String::with_capacity(text.len());
+    let mut n = 0;
+    for line in text.split_inclusive('\n') {
+        let mut l = line.to_string();
+        if l.contains("Location ") && l.contains(&id) {
+            for &(old, new) in moves {
+                let from = format!("offset=\"{old}\"");
+                if l.contains(&from) {
+                    l = l.replace(&from, &format!("offset=\"{new}\""));
+                    n += 1;
+                    break;
+                }
+            }
+        }
+        out.push_str(&l);
+    }
+    (out, n)
+}
+
+struct Key(HKEY);
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        unsafe { RegCloseKey(self.0) };
+    }
+}
+
+/// The BCD store's keys only let SYSTEM write (bcdedit uses backup/restore rights): keys are
+/// read normally and written through backup/restore semantics.
+fn load_hive(file: &Path) -> Result<Key, String> {
+    crate::ntfs::enable_privilege("SeBackupPrivilege");
+    crate::ntfs::enable_privilege("SeRestorePrivilege");
+    let mut h: HKEY = std::ptr::null_mut();
+    let path = wide(&file.to_string_lossy());
+    let mut e = unsafe { RegLoadAppKeyW(path.as_ptr(), &mut h, KEY_ALL_ACCESS, 0, 0) };
+    if e == 5 {
+        e = unsafe { RegLoadAppKeyW(path.as_ptr(), &mut h, KEY_READ, 0, 0) };
+    }
+    if e != 0 {
+        return Err(format!("cannot open {} (error {e})", file.display()));
+    }
+    Ok(Key(h))
+}
+
+fn open(parent: &Key, sub: &str) -> Option<Key> {
+    let mut h: HKEY = std::ptr::null_mut();
+    (unsafe { RegOpenKeyExW(parent.0, wide(sub).as_ptr(), 0, KEY_READ, &mut h) } == 0).then(|| Key(h))
+}
+
+/// Existing key `sub` (as found by `open`) opened for writing with restore rights.
+fn open_write(parent: &Key, sub: &str) -> Result<Key, String> {
+    let mut h: HKEY = std::ptr::null_mut();
+    let e = unsafe {
+        RegCreateKeyExW(parent.0, wide(sub).as_ptr(), 0, std::ptr::null(), REG_OPTION_BACKUP_RESTORE, KEY_ALL_ACCESS, std::ptr::null(), &mut h, std::ptr::null_mut())
+    };
+    if e != 0 {
+        return Err(format!("cannot open a registry key for writing (error {e})"));
+    }
+    Ok(Key(h))
+}
+
+fn subkeys(k: &Key) -> Vec<String> {
+    let mut v = Vec::new();
+    for i in 0.. {
+        let mut name = [0u16; 256];
+        let mut len = name.len() as u32;
+        let e = unsafe { RegEnumKeyExW(k.0, i, name.as_mut_ptr(), &mut len, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
+        if e != 0 {
+            break;
+        }
+        v.push(String::from_utf16_lossy(&name[..len as usize]));
+    }
+    v
+}
+
+/// Binary values of `k`: (name, data).
+fn binary_values(k: &Key) -> Vec<(Vec<u16>, Vec<u8>)> {
+    let mut v = Vec::new();
+    for i in 0.. {
+        let mut name = vec![0u16; 1024];
+        let mut nlen = name.len() as u32;
+        let mut ty = 0u32;
+        let mut data = vec![0u8; 64 * 1024];
+        let mut dlen = data.len() as u32;
+        let e = unsafe { RegEnumValueW(k.0, i, name.as_mut_ptr(), &mut nlen, std::ptr::null(), &mut ty, data.as_mut_ptr(), &mut dlen) };
+        if e != 0 {
+            break;
+        }
+        if ty == REG_BINARY {
+            name.truncate(nlen as usize);
+            data.truncate(dlen as usize);
+            v.push((name, data));
+        }
+    }
+    v
+}
+
+fn set_binary(k: &Key, name: &[u16], data: &[u8]) -> Result<(), String> {
+    let mut z = name.to_vec();
+    z.push(0);
+    let e = unsafe { RegSetValueExW(k.0, z.as_ptr(), 0, REG_BINARY, data.as_ptr(), data.len() as u32) };
+    if e != 0 {
+        return Err(format!("writing a registry value failed (error {e})"));
+    }
+    Ok(())
+}
+
+/// Every device element of every object in the BCD store `file`.
+fn patch_bcd(file: &Path, sig: u32, moves: &[(u64, u64)]) -> Result<usize, String> {
+    let root = load_hive(file)?;
+    let objs = open(&root, "Objects").ok_or("not a BCD store (no Objects key)")?;
+    let mut n = 0;
+    for o in subkeys(&objs) {
+        let Some(els) = open(&objs, &format!("{o}\\Elements")) else { continue };
+        for e in subkeys(&els) {
+            let Some(k) = open(&els, &e) else { continue };
+            for (name, mut data) in binary_values(&k) {
+                let c = patch_bcd_device(&mut data, sig, moves);
+                if c > 0 {
+                    set_binary(&open_write(&els, &e)?, &name, &data)?;
+                    n += c;
+                }
+            }
+        }
+    }
+    unsafe { RegFlushKey(root.0) };
+    Ok(n)
+}
+
+fn patch_mounted_devices(file: &Path, sig: u32, moves: &[(u64, u64)]) -> Result<usize, String> {
+    let root = load_hive(file)?;
+    let Some(k) = open(&root, "MountedDevices") else { return Ok(0) };
+    let mut n = 0;
+    for (name, mut data) in binary_values(&k) {
+        if patch_mounted_device(&mut data, sig, moves) {
+            set_binary(&open_write(&root, "MountedDevices")?, &name, &data)?;
+            n += 1;
+        }
+    }
+    unsafe { RegFlushKey(root.0) };
+    Ok(n)
+}
+
+/// After the write onto disk `n` (MBR, signature `sig`, partitions now at `parts`): rewrites
+/// the references to the partitions that moved (`moves`). Returns what was changed; `Err`
+/// when nothing could be checked (then the moved partitions may not be found at boot).
+pub fn remap_mbr_refs(n: u32, sig: u32, moves: &[(u64, u64)], parts: &[(u32, u64, u64)], ui: &dyn JobUi) -> Result<Vec<String>, String> {
+    // Windows gives a disk a new signature when another attached disk has the same one; then
+    // every boot entry is stale, not just the moved ones.
+    let mut raw = crate::disk::RawDisk::open_disk(n).map_err(|e| format!("cannot read disk {n}: {e}"))?;
+    let mut mbr = vec![0u8; 512];
+    use imgcore::BlockSource;
+    raw.read_at(0, &mut mbr).map_err(|e| format!("cannot read disk {n}: {e}"))?;
+    drop(raw);
+    let now = u32::from_le_bytes(mbr[440..444].try_into().unwrap());
+    if now != sig {
+        return Err(format!(
+            "disk {n} now has the disk signature {now:08x} instead of {sig:08x} (Windows changes it when another attached disk has the same one), so its boot entries do not match it. Detach the other disk and use \"Repair boot\""
+        ));
+    }
+    ui.message("updating the boot entries for the moved partitions (MBR disk)...");
+    let mut lines = Vec::new();
+    let mut mounted = 0;
+    for &(num, off, _) in parts {
+        let Some(vol) = crate::target::volume_at(n, off) else { continue };
+        let Ok(l) = crate::wim::TempLetter::mount(&vol) else { continue };
+        mounted += 1;
+        let root = std::path::PathBuf::from(l.root());
+        let bcd = root.join("Boot\\BCD");
+        if bcd.is_file() {
+            let c = patch_bcd(&bcd, sig, moves).map_err(|e| format!("boot entries (BCD on partition {num}): {e}"))?;
+            lines.push(format!("BCD on partition {num}: {c} device reference(s) updated"));
+        }
+        let system = root.join("Windows\\System32\\config\\SYSTEM");
+        if system.is_file() {
+            let c = patch_mounted_devices(&system, sig, moves).map_err(|e| format!("drive letters of the Windows on partition {num}: {e}"))?;
+            if c > 0 {
+                lines.push(format!("Windows on partition {num}: {c} drive letter mapping(s) updated"));
+            }
+        }
+        let xml = root.join("Windows\\System32\\Recovery\\ReAgent.xml");
+        if let Ok(bytes) = std::fs::read(&xml) {
+            let bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
+            let text = String::from_utf8_lossy(if bom { &bytes[3..] } else { &bytes[..] }).to_string();
+            let (new, c) = patch_reagent_xml(&text, sig, moves);
+            if c > 0 {
+                let mut out = if bom { vec![0xEF, 0xBB, 0xBF] } else { Vec::new() };
+                out.extend_from_slice(new.as_bytes());
+                std::fs::write(&xml, out).map_err(|e| format!("cannot update {}: {e}", xml.display()))?;
+                lines.push(format!("Windows on partition {num}: WinRE location updated"));
+            }
+        }
+    }
+    if mounted == 0 {
+        return Err(format!("none of disk {n}'s partitions could be opened (is the disk offline?)"));
+    }
+    for l in &lines {
+        ui.message(l);
+    }
+    Ok(lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A physical MBR partition device as bcdedit writes it (88 bytes).
+    fn partition_device(sig: u32, off: u64) -> Vec<u8> {
+        let mut b = vec![0u8; 16];
+        for v in [6u32, 0, 0x48, 0] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(&off.to_le_bytes());
+        b.extend_from_slice(&[0; 8]);
+        for v in [0u32, 1, sig, 0] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(&[0; 16]);
+        b
+    }
+
+    #[test]
+    fn bcd_partition_device_offset_is_moved() {
+        let mut b = partition_device(0x7d12261f, 0x8fc10000);
+        let other = partition_device(0x11111111, 0x8fc10000);
+        assert_eq!(patch_bcd_device(&mut b, 0x7d12261f, &[(0x8fc10000, 0x12fc10000)]), 1);
+        assert_eq!(&b[32..40], &0x12fc10000u64.to_le_bytes());
+        // Another disk's partition at the same offset is left alone.
+        let mut o = other.clone();
+        assert_eq!(patch_bcd_device(&mut o, 0x7d12261f, &[(0x8fc10000, 0x12fc10000)]), 0);
+        assert_eq!(o, other);
+        // Offsets that did not move are left alone.
+        let mut c = partition_device(0x7d12261f, 0x100000);
+        assert_eq!(patch_bcd_device(&mut c, 0x7d12261f, &[(0x8fc10000, 0x12fc10000)]), 0);
+    }
+
+    #[test]
+    fn bcd_ramdisk_on_vhd_device_offset_is_moved() {
+        // Prefix of a ramdisk device bcdedit wrote for a partition on a VHD (WinRE entry).
+        let hex = "c8dc1976fefad911b411000476eba25f0000000001000000fc0100000000000003000000000000000000000000000000000000000000000001000000\
+                   d40100000500000006000000000000008c010000000000000000c18f00000000000000000000000006000000010000001f26127d00000000000000000000000000000000";
+        let mut b: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        assert_eq!(patch_bcd_device(&mut b, 0x7d12261f, &[(0x8fc10000, 0x12fc10000)]), 1);
+        assert_eq!(&b[0x54..0x5c], &0x12fc10000u64.to_le_bytes());
+    }
+
+    #[test]
+    fn mounted_devices_and_reagent() {
+        let mut v = [0x1f, 0x26, 0x12, 0x7d, 0, 0, 0xc1, 0x8f, 0, 0, 0, 0];
+        assert!(patch_mounted_device(&mut v, 0x7d12261f, &[(0x8fc10000, 0x200000)]));
+        assert_eq!(&v[4..], &0x200000u64.to_le_bytes());
+        let mut g = [0u8; 24]; // GPT-style value: not touched
+        assert!(!patch_mounted_device(&mut g, 0, &[(0, 1)]));
+
+        let x = "<WindowsRE version=\"2.0\">\r\n  <WinreBCD id=\"{a}\"/>\r\n  <WinreLocation path=\"\\Recovery\\WindowsRE\" id=\"2098341407\" offset=\"2411790336\" guid=\"{0}\"/>\r\n  <ImageLocation path=\"\" id=\"0\" offset=\"0\" guid=\"{0}\"/>\r\n</WindowsRE>\r\n";
+        let (y, c) = patch_reagent_xml(x, 2098341407, &[(2411790336, 4559273984), (0, 5)]);
+        assert_eq!(c, 1);
+        assert!(y.contains("offset=\"4559273984\""));
+        assert!(y.contains("<ImageLocation path=\"\" id=\"0\" offset=\"0\""));
+        assert_eq!(y.len(), x.len());
+    }
+}

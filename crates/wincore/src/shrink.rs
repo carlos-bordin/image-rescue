@@ -533,6 +533,15 @@ pub fn restore_shrink(prep: &ShrinkPrep, readback: bool, ui: &dyn JobUi) -> JobR
         outcome.grow = None;
     }
     drop(guard);
+    // MBR: while the temporary copy was attached the target had its disk signature twice, so
+    // Windows kept it offline and the moved partitions' references could not be updated.
+    if outcome.bootrefs.as_deref().is_some_and(|b| b.starts_with("WARNING")) {
+        if let Some(plan) = cp.plan.as_ref() {
+            let _ = crate::target::clear_offline_readonly(n);
+            let _ = crate::disk::query_disk(n);
+            outcome.bootrefs = crate::jobs::remap_boot_refs(n, plan, ui);
+        }
+    }
     let msg = format!("partition {} was shrunk from {} to {} in a temporary copy (deleted), then copied onto disk {n}", prep.part, fmt_bytes(prep.part_len), fmt_bytes(len));
     Ok((outcome, msg))
 }

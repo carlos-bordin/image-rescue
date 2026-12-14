@@ -572,7 +572,8 @@ pub fn clone_disk(prep: &ClonePrep, snapshot: bool, zero_unallocated: bool, read
         ui.progress(Stage::Grow, 1, 1);
         grow_line = Some(line);
     }
-    Ok(RestoreOutcome { data_bytes: data, zero_bytes: zeros, seconds, grow: grow_line, readback: compared, boot: post_boot_check(n, ui), delta })
+    let bootrefs = remap_boot_refs(n, a, ui);
+    Ok(RestoreOutcome { data_bytes: data, zero_bytes: zeros, seconds, grow: grow_line, readback: compared, bootrefs, boot: post_boot_check(n, ui), delta })
 }
 
 /// Feeds `extents` read from `source` into `sink` (then `finish`): Data copied, Zero as zeros,
@@ -897,7 +898,8 @@ pub fn restore_mrimg(prep: &MrRestorePrep, verify_first: bool, zero_unallocated:
         ui.progress(Stage::Grow, 1, 1);
         grow_line = Some(line);
     }
-    Ok(RestoreOutcome { data_bytes: data, zero_bytes: zeros, seconds, grow: grow_line, readback: compared, boot: post_boot_check(n, ui), delta })
+    let bootrefs = remap_boot_refs(n, a, ui);
+    Ok(RestoreOutcome { data_bytes: data, zero_bytes: zeros, seconds, grow: grow_line, readback: compared, bootrefs, boot: post_boot_check(n, ui), delta })
 }
 
 // ---------------------------------------------------------------- browse / export to VHDX
@@ -1161,6 +1163,7 @@ fn plan_layout(
             overrides: Vec::new(),
             target_parts,
             notes: vec!["same size as the source disk: exact copy".into()],
+            mbr_moves: None,
         });
     }
     let src = SourceLayout::parse(sector as u64, disk_size, &mut |o, l| read(o, l)).map_err(s)?;
@@ -1178,10 +1181,10 @@ fn plan_layout(
         .iter()
         .any(|p| p.type_raw == recovery && plan.target_parts.iter().any(|t| t.0 == p.number && t.1 != p.offset))
     {
-        plan.notes.push(
-            "the recovery (WinRE) partition moves; WinRE after a move is not verified yet (check `reagentc /info` after booting)"
-                .into(),
-        );
+        plan.notes.push("the recovery (WinRE) partition moves (GPT: WinRE keeps working, it is found by partition GUID)".into());
+    }
+    if plan.mbr_moves.is_some() {
+        plan.notes.push("partitions move on an MBR disk: Windows' boot entries, drive letters and WinRE location are updated after writing".into());
     }
     Ok(plan)
 }
@@ -1262,6 +1265,20 @@ impl BlockSink for CancelSink<'_> {
     }
 }
 
+/// MBR target whose partitions moved: points Windows' boot entries, drive letters and WinRE
+/// location at the new offsets (`bootfix`). None when nothing moved (or GPT).
+pub(crate) fn remap_boot_refs(n: u32, plan: &LayoutPlan, ui: &dyn JobUi) -> Option<String> {
+    let (sig, moves) = plan.mbr_moves.as_ref()?;
+    Some(match crate::bootfix::remap_mbr_refs(n, *sig, moves, &plan.target_parts, ui) {
+        Ok(l) if l.is_empty() => "partitions moved; no Windows boot entries or WinRE settings on the disk refer to them".into(),
+        Ok(l) => l.join("; "),
+        Err(e) => {
+            ui.message(&format!("warning: {e}"));
+            format!("WARNING: the moved partitions' boot entries were not updated: {e}")
+        }
+    })
+}
+
 /// Rescue environment: checks that the Windows just written to disk `n` can start on this PC.
 fn post_boot_check(n: u32, ui: &dyn JobUi) -> Vec<String> {
     if !crate::pe::is_winpe() {
@@ -1283,6 +1300,9 @@ pub struct RestoreOutcome {
     pub grow: Option<String>,
     /// Bytes read back from the disk and found identical (None = no read-back).
     pub readback: Option<u64>,
+    /// MBR disk whose partitions moved: what was done to Windows' references to them
+    /// (starts with "WARNING" when they could not be updated).
+    pub bootrefs: Option<String>,
     /// Rescue environment: reasons the restored Windows may not start on this PC.
     pub boot: Vec<String>,
     /// Delta write outcome; None = every block written.
@@ -1409,7 +1429,8 @@ fn restore_impl(prep: &RestorePrep, verify_first: bool, zero_unallocated: bool, 
         ui.progress(Stage::Grow, 1, 1);
         grow_line = Some(line);
     }
-    Ok(RestoreOutcome { data_bytes: r.data_bytes, zero_bytes: r.zero_bytes, seconds, grow: grow_line, readback: compared, boot: post_boot_check(n, ui), delta })
+    let bootrefs = remap_boot_refs(n, a, ui);
+    Ok(RestoreOutcome { data_bytes: r.data_bytes, zero_bytes: r.zero_bytes, seconds, grow: grow_line, readback: compared, bootrefs, boot: post_boot_check(n, ui), delta })
 }
 
 /// `<image>.restore.log`, appended. Logging failures never stop a restore.

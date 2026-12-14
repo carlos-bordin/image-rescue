@@ -1198,6 +1198,7 @@ fn readback_line(r: &wincore::jobs::RestoreOutcome) -> String {
         Some(c) => format!("\nRead back from the disk and compared: {} identical.", fmt_bytes(c)),
         None => "\n(The disk was not read back.)".to_string(),
     })
+    + &r.bootrefs.as_ref().map(|b| format!("\nBoot entries: {b}")).unwrap_or_default()
     // Rescue environment: may the restored Windows fail to start on this PC?
     + &r.boot.iter().map(|l| format!("\n\nWARNING: {l}")).collect::<String>()
 }

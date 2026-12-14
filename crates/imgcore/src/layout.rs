@@ -68,6 +68,10 @@ pub struct LayoutPlan {
     /// Partitions on the target (number, offset, len).
     pub target_parts: Vec<(u32, u64, u64)>,
     pub notes: Vec<String>,
+    /// MBR source with partitions that move: (disk signature, [(old offset, new offset)]).
+    /// Windows' boot entries (BCD), MountedDevices and ReAgent.xml name MBR partitions by
+    /// signature + offset, so these need updating after the write.
+    pub mbr_moves: Option<(u32, Vec<(u64, u64)>)>,
 }
 
 fn le32(b: &[u8], o: usize) -> u32 {
@@ -262,6 +266,7 @@ impl SourceLayout {
                 overrides: Vec::new(),
                 target_parts: self.parts.iter().map(|p| (p.number, p.offset, p.len)).collect(),
                 notes: vec!["same size as the source disk: exact copy".into()],
+                mbr_moves: None,
             });
         }
         let (ldm_m, ldm_d) = (guid_bytes(LDM_METADATA), guid_bytes(LDM_DATA));
@@ -364,7 +369,9 @@ impl SourceLayout {
                     overrides.push((0, mbr));
                 }
                 notes.push(format!("{kind} target; {} left unallocated at the end", target_size - new_end));
-                Ok(LayoutPlan { target_size, regions, overrides, target_parts, notes })
+                let moved: Vec<(u64, u64)> = self.parts.iter().filter(|p| moves(p) != 0).map(|p| (p.offset, shift(p.offset, delta))).collect();
+                let mbr_moves = (!moved.is_empty()).then(|| (le32(&self.mbr, 440), moved));
+                Ok(LayoutPlan { target_size, regions, overrides, target_parts, notes, mbr_moves })
             }
             Scheme::Gpt => {
                 let (last_lba, backup_entries) = gpt_geo.unwrap();
@@ -419,7 +426,7 @@ impl SourceLayout {
                     "{kind} target, backup GPT at LBA {last_lba}; {} left unallocated at the end",
                     (last_usable + 1) * s - new_end
                 ));
-                Ok(LayoutPlan { target_size, regions, overrides, target_parts, notes })
+                Ok(LayoutPlan { target_size, regions, overrides, target_parts, notes, mbr_moves: None })
             }
         }
     }

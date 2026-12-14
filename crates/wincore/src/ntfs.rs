@@ -129,6 +129,11 @@ pub fn file_extents(path: &str) -> io::Result<Vec<(u64, u64)>> {
 /// Enables SeBackupPrivilege for this process (administrators hold it, disabled by default),
 /// so `System Volume Information` can be listed with backup semantics. Best effort.
 pub fn enable_backup_privilege() -> bool {
+    enable_privilege("SeBackupPrivilege")
+}
+
+/// Enables privilege `name` (e.g. "SeRestorePrivilege") for this process. Best effort.
+pub fn enable_privilege(name: &str) -> bool {
     use windows_sys::Win32::Foundation::{GetLastError, LUID};
     use windows_sys::Win32::Security::{
         AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
@@ -142,7 +147,7 @@ pub fn enable_backup_privilege() -> bool {
         }
         let tok = Handle(tok);
         let mut luid = LUID { LowPart: 0, HighPart: 0 };
-        let name = wide("SeBackupPrivilege");
+        let name = wide(name);
         if LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut luid) == 0 {
             return false;
         }

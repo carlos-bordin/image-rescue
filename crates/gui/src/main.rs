@@ -165,6 +165,8 @@ fn start_job(kind: JobKind, what: &str, f: JobFn) {
             return None;
         }
         let cancel = Arc::new(AtomicBool::new(false));
+        // Waiting for a lost network folder stops on Cancel too.
+        imgcore::retry::set_cancel(cancel.clone());
         a.job = Some(Running { kind, cancel: cancel.clone(), stage: None, stage_start: Instant::now(), close_after: false });
         append_line(a.c.log, "");
         append_line(a.c.log, &format!("=== {what}"));

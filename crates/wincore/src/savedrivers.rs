@@ -54,11 +54,15 @@ impl SaveReport {
     }
 }
 
-/// Roots of the rescue stick: drives other than X: with the media marker in their root.
+/// Roots of the rescue stick: drives other than X: with the media marker in their root, not
+/// CD/DVD drives (an ISO booted or mounted as a disc has the marker but cannot be written).
 pub fn stick_roots() -> Vec<PathBuf> {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    const DRIVE_CDROM: u32 = 5;
     crate::pe::drive_roots()
         .into_iter()
         .filter(|r| !r.to_string_lossy().eq_ignore_ascii_case("X:\\") && r.join(crate::pe::MEDIA_MARKER).is_file())
+        .filter(|r| unsafe { GetDriveTypeW(crate::handle::wide(&r.to_string_lossy()).as_ptr()) } != DRIVE_CDROM)
         .collect()
 }
 

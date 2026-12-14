@@ -6,6 +6,7 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 type Notify = Arc<dyn Fn(&str) + Send + Sync>;
@@ -15,6 +16,17 @@ static NOTIFY: Mutex<Option<Notify>> = Mutex::new(None);
 /// Where "connection lost, retrying" messages go (the GUI log, the console).
 pub fn set_notifier(f: Notify) {
     *NOTIFY.lock().unwrap() = Some(f);
+}
+
+static CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+
+/// The running job's cancel flag: waiting for the network stops as soon as it is set.
+pub fn set_cancel(flag: Arc<AtomicBool>) {
+    *CANCEL.lock().unwrap() = Some(flag);
+}
+
+fn cancelled() -> bool {
+    CANCEL.lock().unwrap().as_ref().is_some_and(|f| f.load(Ordering::Relaxed))
 }
 
 fn notify(text: &str) {
@@ -51,8 +63,14 @@ pub struct RetryFile {
     sleeper: fn(u64),
 }
 
+/// Waits `s` seconds in short slices; returns early when the job is cancelled.
 fn sleep_secs(s: u64) {
-    std::thread::sleep(std::time::Duration::from_secs(s));
+    for _ in 0..s * 4 {
+        if cancelled() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
 }
 
 impl RetryFile {
@@ -100,7 +118,7 @@ impl RetryFile {
         loop {
             let e = match op(&mut self.f) {
                 Ok(v) => return Ok(v),
-                Err(e) if !transient(&e) || tries >= WAITS.len() => return Err(e),
+                Err(e) if !transient(&e) || tries >= WAITS.len() || cancelled() => return Err(e),
                 Err(e) => e,
             };
             let wait = WAITS[tries];

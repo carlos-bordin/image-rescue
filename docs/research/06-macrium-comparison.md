@@ -62,8 +62,15 @@ so the owner decides.
    granule is written). Default on when the target's partition table equals the one being
    written; `--delta`/`--no-delta`. Measured on an NVMe-backed VHDX (2.4 GiB of data): plain
    9 s, delta 10 s, 1 MiB written instead of 2.4 GiB. So it saves writes (slow USB/SMR disks,
-   SSD wear), not time on fast disks. Phase 2, not done: also skip reading and decompressing
-   the source for chunks already on the target (needs per-chunk disk offsets from the index).
+   SSD wear), not time on fast disks. It switches itself off after 1 GiB if more than half
+   differed. GUI: "Write only what differs" box in the restore/clone confirmation.
+   Phase 2, not done: skip reading and decompressing image packs whose chunks are already on
+   the target. Feasible without a format change: a pack record holds its chunk BLAKE3 table
+   before the compressed bytes, and the index has each pack's file offset, so the restore
+   could read header + table, hash the target bytes at every placement (through the layout
+   remap) and seek past the payload when all match (BLAKE3 of the target replaces the record
+   CRC). Gain is limited: the GUI verifies the whole image before writing, so at most half of
+   the image reads go away (more when the image is on a slow NAS and verify is skipped).
 
 ## Owner decisions needed (DESIGN 7 lists these as out of v1)
 

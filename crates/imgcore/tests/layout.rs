@@ -384,3 +384,49 @@ fn shrink_room_matches_the_planner() {
         assert_eq!(layout_of(&i2).unwrap().plan_with(24 * MIB, Some(2)).is_ok(), ok, "len {len}");
     }
 }
+
+/// The read-back records the write pass through a masked remap (every target byte written
+/// once, overrides last): same disk content as the plain remap, the hash log has no
+/// overlapping writes, and it checks out against what is on the target.
+#[test]
+fn masked_write_pass_equals_plain_and_hash_readback_passes() {
+    struct Dev(Vec<u8>);
+    impl SectorDevice for Dev {
+        fn sector_size(&self) -> usize {
+            512
+        }
+        fn size(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read_sectors(&mut self, o: u64, b: &mut [u8]) -> std::io::Result<()> {
+            b.copy_from_slice(&self.0[o as usize..o as usize + b.len()]);
+            Ok(())
+        }
+        fn write_sectors(&mut self, o: u64, b: &[u8]) -> std::io::Result<()> {
+            self.0[o as usize..o as usize + b.len()].copy_from_slice(b);
+            Ok(())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let parts = [(MIB, 8 * MIB, BASIC), (9 * MIB, 40 * MIB, BASIC), (49 * MIB, 8 * MIB, RECOVERY)];
+    let disk = gpt_disk(64 * MIB, 512, &parts, false);
+    let img = image_of(&disk, 512, dir.path());
+    let target = 96 * MIB;
+    let plain = restore_with(&img, target, Some(2), dir.path()).unwrap();
+    let plan = layout_of(&img).unwrap().plan_with(target, Some(2)).unwrap();
+    assert!(!plan.overrides.is_empty());
+    let mut w = AlignedSink::new(Dev(vec![0x5A; target as usize]), 1 << 20);
+    let recs = {
+        let mut log = HashLog::new(&mut w);
+        let mut sink = RemapSink::readback(&mut log, &plan);
+        img.restore(&mut sink, &RestoreOptions::default(), &mut |_, _| {}).unwrap();
+        log.recs
+    };
+    let mut dev = w.into_device();
+    assert!(dev.0 == plain, "masked write pass must give the same disk");
+    let st = verify_written(&mut dev, recs, None, None, 1 << 20, &mut |_, _| {}, &|| false).unwrap();
+    assert!(st.compared > 0);
+}

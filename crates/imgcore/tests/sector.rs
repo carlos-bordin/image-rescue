@@ -442,3 +442,104 @@ fn delta_keeps_going_when_little_differs() {
     assert_eq!(d.compared, 4 << 20);
     assert!(d.inner().inner.data == new);
 }
+
+/// Read-back from recorded hashes: every written piece is checked, a flipped byte inside a
+/// written range is found with its range, one outside every write is not reported.
+#[test]
+fn hash_readback_checks_written_ranges_only() {
+    for (seed, s) in [(11u64, 512usize), (12, 4096)] {
+        let mut rng = Rng(seed);
+        let size = 512 * 1024;
+        // Writes cover all but the last 64 KiB.
+        let ps = pieces(&mut rng, size - 65536, 9000);
+        let mut w = AlignedSink::new(StrictDev::new(rng.bytes(size), s), 16 * 1024);
+        let recs = {
+            let mut log = HashLog::new(&mut w);
+            for (o, d) in &ps {
+                log.write_at(*o, d).unwrap();
+            }
+            log.finish().unwrap();
+            log.recs
+        };
+        let mut dev = w.into_device();
+        let st = verify_written(&mut dev, recs.clone(), None, None, 64 * 1024, &mut |_, _| {}, &|| false).unwrap();
+        assert_eq!(st, ReadBackStats { compared: (size - 65536) as u64, skipped: 0 });
+
+        dev.data[size - 100] ^= 1; // outside every write
+        verify_written(&mut dev, recs.clone(), None, None, 64 * 1024, &mut |_, _| {}, &|| false).unwrap();
+
+        let bad = rng.below((size - 65536) as u64);
+        dev.data[bad as usize] ^= 0x10;
+        let e = verify_written(&mut dev, recs.clone(), None, None, 64 * 1024, &mut |_, _| {}, &|| false).unwrap_err().to_string();
+        let r = recs.iter().find(|r| r.off <= bad && bad < r.off + r.len as u64).unwrap();
+        assert!(e.contains(&format!("range {}..{}", r.off, r.off + r.len as u64)), "seed {seed}: {e}");
+
+        assert!(verify_written(&mut dev, recs, None, None, 64 * 1024, &mut |_, _| {}, &|| true).is_err(), "stop() cancels");
+    }
+}
+
+#[test]
+fn hash_readback_refuses_overlapping_writes() {
+    let mut w = AlignedSink::new(StrictDev::new(vec![0; 8192], 512), 4096);
+    let recs = {
+        let mut log = HashLog::new(&mut w);
+        log.write_at(0, &[1; 1000]).unwrap();
+        log.write_at(900, &[2; 10]).unwrap();
+        log.finish().unwrap();
+        log.recs
+    };
+    let mut dev = w.into_device();
+    assert!(verify_written(&mut dev, recs, None, None, 4096, &mut |_, _| {}, &|| false).is_err());
+}
+
+/// Delta write + hash read-back: only what delta actually wrote (or could not compare) is
+/// read again; a range delta found identical is skipped.
+#[test]
+fn hash_readback_skips_what_delta_found_identical() {
+    let mut rng = Rng(99);
+    let size = 4 << 20;
+    let old = rng.bytes(size);
+    let mut new = old.clone();
+    for b in &mut new[1_000_000..1_000_100] {
+        *b ^= 0xFF;
+    }
+    let dev = DeltaTestDev { inner: StrictDev::new(old, 512), written: Vec::new(), bad: None };
+    let mut sink = AlignedSink::new(DeltaDevice::new(dev, true), 1 << 20);
+    let recs = {
+        let mut log = HashLog::new(&mut sink);
+        let mut off = 0usize;
+        while off < size {
+            let k = (1 + rng.below(200_000) as usize).min(size - off);
+            log.write_at(off as u64, &new[off..off + k]).unwrap();
+            off += k;
+        }
+        log.finish().unwrap();
+        log.recs
+    };
+    let mut d = sink.into_device();
+    assert_eq!(d.written, DELTA_GRANULE as u64, "one granule differed");
+    d.equal.normalize();
+    d.wrote.normalize();
+    let (eq, wr) = (d.equal.clone(), d.wrote.clone());
+    let mut dev = d.into_inner();
+    let st = verify_written(&mut dev, recs, Some(&eq), Some(&wr), 1 << 20, &mut |_, _| {}, &|| false).unwrap();
+    assert_eq!(st.compared + st.skipped, size as u64);
+    assert!(st.compared > 0 && st.compared < 3 * 200_000 + 2 * DELTA_GRANULE as u64, "compared {}", st.compared);
+    assert!(dev.inner.data == new);
+}
+
+#[test]
+fn range_set_cover_and_intersect() {
+    let mut r = RangeSet::default();
+    r.add(100, 200);
+    r.add(200, 300); // merges on the fly
+    r.add(50, 60);
+    r.add(55, 120); // overlaps, merged by normalize
+    r.normalize();
+    assert!(r.covers(50, 300));
+    assert!(!r.covers(40, 60));
+    assert!(!r.covers(299, 301));
+    assert!(r.intersects(299, 400));
+    assert!(!r.intersects(300, 400));
+    assert!(!r.intersects(0, 50));
+}

@@ -20,6 +20,6 @@ pub use reader::{
     salvage, BlockSink, FileSink, Image, RestoreOptions, RestoreReport, SalvageReport, VerifyLevel,
     VerifyReport,
 };
-pub use sector::{AlignedBuf, AlignedSink, CompareSink, DeltaDevice, SectorDevice, DELTA_GRANULE};
+pub use sector::{verify_written, AlignedBuf, AlignedSink, CompareSink, DeltaDevice, HashLog, RangeSet, ReadBackStats, SectorDevice, WriteRec, DELTA_GRANULE};
 pub use source::{BlockSource, FileSource, MemSource};
 pub use writer::{create_image, CreateOptions, CreateSummary};

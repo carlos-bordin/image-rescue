@@ -246,6 +246,10 @@ pub struct DeltaDevice<D: SectorDevice> {
     /// Comparing stopped because most of the disk differed.
     pub stopped: bool,
     give_up_after: u64,
+    /// Ranges found identical on the device (not rewritten) / ranges written, while
+    /// enabled. A read-back may skip bytes that are in `equal` and not in `wrote`.
+    pub equal: RangeSet,
+    pub wrote: RangeSet,
 }
 
 pub const DELTA_GRANULE: usize = 64 << 10;
@@ -255,7 +259,17 @@ pub const DELTA_GIVE_UP_AFTER: u64 = 1 << 30;
 
 impl<D: SectorDevice> DeltaDevice<D> {
     pub fn new(dev: D, enabled: bool) -> DeltaDevice<D> {
-        DeltaDevice { dev, enabled, buf: AlignedBuf::new(0), compared: 0, written: 0, stopped: false, give_up_after: DELTA_GIVE_UP_AFTER }
+        DeltaDevice {
+            dev,
+            enabled,
+            buf: AlignedBuf::new(0),
+            compared: 0,
+            written: 0,
+            stopped: false,
+            give_up_after: DELTA_GIVE_UP_AFTER,
+            equal: RangeSet::default(),
+            wrote: RangeSet::default(),
+        }
     }
 
     /// Changes the amount compared before the give-up check (tests).
@@ -308,12 +322,15 @@ impl<D: SectorDevice> SectorDevice for DeltaDevice<D> {
         self.dev.read_sectors(offset, buf)
     }
     fn write_sectors(&mut self, offset: u64, buf: &[u8]) -> io::Result<()> {
-        if !self.enabled || self.stopped {
+        if !self.enabled {
             return self.dev.write_sectors(offset, buf);
         }
         // Checked once: past the threshold, more than half differed -> stop comparing.
-        if self.compared >= self.give_up_after && self.written * 2 > self.compared {
+        if !self.stopped && self.compared >= self.give_up_after && self.written * 2 > self.compared {
             self.stopped = true;
+        }
+        if self.stopped {
+            self.wrote.add(offset, offset + buf.len() as u64);
             return self.dev.write_sectors(offset, buf);
         }
         let len = buf.len();
@@ -328,12 +345,18 @@ impl<D: SectorDevice> SectorDevice for DeltaDevice<D> {
                 let b = (a + DELTA_GRANULE).min(len);
                 !ok[g] || self.buf.as_slice()[a..b] != buf[a..b]
             };
+            if g < ok.len() && !differs {
+                let a = g * DELTA_GRANULE;
+                let b = (a + DELTA_GRANULE).min(len);
+                self.equal.add(offset + a as u64, offset + b as u64);
+            }
             match (differs, run) {
                 (true, None) => run = Some(g),
                 (false, Some(r)) => {
                     let a = r * DELTA_GRANULE;
                     let b = (g * DELTA_GRANULE).min(len);
                     self.dev.write_sectors(offset + a as u64, &buf[a..b])?;
+                    self.wrote.add(offset + a as u64, offset + b as u64);
                     self.written += (b - a) as u64;
                     run = None;
                 }
@@ -345,4 +368,204 @@ impl<D: SectorDevice> SectorDevice for DeltaDevice<D> {
     fn flush(&mut self) -> io::Result<()> {
         self.dev.flush()
     }
+}
+
+/// A set of byte ranges `[a, b)`. Adding is cheap (touching ranges added in order merge on the
+/// fly); `covers` / `intersects` work after `normalize`.
+#[derive(Clone, Debug, Default)]
+pub struct RangeSet {
+    v: Vec<(u64, u64)>,
+    sorted: bool,
+}
+
+impl RangeSet {
+    pub fn add(&mut self, a: u64, b: u64) {
+        if a >= b {
+            return;
+        }
+        if let Some(last) = self.v.last_mut() {
+            if last.1 == a {
+                last.1 = b;
+                return;
+            }
+        }
+        self.v.push((a, b));
+        self.sorted = false;
+    }
+
+    /// Sorts and merges overlapping / touching ranges.
+    pub fn normalize(&mut self) {
+        self.v.sort_unstable();
+        let mut out: Vec<(u64, u64)> = Vec::with_capacity(self.v.len());
+        for &(a, b) in &self.v {
+            match out.last_mut() {
+                Some(l) if a <= l.1 => l.1 = l.1.max(b),
+                _ => out.push((a, b)),
+            }
+        }
+        self.v = out;
+        self.sorted = true;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.v.is_empty()
+    }
+
+    /// `[a, b)` lies inside one range (call `normalize` first).
+    pub fn covers(&self, a: u64, b: u64) -> bool {
+        debug_assert!(self.sorted || self.v.len() < 2);
+        let i = self.v.partition_point(|r| r.1 <= a);
+        self.v.get(i).is_some_and(|r| r.0 <= a && b <= r.1)
+    }
+
+    /// `[a, b)` overlaps some range (call `normalize` first).
+    pub fn intersects(&self, a: u64, b: u64) -> bool {
+        debug_assert!(self.sorted || self.v.len() < 2);
+        let i = self.v.partition_point(|r| r.1 <= a);
+        self.v.get(i).is_some_and(|r| r.0 < b)
+    }
+}
+
+/// One logical write: where, how long, first 16 bytes of its BLAKE3.
+#[derive(Clone, Copy, Debug)]
+pub struct WriteRec {
+    pub off: u64,
+    pub len: u32,
+    pub hash: [u8; 16],
+}
+
+/// Largest piece one record covers (long writes are split, so read-back runs stay small).
+const REC_MAX: usize = 1 << 20;
+
+fn hash16(data: &[u8]) -> [u8; 16] {
+    blake3::hash(data).as_bytes()[..16].try_into().unwrap()
+}
+
+/// Passes writes on and records a hash of each (`WriteRec`), so the disk can later be read
+/// back and checked without producing the data again (no second decode of the image, no
+/// second read of a clone source). Expects every target byte to be written once (feed it from
+/// a masked `RemapSink`); overlapping writes make `verify_written` fail.
+pub struct HashLog<'a> {
+    inner: &'a mut dyn BlockSink,
+    on: bool,
+    pub recs: Vec<WriteRec>,
+}
+
+impl<'a> HashLog<'a> {
+    pub fn new(inner: &'a mut dyn BlockSink) -> HashLog<'a> {
+        HashLog { inner, on: true, recs: Vec::new() }
+    }
+    /// Passes writes on without recording anything (no read-back wanted).
+    pub fn passthrough(inner: &'a mut dyn BlockSink) -> HashLog<'a> {
+        HashLog { inner, on: false, recs: Vec::new() }
+    }
+}
+
+impl BlockSink for HashLog<'_> {
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.inner.write_at(offset, data)?;
+        let mut at = 0usize;
+        while self.on && at < data.len() {
+            let n = (data.len() - at).min(REC_MAX);
+            self.recs.push(WriteRec { off: offset + at as u64, len: n as u32, hash: hash16(&data[at..at + n]) });
+            at += n;
+        }
+        Ok(())
+    }
+    fn finish(&mut self) -> io::Result<()> {
+        self.inner.finish()
+    }
+}
+
+/// Outcome of `verify_written`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadBackStats {
+    /// Bytes read from the device and found identical to what was written.
+    pub compared: u64,
+    /// Bytes not read again because delta write had just read and compared them.
+    pub skipped: u64,
+}
+
+/// Reads back every recorded write from `dev` (sector-aligned, unbuffered runs of up to
+/// `run_bytes`) and checks its hash. Records lying fully in `skip_equal` and not touching
+/// `skip_wrote` are skipped (delta write found them identical and never wrote there). The
+/// first mismatch is an error naming the disk range. `progress(done, total)`; `stop()` true =
+/// cancelled (error `Interrupted`).
+pub fn verify_written<D: SectorDevice>(
+    dev: &mut D,
+    mut recs: Vec<WriteRec>,
+    skip_equal: Option<&RangeSet>,
+    skip_wrote: Option<&RangeSet>,
+    run_bytes: usize,
+    progress: &mut dyn FnMut(u64, u64),
+    stop: &dyn Fn() -> bool,
+) -> io::Result<ReadBackStats> {
+    recs.sort_unstable_by_key(|r| r.off);
+    let mut end = 0u64;
+    for r in &recs {
+        if r.off < end {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("internal: two writes overlap at disk offset {}; the read-back cannot check them", r.off),
+            ));
+        }
+        end = r.off + r.len as u64;
+    }
+    let mut st = ReadBackStats::default();
+    let skippable = |r: &WriteRec| {
+        let (a, b) = (r.off, r.off + r.len as u64);
+        skip_equal.is_some_and(|e| e.covers(a, b)) && !skip_wrote.is_some_and(|w| w.intersects(a, b))
+    };
+    let todo: Vec<WriteRec> = recs
+        .into_iter()
+        .filter(|r| {
+            let s = skippable(r);
+            if s {
+                st.skipped += r.len as u64;
+            }
+            !s
+        })
+        .collect();
+    let total: u64 = todo.iter().map(|r| r.len as u64).sum();
+    let s = dev.sector_size() as u64;
+    let cap = (run_bytes.max(REC_MAX) as u64).div_ceil(s) * s + 2 * s;
+    let mut buf = AlignedBuf::new(cap as usize);
+    let mut i = 0usize;
+    while i < todo.len() {
+        if stop() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        // One run: records that are close together and fit the buffer.
+        let a = todo[i].off / s * s;
+        let mut j = i;
+        let mut b = a;
+        while j < todo.len() {
+            let r = &todo[j];
+            let rb = (r.off + r.len as u64).div_ceil(s) * s;
+            if j > i && (r.off > b + (64 << 10) || rb - a > cap) {
+                break;
+            }
+            b = b.max(rb);
+            j += 1;
+        }
+        let n = (b - a) as usize;
+        dev.read_sectors(a, &mut buf.as_mut_slice()[..n])?;
+        for r in &todo[i..j] {
+            let k = (r.off - a) as usize;
+            if hash16(&buf.as_slice()[k..k + r.len as usize]) != r.hash {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "read-back mismatch in disk range {}..{}: the disk does not hold what was written",
+                        r.off,
+                        r.off + r.len as u64
+                    ),
+                ));
+            }
+            st.compared += r.len as u64;
+        }
+        progress(st.compared, total);
+        i = j;
+    }
+    Ok(st)
 }

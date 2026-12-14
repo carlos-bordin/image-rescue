@@ -10,7 +10,8 @@ use crate::target::{check_target, extend_partition, CheckOptions, DiskTarget, Ta
 use imgcore::format::{Extent, ExtentKind};
 use imgcore::layout::{guid_bytes, LayoutPlan, Region, RemapSink, SourceLayout};
 use imgcore::{
-    create_image, AlignedSink, BlockSink, DeltaDevice, BlockSource, CompareSink, Compression, CreateOptions, Image, RestoreOptions,
+    create_image, verify_written, AlignedSink, BlockSink, DeltaDevice, BlockSource, Compression, CreateOptions, HashLog, Image, ReadBackStats, RestoreOptions,
+    WriteRec,
     VerifyLevel,
 };
 use std::io;
@@ -549,7 +550,7 @@ pub fn clone_disk(prep: &ClonePrep, snapshot: bool, zero_unallocated: bool, read
     let n = d.number;
     ui.message(&format!("writing to disk {n}..."));
     let t0 = std::time::Instant::now();
-    // The read-back re-reads the source too, so it runs before the snapshot goes.
+    // The read-back checks hashes recorded while writing: the source is read once.
     let r = stream_to_target(&fresh.check, a, &extents, &mut source, zero_unallocated, readback, prep.delta, ui);
     drop(sp); // deletes the VSS snapshots
     let (data, zeros, rb, delta) = r.map_err(|e| format!("{e}. The target disk is now incomplete and must be cloned or restored again."))?;
@@ -612,8 +613,8 @@ fn feed_extents(
     Ok((data, zeros))
 }
 
-/// Outcome of a read-back pass: `None` = not asked for, `Ok(bytes compared)`, `Err(reason)`.
-type ReadBack = Option<Result<u64, String>>;
+/// Outcome of a read-back pass: `None` = not asked for, `Ok(stats)`, `Err(reason)`.
+type ReadBack = Option<Result<ReadBackStats, String>>;
 
 fn readback_error(e: io::Error, ui: &dyn JobUi) -> String {
     if ui.cancelled() {
@@ -628,8 +629,12 @@ fn readback_verdict(rb: ReadBack, n: u32, ui: &dyn JobUi) -> JobResult<Option<u6
     match rb {
         None => Ok(None),
         Some(Ok(c)) => {
-            ui.message(&format!("read back {} from disk {n}: identical to what was written", fmt_bytes(c)));
-            Ok(Some(c))
+            let mut t = format!("read back {} from disk {n}: identical to what was written", fmt_bytes(c.compared));
+            if c.skipped > 0 {
+                t.push_str(&format!(" ({} more not read again: delta write had just read it and found it identical)", fmt_bytes(c.skipped)));
+            }
+            ui.message(&t);
+            Ok(Some(c.compared + c.skipped))
         }
         Some(Err(e)) if ui.cancelled() => Err(e),
         Some(Err(e)) => Err(format!(
@@ -658,31 +663,52 @@ fn stream_to_target(
         dev.defer_layout_update();
     }
     let mut aligned = AlignedSink::new(DeltaDevice::new(dev, delta), 8 << 20);
-    let (data, zeros) = {
+    let (data, zeros, recs) = {
         let mut cancel = CancelSink { inner: &mut aligned, ui };
-        let mut sink = RemapSink::new(&mut cancel, plan);
-        feed_extents(extents, source, zero_unallocated, &mut sink, Stage::Restore, total, ui)
-            .map_err(|e| if ui.cancelled() { CANCELLED.to_string() } else { e.to_string() })?
+        let mut log = if readback { HashLog::new(&mut cancel) } else { HashLog::passthrough(&mut cancel) };
+        let (data, zeros) = {
+            // Read-back: every target byte written once (overrides not written twice), so
+            // each write's hash describes the final content.
+            let mut sink = if readback { RemapSink::readback(&mut log, plan) } else { RemapSink::new(&mut log, plan) };
+            feed_extents(extents, source, zero_unallocated, &mut sink, Stage::Restore, total, ui)
+                .map_err(|e| if ui.cancelled() { CANCELLED.to_string() } else { e.to_string() })?
+        };
+        (data, zeros, log.recs)
     };
-    let dd = aligned.into_device();
+    let (rb, ds) = after_write(aligned.into_device(), recs, readback, ui);
+    Ok((data, zeros, rb, ds))
+}
+
+/// After the write pass: reports delta, then (if asked) reads back every recorded write from
+/// the disk and checks its hash, before Windows re-reads the new layout (nothing can mount or
+/// change the new volumes in between); ranges delta write just read and found identical (and
+/// never wrote) are not read again. Closes the target.
+fn after_write(mut dd: DeltaDevice<DiskTarget>, recs: Vec<WriteRec>, readback: bool, ui: &dyn JobUi) -> (ReadBack, Option<DeltaStats>) {
     let ds = delta_stats(&dd);
     if let Some(d) = ds {
         ui.message(&delta_result(d));
     }
     if !readback {
         dd.into_inner().close();
-        return Ok((data, zeros, None, ds));
+        return (None, ds);
     }
-    ui.message("reading every written byte back from the disk and comparing...");
-    let mut cmp = CompareSink::new(dd.into_inner(), 8 << 20);
-    let r = {
-        let mut cancel = CancelSink { inner: &mut cmp, ui };
-        let mut sink = RemapSink::readback(&mut cancel, plan);
-        feed_extents(extents, source, zero_unallocated, &mut sink, Stage::Verify, total, ui)
-    };
-    let rb = r.map(|_| cmp.compared()).map_err(|e| readback_error(e, ui));
-    cmp.into_device().close();
-    Ok((data, zeros, Some(rb), ds))
+    ui.message("reading the written data back from the disk and comparing...");
+    let delta_on = dd.enabled();
+    dd.equal.normalize();
+    dd.wrote.normalize();
+    let (eq, wr) = (std::mem::take(&mut dd.equal), std::mem::take(&mut dd.wrote));
+    let mut dev = dd.into_inner();
+    let r = verify_written(
+        &mut dev,
+        recs,
+        delta_on.then_some(&eq),
+        delta_on.then_some(&wr),
+        8 << 20,
+        &mut |d, t| ui.progress(Stage::Verify, d, t),
+        &|| ui.cancelled(),
+    );
+    dev.close();
+    (Some(r.map_err(|e| readback_error(e, ui))), ds)
 }
 
 // ---------------------------------------------------------------- Macrium image straight to a disk
@@ -1312,35 +1338,21 @@ fn restore_impl(prep: &RestorePrep, verify_first: bool, zero_unallocated: bool, 
         }
         // A freshly created virtual disk holds only zeros: nothing to compare there.
         let mut aligned = AlignedSink::new(DeltaDevice::new(dev, prep.delta && !target_is_zeroed), 8 << 20);
-        let r = {
+        let (r, recs) = {
             let mut cancel = CancelSink { inner: &mut aligned, ui };
-            let mut sink = RemapSink::new(&mut cancel, a);
-            fresh
-                .image
-                .restore(&mut sink, &ropts, &mut |dn, t| ui.progress(Stage::Restore, dn, t))
-                .map_err(|e| if ui.cancelled() { CANCELLED.to_string() } else { e.to_string() })?
+            let mut log = if readback { HashLog::new(&mut cancel) } else { HashLog::passthrough(&mut cancel) };
+            let r = {
+                let mut sink = if readback { RemapSink::readback(&mut log, a) } else { RemapSink::new(&mut log, a) };
+                fresh
+                    .image
+                    .restore(&mut sink, &ropts, &mut |dn, t| ui.progress(Stage::Restore, dn, t))
+                    .map_err(|e| if ui.cancelled() { CANCELLED.to_string() } else { e.to_string() })?
+            };
+            (r, log.recs)
         };
-        let dd = aligned.into_device();
-        let ds = delta_stats(&dd);
-        if let Some(d) = ds {
-            ui.message(&delta_result(d));
-        }
-        if !readback {
-            dd.into_inner().close();
-            return Ok((r, None, ds));
-        }
-        // Same restore again, compared against the disk instead of written, before Windows
-        // re-reads the new layout (nothing can mount or change the new volumes meanwhile).
-        ui.message("reading every written byte back from the disk and comparing...");
-        let mut cmp = CompareSink::new(dd.into_inner(), 8 << 20);
-        let v = {
-            let mut cancel = CancelSink { inner: &mut cmp, ui };
-            let mut sink = RemapSink::readback(&mut cancel, a);
-            fresh.image.restore(&mut sink, &ropts, &mut |dn, t| ui.progress(Stage::Verify, dn, t))
-        };
-        let rb = v.map(|_| cmp.compared()).map_err(|e| readback_error(io::Error::other(e.to_string()), ui));
-        cmp.into_device().close();
-        Ok((r, Some(rb), ds))
+        // No second decode of the image: the read-back checks the hashes recorded above.
+        let (rb, ds) = after_write(aligned.into_device(), recs, readback, ui);
+        Ok((r, rb, ds))
     })();
     let (r, rb, delta) = match r {
         Ok(r) => r,

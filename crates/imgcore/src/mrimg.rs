@@ -514,7 +514,7 @@ impl MrImage {
 
 /// The imaged disk as a `BlockSource`. Blocks are read, MD5-checked and decompressed on demand.
 pub struct MrimgSource {
-    f: File,
+    f: crate::retry::RetryFile,
     compression: u8,
     disk_size: u64,
     parts: Vec<MrPart>,
@@ -525,7 +525,7 @@ pub struct MrimgSource {
 impl MrimgSource {
     fn new(img: &MrImage) -> Result<MrimgSource> {
         Ok(MrimgSource {
-            f: File::open(&img.path)?,
+            f: crate::retry::RetryFile::open(&img.path, 0)?,
             compression: img.compression,
             disk_size: img.disk_size,
             parts: img.parts.clone(),

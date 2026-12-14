@@ -1053,6 +1053,12 @@ fn main() {
             hinstance(),
             std::ptr::null(),
         );
+        // "Network/drive lost, retrying" notes from image file I/O go to the log.
+        let h = hwnd as isize;
+        imgcore::retry::set_notifier(Arc::new(move |t: &str| {
+            let b = Box::new(format!("warning: {t}"));
+            PostMessageW(h as HWND, WM_JOB_MESSAGE, 0, Box::into_raw(b) as isize);
+        }));
         // Size for the monitor's DPI.
         let s = dpi_scale(hwnd);
         let mut work: RECT = std::mem::zeroed();

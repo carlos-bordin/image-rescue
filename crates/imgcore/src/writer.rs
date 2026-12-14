@@ -5,7 +5,7 @@ use crate::error::{Error, Result};
 use crate::format::*;
 use crate::source::{validate_extents, BlockSource, ExtentStream};
 use std::collections::{BTreeMap, HashMap};
-use std::fs::File;
+use crate::retry::RetryFile;
 use std::io::BufWriter;
 use std::path::Path;
 use std::sync::mpsc::{channel, sync_channel};
@@ -117,7 +117,7 @@ fn compress_job(job: Job, c: &Compression) -> Result<Done> {
     })
 }
 
-type Writer = RecordWriter<BufWriter<File>>;
+type Writer = RecordWriter<BufWriter<RetryFile>>;
 
 /// Creates `out_path` from `source` using the extent list. Returns a summary.
 /// `progress(done, total)` is called with used-stream bytes processed.
@@ -148,7 +148,8 @@ pub fn create_image(
         opts.threads
     };
 
-    let file = File::create(out_path)?;
+    // Survives short network drops / a replugged USB drive (waits, reopens, continues).
+    let file = RetryFile::create(out_path)?;
     let mut rw: Writer = RecordWriter::new(BufWriter::with_capacity(4 << 20, file));
     let header = Header {
         uuid: new_uuid(),
@@ -374,7 +375,7 @@ pub fn create_image(
     rw.flush()?;
     let file_bytes = rw.pos;
     let bw = rw.into_inner();
-    let f = bw.into_inner().map_err(|e| Error::Io(e.into_error()))?;
+    let mut f = bw.into_inner().map_err(|e| Error::Io(e.into_error()))?;
     f.sync_all()?;
 
     let sum_kind = |k: ExtentKind| -> u64 {

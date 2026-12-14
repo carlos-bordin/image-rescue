@@ -8,6 +8,7 @@ pub mod json;
 pub mod layout;
 pub mod mrimg;
 pub mod reader;
+pub mod retry;
 pub mod sector;
 pub mod source;
 pub mod uncached;

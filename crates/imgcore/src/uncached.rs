@@ -1,7 +1,6 @@
 //! Reading a file while bypassing the OS cache, so verification touches the real drive
 //! (a USB disk behind a flaky adapter) instead of RAM that was just written.
 
-use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -11,20 +10,19 @@ pub fn open_reader(path: &Path, uncached: bool) -> io::Result<Box<dyn Read + Sen
         return Ok(Box::new(windows_impl::UncachedReader::open(path)?));
     }
     let _ = uncached;
-    Ok(Box::new(io::BufReader::with_capacity(4 << 20, File::open(path)?)))
+    Ok(Box::new(io::BufReader::with_capacity(4 << 20, crate::retry::RetryFile::open(path, 0)?)))
 }
 
 #[cfg(windows)]
 mod windows_impl {
     use super::*;
-    use std::os::windows::fs::OpenOptionsExt;
 
     const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
     const ALIGN: usize = 4096;
     const BUF: usize = 4 << 20; // multiple of any sector size we care about
 
     pub struct UncachedReader {
-        file: File,
+        file: crate::retry::RetryFile,
         raw: Vec<u8>,
         start: usize,
         filled: usize,
@@ -34,10 +32,7 @@ mod windows_impl {
 
     impl UncachedReader {
         pub fn open(path: &Path) -> io::Result<Self> {
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(FILE_FLAG_NO_BUFFERING)
-                .open(path)?;
+            let file = crate::retry::RetryFile::open(path, FILE_FLAG_NO_BUFFERING)?;
             let raw = vec![0u8; BUF + ALIGN];
             let start = raw.as_ptr().align_offset(ALIGN);
             Ok(UncachedReader {

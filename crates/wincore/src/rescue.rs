@@ -294,6 +294,31 @@ pub fn build_media(opts: &RescueOptions, total: u64, ui: &dyn JobUi) -> Result<B
         let inner = (|| -> Result<(PathBuf, Vec<String>), String> {
             check_cancel()?;
             let mut notes = Vec::new();
+            // Optional components: BitLocker unlock in the rescue environment (manage-bde needs
+            // WMI and SecureStartup). Not fatal: without them only unlocking is missing.
+            step(3, "adding BitLocker support (WinPE-WMI, WinPE-SecureStartup)...");
+            let ocs = adk.pe.join("WinPE_OCs");
+            let mut added = Vec::new();
+            for cab in ["WinPE-WMI.cab", "en-us\\WinPE-WMI_en-us.cab", "WinPE-SecureStartup.cab", "en-us\\WinPE-SecureStartup_en-us.cab"] {
+                let f = ocs.join(cab);
+                let r = if f.is_file() {
+                    run(&adk.dism, &["/English", &format!("/Image:{}", mount.display()), "/Add-Package", &format!("/PackagePath:{}", f.display())]).map(|_| ())
+                } else {
+                    Err(format!("{} not found", f.display()))
+                };
+                match r {
+                    Ok(()) => added.push(cab.rsplit('\\').next().unwrap_or(cab).trim_end_matches(".cab").to_string()),
+                    Err(e) => {
+                        notes.push(format!("BitLocker support not added ({cab}: {e}); BitLocker drives cannot be unlocked on this media"));
+                        break;
+                    }
+                }
+            }
+            if added.len() == 4 {
+                let ok = mount.join("Windows\\System32\\manage-bde.exe").is_file();
+                notes.push(format!("optional components: {}{}", added.join(", "), if ok { "" } else { " (but manage-bde.exe is missing)" }));
+            }
+            check_cancel()?;
             if let Some(d) = &opts.drivers {
                 step(3, &format!("adding drivers from {}...", d.display()));
                 let out = run(

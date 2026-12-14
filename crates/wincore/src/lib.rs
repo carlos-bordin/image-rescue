@@ -2,6 +2,7 @@
 #![cfg(windows)]
 
 pub mod analyze;
+pub mod bitlocker;
 pub mod bootfix;
 pub mod disk;
 pub mod handle;

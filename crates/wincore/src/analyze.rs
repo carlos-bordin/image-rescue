@@ -252,13 +252,6 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions) -> io::Result<Plan> {
             Ok(()) => detect_fs(&b),
             Err(_) => "unknown",
         };
-        if name == "BitLocker" && !opts.snapshot {
-            // Without a snapshot only the raw ciphertext is reachable.
-            return Err(io::Error::other(format!(
-                "partition {} is BitLocker-encrypted. Back up this disk from the running Windows (where the drive is unlocked), not from the rescue USB",
-                p.number
-            )));
-        }
         fs.push(name);
     }
 
@@ -278,10 +271,14 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions) -> io::Result<Plan> {
                 .is_ok_and(|_| &b[3..11] == b"NTFS    ")
         });
         if !unlocked {
-            return Err(io::Error::other(format!(
-                "partition {} is BitLocker-encrypted and locked. Unlock it in Windows (double-click the drive in File Explorer and enter its password or recovery key), then try again",
-                p.number
-            )));
+            return Err(io::Error::other(if crate::pe::is_winpe() {
+                format!("partition {} is BitLocker-encrypted and locked. Unlock it with its recovery key first (\"Back up disk...\" asks for it)", p.number)
+            } else {
+                format!(
+                    "partition {} is BitLocker-encrypted and locked. Unlock it in Windows (double-click the drive in File Explorer and enter its password or recovery key), then try again",
+                    p.number
+                )
+            }));
         }
     }
     let mut snap_devices: Vec<Option<String>> = vec![None; disk.partitions.len()];
@@ -345,11 +342,13 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions) -> io::Result<Plan> {
             excluded_bytes: 0,
         };
         let bitlocker = fs[i] == "BitLocker";
-        if bitlocker && snap_devices[i].is_none() {
+        if bitlocker && snap_devices[i].is_none() && (opts.snapshot || vol_of(p).is_none()) {
             // Every byte must come from the decrypted view; the raw disk has only ciphertext.
+            // Without snapshots (rescue environment) that is the unlocked live volume.
             return Err(io::Error::other(format!(
-                "partition {} is BitLocker-encrypted and could not be snapshotted; unlock the drive in Windows and try again",
-                p.number
+                "partition {} is BitLocker-encrypted and could not be {}; unlock the drive and try again",
+                p.number,
+                if opts.snapshot { "snapshotted" } else { "opened as an unlocked volume" }
             )));
         }
         if fs[i] == "NTFS" || bitlocker {
@@ -384,7 +383,8 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions) -> io::Result<Plan> {
                     note.excluded_bytes = excluded;
                     splice(&mut extents, p.offset, p.len, new);
                     note.snapshotted = snap;
-                    if snap {
+                    // BitLocker without a snapshot: the unlocked live volume is read the same way.
+                    if snap || bitlocker {
                         // The volume device ends at total_sectors; the NTFS backup boot sector
                         // beyond it is not readable through the snapshot, so it comes from the disk.
                         let vol_bytes = (vol_bytes / sector as u64 * sector as u64).min(p.len);
@@ -414,6 +414,8 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions) -> io::Result<Plan> {
                         }
                         if bitlocker {
                             note.fs = "BitLocker (stored decrypted)".into();
+                            // A snapshot-less read of a mounted volume: nothing else may write
+                            // to it meanwhile (true in the rescue environment).
                             warnings.push(format!(
                                 "partition {} is BitLocker-encrypted: it is stored DECRYPTED, so keep the image file safe. After a restore BitLocker is off on that partition; turn it on again in Windows.",
                                 p.number

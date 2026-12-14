@@ -27,6 +27,7 @@ USAGE:
   cimg mrimg-info <file.mrimg> [--verify]   (Macrium Reflect image: layout; --verify decodes + MD5-checks every block)
   cimg import-mrimg <in.mrimg> <out.cimg> [--preset ..] [--no-verify]
   cimg wim-info <file.wim|.esd>
+  cimg bitlocker-unlock <disk#>   (asks for the 48-digit recovery key of each locked BitLocker partition on stdin)
   cimg secboot-check <bootmgr.efi>... | --disk <disk#>   (read-only: signer CA vs this PC's Secure Boot db/dbx)
   cimg wim-apply <file.wim|.esd> <index> <disk#> [--yes] [--allow-physical]   (erase disk, UEFI/GPT, apply, bcdboot; dry run without --yes)
   cimg boot-repair <disk#> [--yes] [--allow-physical]   (rebuild the boot files: UEFI on GPT disks, legacy BIOS on MBR disks; dry run without --yes)
@@ -560,6 +561,30 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 .ok_or("unknown preset (fast|balanced|max|ultra)")?;
             let ui = CliUi::new();
             wincore::jobs::import_mrimg(&PathBuf::from(pos[0]), &PathBuf::from(pos[1]), preset, !flag(rest, "--no-verify"), &ui)?;
+            Ok(())
+        }
+        "bitlocker-unlock" => {
+            let n: u32 = pos.first().ok_or(USAGE)?.parse().map_err(|_| "disk number expected")?;
+            let parts = wincore::bitlocker::partitions(n);
+            if parts.is_empty() {
+                println!("disk {n} has no BitLocker partition");
+                return Ok(());
+            }
+            for p in parts {
+                if p.unlocked {
+                    println!("partition {}: unlocked", p.number);
+                    continue;
+                }
+                let Some(vol) = p.volume else {
+                    println!("partition {}: locked, but Windows shows no volume for it", p.number);
+                    continue;
+                };
+                eprint!("recovery key for partition {} ({}): ", p.number, fmt_bytes(p.len));
+                let mut key = String::new();
+                std::io::stdin().read_line(&mut key).map_err(|e| e.to_string())?;
+                wincore::bitlocker::unlock(&vol, key.trim())?;
+                println!("partition {}: unlocked", p.number);
+            }
             Ok(())
         }
         "secboot-check" => {

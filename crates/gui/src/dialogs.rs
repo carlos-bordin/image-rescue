@@ -1090,6 +1090,98 @@ pub fn repair_boot(owner: HWND, disk: u32) -> Option<wincore::wim::BootRepairPre
     any.downcast::<RepairBoot>().ok().and_then(|c| c.result)
 }
 
+// ---------------------------------------------------------------- BitLocker unlock
+
+struct BitLockerUnlock {
+    disk: u32,
+    part: wincore::bitlocker::BitLockerPart,
+    unlocked: bool,
+    intro: HWND,
+    key: HWND,
+    status: HWND,
+    ok: HWND,
+    cancel: HWND,
+}
+
+impl Dialog for BitLockerUnlock {
+    fn create(&mut self, h: HWND) {
+        self.intro = label(
+            h,
+            &format!(
+                "Partition {} of disk {} ({}) is encrypted with BitLocker and locked, so it cannot be backed up.\r\n\r\n\
+                 Enter its 48-digit recovery key (8 groups of 6 digits). It is in the Microsoft account of the PC's owner \
+                 (aka.ms/myrecoverykey), on a printout or a USB stick saved when BitLocker was turned on. The key is not stored anywhere.",
+                self.part.number,
+                self.disk,
+                fmt_bytes(self.part.len)
+            ),
+        );
+        self.key = child(h, "EDIT", "", WS_TABSTOP | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32, WS_EX_CLIENTEDGE, 0);
+        self.status = label(h, "");
+        self.ok = button(h, "Unlock", ID_OK);
+        self.cancel = button(h, "Cancel", ID_CANCEL);
+    }
+
+    fn layout(&self, w: i32, h: i32, s: f32) {
+        let px = |v: f32| (v * s) as i32;
+        let m = px(12.0);
+        place(self.intro, m, m, w - 2 * m, px(96.0));
+        place(self.key, m, m + px(104.0), w - 2 * m, px(26.0));
+        place(self.status, m, m + px(138.0), w - 2 * m, px(48.0));
+        let bottom = h - m - px(30.0);
+        place(self.cancel, w - m - px(100.0), bottom, px(100.0), px(30.0));
+        place(self.ok, w - m - px(208.0), bottom, px(100.0), px(30.0));
+    }
+
+    fn command(&mut self, _h: HWND, id: i32, _code: u32) -> bool {
+        match id {
+            ID_OK => {
+                let key = get_text(self.key);
+                set_text(self.key, "");
+                let Some(vol) = self.part.volume.clone() else {
+                    set_text(self.status, "Windows shows no volume for this partition; it cannot be unlocked here.");
+                    return false;
+                };
+                if wincore::bitlocker::normalize_key(&key).is_none() {
+                    set_text(self.status, "That is not a recovery key: it has 48 digits in 8 groups of 6.");
+                    return false;
+                }
+                set_text(self.status, "Unlocking...");
+                match wincore::bitlocker::unlock(&vol, &key) {
+                    Ok(()) => {
+                        self.unlocked = true;
+                        true
+                    }
+                    Err(e) => {
+                        set_text(self.status, &e);
+                        false
+                    }
+                }
+            }
+            ID_CANCEL => true,
+            _ => false,
+        }
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+/// Asks for the recovery key of each locked BitLocker partition of disk `disk` and unlocks
+/// it. Returns false if the user cancelled (a partition is still locked).
+pub fn unlock_bitlocker(owner: HWND, disk: u32) -> bool {
+    for part in wincore::bitlocker::partitions(disk).into_iter().filter(|p| !p.unlocked) {
+        let n = null_hwnd();
+        let d = BitLockerUnlock { disk, part, unlocked: false, intro: n, key: n, status: n, ok: n, cancel: n };
+        let any = run_modal(owner, "Unlock BitLocker drive", 640.0, 290.0, Box::new(d));
+        if !any.downcast::<BitLockerUnlock>().is_ok_and(|c| c.unlocked) {
+            return false;
+        }
+    }
+    true
+}
+
 // ---------------------------------------------------------------- shrink on restore
 
 struct ShrinkRestore {

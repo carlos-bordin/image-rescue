@@ -405,6 +405,12 @@ fn update_buttons() {
 const IMG_FILTER: &[(&str, &str)] = &[("Disk images (*.cimg)", "*.cimg"), ("All files", "*.*")];
 fn act_backup(hwnd: HWND) {
     let Some(d) = selected_disk() else { return };
+    // Locked BitLocker partitions: ask for the recovery key first (rescue environment, or a
+    // drive Windows did not unlock).
+    if !dialogs::unlock_bitlocker(hwnd, d.number) {
+        log_line("backup cancelled: a BitLocker partition is still locked");
+        return;
+    }
     let preset = with_app(|a| combo_sel(a.c.preset)).unwrap_or(2);
     let presets = [wincore::jobs::Preset::Fast, wincore::jobs::Preset::Balanced, wincore::jobs::Preset::Max, wincore::jobs::Preset::Ultra];
     let names = ["Fast", "Balanced", "Maximum", "Ultra"];

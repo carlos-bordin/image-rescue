@@ -1285,7 +1285,14 @@ fn post_boot_check(n: u32, ui: &dyn JobUi) -> Vec<String> {
         return Vec::new();
     }
     ui.message("checking that the restored Windows can start on this PC...");
-    let v = crate::redeploy::boot_check(n, true);
+    let mut v = crate::redeploy::boot_check(n, true);
+    // Secure Boot: is the restored boot manager trusted by this PC's firmware? (warn only)
+    for l in crate::secboot::check_disk(n) {
+        match l.strip_prefix("WARNING: ") {
+            Some(w) => v.push(w.to_string()),
+            None => ui.message(&l),
+        }
+    }
     for l in &v {
         ui.message(&format!("warning: {l}"));
     }

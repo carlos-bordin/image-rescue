@@ -27,6 +27,7 @@ USAGE:
   cimg mrimg-info <file.mrimg> [--verify]   (Macrium Reflect image: layout; --verify decodes + MD5-checks every block)
   cimg import-mrimg <in.mrimg> <out.cimg> [--preset ..] [--no-verify]
   cimg wim-info <file.wim|.esd>
+  cimg secboot-check <bootmgr.efi>... | --disk <disk#>   (read-only: signer CA vs this PC's Secure Boot db/dbx)
   cimg wim-apply <file.wim|.esd> <index> <disk#> [--yes] [--allow-physical]   (erase disk, UEFI/GPT, apply, bcdboot; dry run without --yes)
   cimg boot-repair <disk#> [--yes] [--allow-physical]   (rebuild the boot files: UEFI on GPT disks, legacy BIOS on MBR disks; dry run without --yes)
   cimg prepare-hw <disk#> [--drivers <folder>] [--yes] [--allow-physical]   (restored Windows onto other hardware: add drivers, storage drivers start at boot; dry run without --yes)
@@ -100,7 +101,7 @@ fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 }
 
 fn positional(args: &[String]) -> Vec<&String> {
-    let value_flags = ["--preset", "--threads", "--pack-mib", "--cdc", "--level", "--window-log", "--target-size", "--grow", "--sector", "--drivers", "--shrink", "--work", "--user", "--password", "--letter"];
+    let value_flags = ["--disk", "--preset", "--threads", "--pack-mib", "--cdc", "--level", "--window-log", "--target-size", "--grow", "--sector", "--drivers", "--shrink", "--work", "--user", "--password", "--letter"];
     let mut out = Vec::new();
     let mut skip = false;
     for a in args {
@@ -559,6 +560,36 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 .ok_or("unknown preset (fast|balanced|max|ultra)")?;
             let ui = CliUi::new();
             wincore::jobs::import_mrimg(&PathBuf::from(pos[0]), &PathBuf::from(pos[1]), preset, !flag(rest, "--no-verify"), &ui)?;
+            Ok(())
+        }
+        "secboot-check" => {
+            if let Some(d) = opt(rest, "--disk") {
+                let n: u32 = d.parse().map_err(|_| "disk number expected")?;
+                let v = wincore::secboot::check_disk(n);
+                if v.is_empty() {
+                    println!("disk {n}: no EFI system partition with a Windows boot manager (or this PC is not UEFI)");
+                }
+                for l in v {
+                    println!("{l}");
+                }
+                return Ok(());
+            }
+            if pos.is_empty() {
+                return Err(USAGE.into());
+            }
+            let fw = wincore::secboot::read_firmware()?;
+            println!(
+                "firmware: Secure Boot {}, db {} certificate(s) {:?}, dbx {} hash(es) + {} certificate(s)",
+                if fw.secure_boot_on { "on" } else { "off" },
+                fw.db.certs.len(),
+                fw.db.certs.iter().map(|c| wincore::secboot::Cert::cn(&c.subject)).collect::<Vec<_>>(),
+                fw.dbx.sha256.len(),
+                fw.dbx.certs.len()
+            );
+            for f in pos {
+                let b = std::fs::read(f).map_err(|e| format!("{f}: {e}"))?;
+                println!("{}", wincore::secboot::describe(f, &b, &fw));
+            }
             Ok(())
         }
         "wim-info" => {

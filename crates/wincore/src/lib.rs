@@ -14,6 +14,7 @@ pub mod net;
 pub mod redeploy;
 pub mod regf;
 pub mod savedrivers;
+pub mod secboot;
 pub mod rescue;
 pub mod shrink;
 pub mod target;

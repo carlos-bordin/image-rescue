@@ -645,6 +645,11 @@ pub fn repair_boot(prep: &BootRepairPrep, ui: &dyn JobUi) -> Result<String, Stri
     ui.message(&format!("bcdboot {}", args.join(" ")));
     run("bcdboot.exe", &args).map_err(|e| format!("bcdboot failed: {e}"))?;
     ui.progress(Stage::Apply, 2, 3);
+    // Secure Boot (rescue environment: this is the PC it will start on): warn only.
+    let secure = if crate::pe::is_winpe() { crate::secboot::check_esp(std::path::Path::new(&s.root())) } else { Vec::new() };
+    for l in &secure {
+        ui.message(l);
+    }
     drop(w);
     drop(s);
     if let Some(l) = existing_letter(&esp_vol) {
@@ -655,5 +660,9 @@ pub fn repair_boot(prep: &BootRepairPrep, ui: &dyn JobUi) -> Result<String, Stri
     ui.message("marking the partition as the EFI system partition again...");
     set_gpt_type(d, esp, ESP_TYPE)?;
     ui.progress(Stage::Apply, 3, 3);
-    Ok(format!("Boot files rebuilt on disk {n} (bcdboot succeeded); the firmware boot menu of this computer was {}.", if args.contains(&"/nofirmwaresync") { "not changed" } else { "given an entry for it" }))
+    let mut msg = format!("Boot files rebuilt on disk {n} (bcdboot succeeded); the firmware boot menu of this computer was {}.", if args.contains(&"/nofirmwaresync") { "not changed" } else { "given an entry for it" });
+    for l in &secure {
+        msg.push_str(&format!("\n{l}"));
+    }
+    Ok(msg)
 }

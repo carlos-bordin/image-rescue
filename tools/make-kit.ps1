@@ -1,6 +1,6 @@
 # Collects what the test machine needs into one small folder (a handful of files instead of
 # the whole source tree with its 700+ MB build folder):
-#   dist\ImageRescue-<commit>\  ImageRescue.exe, cimg.exe, BOOT-TEST.md, WIM-TEST.md, MACRIUM-IMPORT.md, CLONE-BROWSE-TEST.md, NEW-HARDWARE-TEST.md, PARITY-TEST.md, VERSION.txt, rescue ISOs (if built)
+#   dist\ImageRescue-<commit>\  ImageRescue.exe, cimg.exe, BOOT-TEST.md, WIM-TEST.md, MACRIUM-IMPORT.md, CLONE-BROWSE-TEST.md, NEW-HARDWARE-TEST.md, PARITY-TEST.md, BATCH1-TEST.md, VERSION.txt, rescue ISOs (if built)
 # Copies the release build as is; nothing is rebuilt or changed.
 # Usage (from the repo): powershell -ExecutionPolicy Bypass -File tools\make-kit.ps1 [-IsoDir <folder with ImageRescue-*.iso>]
 param([string]$IsoDir = "")
@@ -24,6 +24,7 @@ Copy-Item (Join-Path $repo 'docs\MACRIUM-IMPORT.md') $kit
 Copy-Item (Join-Path $repo 'docs\CLONE-BROWSE-TEST.md') $kit
 Copy-Item (Join-Path $repo 'docs\NEW-HARDWARE-TEST.md') $kit
 Copy-Item (Join-Path $repo 'docs\PARITY-TEST.md') $kit
+Copy-Item (Join-Path $repo 'docs\BATCH1-TEST.md') $kit
 if ($IsoDir) {
     Get-ChildItem $IsoDir -Filter 'ImageRescue-*.iso' | Copy-Item -Destination $kit
 }
@@ -36,7 +37,7 @@ sha256 ImageRescue.exe: $((Get-FileHash $exe.FullName).Hash)
 
 Start: double-click ImageRescue.exe (accept the administrator prompt).
 Rescue USB: in ImageRescue.exe click "Create rescue USB..." (it picks ImageRescue-rescue.iso from this folder; the -2023 one is for PCs that only trust the 2023 CA). Rufus also still works.
-Test steps: NEW-HARDWARE-TEST.md (new: restore onto another PC), CLONE-BROWSE-TEST.md (clone, browse, repair boot, rescue USB), MACRIUM-IMPORT.md (A0: restore .mrimg directly), BOOT-TEST.md, WIM-TEST.md
+Test steps: BATCH1-TEST.md (new: backup checks, image list, faster restore, resume, network drops, drivers on the stick), NEW-HARDWARE-TEST.md, CLONE-BROWSE-TEST.md (clone, browse, repair boot, rescue USB), MACRIUM-IMPORT.md (A0: restore .mrimg directly), BOOT-TEST.md, WIM-TEST.md
 "@ | Set-Content -Encoding utf8 (Join-Path $kit 'VERSION.txt')
 
 $files = Get-ChildItem $kit

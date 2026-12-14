@@ -353,12 +353,22 @@ fn act_backup(hwnd: HWND) {
     let suggested = format!("disk{}-{}.cimg", d.number, date_stamp());
     let Some(out) = file_dialog(hwnd, true, "Save the disk image as", IMG_FILTER, "cimg", &suggested) else { return };
     let pe = wincore::pe::is_winpe();
-    let msg = format!(
+    let check = wincore::jobs::check_backup(d.number, &out);
+    if !check.refusals.is_empty() {
+        error(hwnd, &format!("The image cannot be saved there:\n\n{}", check.refusals.join("\n\n")));
+        return;
+    }
+    let mut msg = format!(
         "Back up disk {} ({} {}, {}) to\n{}\n\nCompression: {}. The disk is only read{}. \
-         The image is verified afterwards.\n\nThe image file should not be on the disk being backed up if you plan to restore over that disk later.",
+         The image is verified afterwards.\n\nIn use on the disk: {}. Free at the destination: {}.",
         d.number, d.vendor, d.model, fmt_bytes(d.size), out.display(), names[preset.min(3)],
-        if pe { "" } else { " (a VSS snapshot is used for NTFS volumes)" }
+        if pe { "" } else { " (a VSS snapshot is used for NTFS volumes)" },
+        fmt_bytes(check.used),
+        check.free.map(fmt_bytes).unwrap_or_else(|| "unknown".into())
     );
+    for w in &check.warnings {
+        msg.push_str(&format!("\n\nWARNING: {w}"));
+    }
     if !confirm(hwnd, &msg) {
         return;
     }

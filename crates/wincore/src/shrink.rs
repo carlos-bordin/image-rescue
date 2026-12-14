@@ -99,7 +99,7 @@ fn is_network(p: &Path) -> bool {
 }
 
 /// File system of the volume holding `dir` ("NTFS", "FAT32", ...).
-fn fs_of(dir: &Path) -> Option<String> {
+pub(crate) fn fs_of(dir: &Path) -> Option<String> {
     use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
     let mut root = [0u16; 512];
     if unsafe { GetVolumePathNameW(wide(&dir.to_string_lossy()).as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
@@ -117,7 +117,7 @@ fn fs_ok(dir: &Path) -> bool {
     fs_of(dir).is_some_and(|f| f.eq_ignore_ascii_case("NTFS") || f.eq_ignore_ascii_case("ReFS"))
 }
 
-fn free_bytes(dir: &Path) -> Option<u64> {
+pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
     let mut free = 0u64;
     let ok = unsafe {
         windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide(&dir.to_string_lossy()).as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut())

@@ -10,6 +10,7 @@ pub mod ntfs;
 pub mod pe;
 pub mod net;
 pub mod redeploy;
+pub mod regf;
 pub mod rescue;
 pub mod shrink;
 pub mod target;
@@ -18,6 +19,7 @@ pub mod vhd;
 pub mod vss;
 pub mod usb;
 pub mod wim;
+pub mod wininfo;
 
 
 /// No console window for a helper program (DISM, format, reg, bcdboot...) started from the

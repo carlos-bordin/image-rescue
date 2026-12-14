@@ -424,6 +424,9 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             };
             eprintln!("planning disk {n} ({})...", if popts.snapshot { "VSS snapshot" } else { "live read" });
             let plan = wincore::analyze::plan_disk(&disk, &popts)?;
+            for (part, w) in &plan.windows {
+                println!("partition {part}: {}", w.describe());
+            }
             let mut by_kind = [0u64; 3];
             for e in &plan.extents {
                 by_kind[e.kind as usize] += e.len;

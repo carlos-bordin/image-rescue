@@ -45,6 +45,8 @@ pub struct Plan {
     pub source: CompositeSource,
     pub notes: Vec<PartitionNote>,
     pub warnings: Vec<String>,
+    /// Windows installations found on the disk's NTFS partitions (partition number, facts).
+    pub windows: Vec<(u32, crate::wininfo::WindowsInfo)>,
     /// Keep alive until the image is written; dropping deletes the snapshots.
     pub snapshot: Option<SnapshotSet>,
 }
@@ -325,6 +327,7 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions) -> io::Result<Plan> {
     }
 
     let mut notes = Vec::new();
+    let mut windows = Vec::new();
     let mut backends: Vec<Backend> = vec![Backend::Disk(physical)];
     let mut ranges: Vec<Range> = Vec::new();
     let mut at = 0u64;
@@ -364,6 +367,9 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions) -> io::Result<Plan> {
                     }
                 },
             };
+            if let Some(w) = crate::wininfo::read(&vol_path) {
+                windows.push((p.number, w));
+            }
             match ntfs_extents(&vol_path, p.len, opts) {
                 Ok((local, excluded, vol_bytes)) => {
                     let new: Vec<Extent> = local
@@ -441,6 +447,7 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions) -> io::Result<Plan> {
         source: CompositeSource { size: disk.size, ranges, backends },
         notes,
         warnings,
+        windows,
         snapshot,
     })
 }
@@ -540,10 +547,30 @@ pub(crate) fn jstr(s: &str) -> String {
     o
 }
 
-pub fn meta_json(disk: &DiskInfo, plan: &Plan, tool: &str, unix_time: u64) -> String {
+/// Image metadata. Schema 1 fields plus (2026-12-13, additive): `boot_mode` ("UEFI"/"BIOS"),
+/// `windows` (installations found: partition, product, version, build, edition, computer).
+pub fn meta_json(disk: &DiskInfo, plan: &Plan, tool: &str, unix_time: u64, boot_mode: Option<&str>) -> String {
     let mut s = String::from("{\"schema\":1");
     s += &format!(",\"tool\":{}", jstr(tool));
     s += &format!(",\"created_unix\":{unix_time}");
+    if let Some(b) = boot_mode {
+        s += &format!(",\"boot_mode\":{}", jstr(b));
+    }
+    s += ",\"windows\":[";
+    for (i, (part, w)) in plan.windows.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s += &format!(
+            "{{\"partition\":{part},\"product\":{},\"version\":{},\"build\":{},\"edition\":{},\"computer\":{}}}",
+            jstr(&w.product),
+            jstr(&w.version),
+            jstr(&w.build),
+            jstr(&w.edition),
+            jstr(&w.computer)
+        );
+    }
+    s.push(']');
     s += &format!(
         ",\"source_disk\":{{\"model\":{},\"vendor\":{},\"serial\":{},\"bus\":{},\"size\":{},\"sector_size\":{},\"style\":{}}}",
         jstr(&disk.model),

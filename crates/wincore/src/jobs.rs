@@ -125,15 +125,121 @@ impl<S: BlockSource> BlockSource for CancelSource<S> {
     }
 }
 
+/// Destination checks before a backup reads a byte (also shown on the confirmation screen).
+pub struct BackupCheck {
+    /// The backup cannot work there (nothing is started).
+    pub refusals: Vec<String>,
+    /// Worth knowing first (space may run out, image on the disk being backed up, ...).
+    pub warnings: Vec<String>,
+    /// Used bytes of the disk's volumes (an upper bound for the data the image stores).
+    pub used: u64,
+    /// Free bytes where the image goes (None = unknown).
+    pub free: Option<u64>,
+}
+
+/// Size the image needs is about used/2 (measured 2.4x-3x on Windows disks; dedup and
+/// zero runs only help). Below that much free space the backup may stop part way.
+const EXPECTED_RATIO: u64 = 2;
+
+/// Checks where `out` would be written for a backup of disk `disk` (read-only, quick): the
+/// folder exists, its file system takes files over 4 GiB (DESIGN 5: FAT32 refused up front),
+/// enough free space for the expected image, and whether it sits on the disk being backed up.
+pub fn check_backup(disk: u32, out: &Path) -> BackupCheck {
+    let mut c = BackupCheck { refusals: Vec::new(), warnings: Vec::new(), used: 0, free: None };
+    let dir = match out.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    if !dir.is_dir() {
+        c.refusals.push(format!("the folder {} does not exist", dir.display()));
+        return c;
+    }
+    if let Some(fs) = crate::shrink::fs_of(&dir) {
+        if fs.to_ascii_uppercase().starts_with("FAT") {
+            c.refusals.push(format!(
+                "{} is on a {fs} drive, which cannot hold files larger than 4 GiB; save the image on an NTFS or exFAT drive",
+                dir.display()
+            ));
+        }
+    }
+    // Used space of the disk's volumes; partitions without a volume (MSR, unknown) count whole.
+    if let Ok(info) = query_disk(disk) {
+        let vols: Vec<_> = crate::volume::list_volumes().into_iter().filter(|v| v.disk == disk).collect();
+        for p in &info.partitions {
+            match vols.iter().find(|v| v.offset == p.offset) {
+                Some(v) => {
+                    let (mut free, mut total) = (0u64, 0u64);
+                    let ok = unsafe {
+                        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+                            crate::handle::wide(&v.guid_path).as_ptr(),
+                            std::ptr::null_mut(),
+                            &mut total,
+                            &mut free,
+                        )
+                    };
+                    c.used += if ok != 0 { total.saturating_sub(free) } else { p.len };
+                }
+                None => c.used += p.len,
+            }
+        }
+    }
+    c.free = crate::shrink::free_bytes(&dir);
+    if let Some(free) = c.free {
+        let need = c.used / EXPECTED_RATIO;
+        if free < need {
+            c.warnings.push(format!(
+                "only {} free on the destination; the image is expected to need about {} ({} in use on disk {disk}); the backup may stop when the drive is full",
+                fmt_bytes(free),
+                fmt_bytes(need),
+                fmt_bytes(c.used)
+            ));
+        }
+    }
+    if crate::target::disks_of_path(&dir).is_ok_and(|ds| ds.contains(&disk)) {
+        c.warnings.push(format!(
+            "the image is saved on disk {disk}, the disk being backed up: it cannot be used to restore over that disk, and a failing disk takes the backup with it"
+        ));
+    }
+    c
+}
+
+/// `<image>.backup.log`, appended (kept even when the image is deleted after a failure).
+fn backup_log(out: &Path) -> Log {
+    Log::open_suffix(out, "backup")
+}
+
 /// Images physical disk `disk` into `out` (VSS snapshot of NTFS volumes), then verifies it.
 pub fn backup(disk: u32, out: &Path, opts: &BackupOptions, ui: &dyn JobUi) -> JobResult<BackupReport> {
     let info = query_disk(disk).map_err(|e| format!("cannot open disk {disk}: {e}"))?;
+    let check = check_backup(disk, out);
+    if !check.refusals.is_empty() {
+        return Err(format!("{}; nothing was started", check.refusals.join("; ")));
+    }
+    let mut log = backup_log(out);
+    log.line(&format!(
+        "backup disk {disk} ({} {} serial '{}', {} B) -> {}, preset {:?}, {}, verify {}",
+        info.vendor,
+        info.model,
+        info.serial,
+        info.size,
+        out.display(),
+        opts.preset,
+        if opts.snapshot { "VSS snapshot" } else { "live read" },
+        opts.verify
+    ));
+    for w in &check.warnings {
+        ui.message(&format!("warning: {w}"));
+        log.line(&format!("warning: {w}"));
+    }
     ui.progress(Stage::Plan, 0, 1);
     ui.message(&format!(
         "planning disk {disk} ({})...",
         if opts.snapshot { "VSS snapshot" } else { "live read" }
     ));
-    let mut plan = plan_disk(&info, &PlanOptions { snapshot: opts.snapshot, ..Default::default() }).map_err(s)?;
+    let mut plan = plan_disk(&info, &PlanOptions { snapshot: opts.snapshot, ..Default::default() }).map_err(|e| {
+        log.line(&format!("FAILED: planning: {e}"));
+        e.to_string()
+    })?;
     let mut plan_lines = Vec::new();
     for p in &plan.notes {
         plan_lines.push(format!(
@@ -146,11 +252,15 @@ pub fn backup(disk: u32, out: &Path, opts: &BackupOptions, ui: &dyn JobUi) -> Jo
             if p.snapshotted { " [snapshot]" } else { "" }
         ));
     }
+    for (part, w) in &plan.windows {
+        plan_lines.push(format!("partition {part}: {}", w.describe()));
+    }
     for w in &plan.warnings {
         plan_lines.push(format!("warning: {w}"));
     }
     for l in &plan_lines {
         ui.message(l);
+        log.line(l);
     }
     let mut o = CreateOptions {
         sector_size: info.sector_size,
@@ -158,7 +268,16 @@ pub fn backup(disk: u32, out: &Path, opts: &BackupOptions, ui: &dyn JobUi) -> Jo
         cancel: Some(ui.cancel_flag()),
         ..CreateOptions::default()
     };
-    o.meta_json = meta_json(&info, &plan, &o.tool, unix_now());
+    let boot_mode = crate::disk::RawDisk::open_disk(disk).ok().and_then(|mut raw| {
+        SourceLayout::parse(info.sector_size as u64, info.size, &mut |o, l| {
+            let mut b = vec![0u8; l];
+            raw.read_at(o, &mut b)?;
+            Ok(b)
+        })
+        .ok()
+        .and_then(|l| l.boot_mode())
+    });
+    o.meta_json = meta_json(&info, &plan, &o.tool, unix_now(), boot_mode);
     let extents = std::mem::take(&mut plan.extents);
     let source = std::mem::replace(&mut plan.source, CompositeSource::empty());
     let t0 = std::time::Instant::now();
@@ -174,20 +293,28 @@ pub fn backup(disk: u32, out: &Path, opts: &BackupOptions, ui: &dyn JobUi) -> Jo
         Ok(v) => v,
         Err(e) => {
             let _ = std::fs::remove_file(out);
-            return Err(if ui.cancelled() { CANCELLED.into() } else { format!("backup failed: {e}") });
+            let why = if ui.cancelled() { CANCELLED.into() } else { format!("backup failed: {e}") };
+            log.line(&format!("FAILED: {why} (the unfinished image was deleted)"));
+            return Err(why);
         }
     };
     let seconds = t0.elapsed().as_secs_f64();
-    ui.message(&format!(
+    let line = format!(
         "image {}: {} data -> {} ({:.2}x) in {}",
         out.display(),
         fmt_bytes(summary.data_bytes),
         fmt_bytes(summary.file_bytes),
         summary.data_bytes as f64 / summary.file_bytes.max(1) as f64,
         fmt_dur(seconds)
-    ));
+    );
+    ui.message(&line);
+    log.line(&format!("OK: {line}"));
     if opts.verify {
-        verify(out, ui)?;
+        if let Err(e) = verify(out, ui) {
+            log.line(&format!("FAILED: {e}"));
+            return Err(e);
+        }
+        log.line("verify passed (full, read back uncached)");
     }
     Ok(BackupReport {
         data_bytes: summary.data_bytes,
@@ -1216,7 +1343,10 @@ struct Log(Option<std::fs::File>, u64);
 
 impl Log {
     fn open(image: &Path) -> Log {
-        let p = PathBuf::from(format!("{}.restore.log", image.display()));
+        Log::open_suffix(image, "restore")
+    }
+    fn open_suffix(image: &Path, what: &str) -> Log {
+        let p = PathBuf::from(format!("{}.{what}.log", image.display()));
         Log(std::fs::OpenOptions::new().create(true).append(true).open(p).ok(), unix_now())
     }
     fn line(&mut self, text: &str) {

@@ -4,6 +4,7 @@
 pub mod codec;
 pub mod error;
 pub mod format;
+pub mod json;
 pub mod layout;
 pub mod mrimg;
 pub mod reader;

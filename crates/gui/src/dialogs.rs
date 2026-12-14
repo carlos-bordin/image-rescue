@@ -22,6 +22,8 @@ const ID_TARGET: i32 = 306;
 /// Clone dialog: no target chosen yet (placeholder entry of the target list).
 const NO_TARGET: u32 = u32::MAX;
 const EN_CHANGE: u32 = 0x0300;
+/// A list view row was double-clicked (sent to `Dialog::command`).
+const ID_DBLCLK: i32 = 399;
 
 trait Dialog: Any {
     fn create(&mut self, h: HWND);
@@ -58,6 +60,14 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             WM_CLOSE => {
                 unsafe { DestroyWindow(h) };
                 Some(0)
+            }
+            WM_NOTIFY => {
+                // Double-click in a list view = the dialog's default action.
+                let code = unsafe { (*(lp as *const windows_sys::Win32::UI::Controls::NMHDR)).code };
+                if code == windows_sys::Win32::UI::Controls::NM_DBLCLK && dlg.command(h, ID_DBLCLK, 0) {
+                    unsafe { DestroyWindow(h) };
+                }
+                None
             }
             _ => None,
         }
@@ -1783,4 +1793,132 @@ pub fn network_folder(owner: HWND) {
         log: Vec::new(),
     };
     run_modal(owner, "Network folder", 820.0, 520.0, Box::new(d));
+}
+
+// ---------------------------------------------------------------- image picker
+
+const ID_PICK_OTHER: i32 = 330;
+const ID_PICK_RESCAN: i32 = 331;
+
+/// Lists the images found on the drives (DESIGN 4: the tool discovers image drives itself),
+/// newest first, with when they were taken, the source disk and its Windows.
+struct ImagePicker {
+    mrimg: bool,
+    title: String,
+    intro: HWND,
+    list: HWND,
+    other: HWND,
+    rescan: HWND,
+    ok: HWND,
+    cancel: HWND,
+    entries: Vec<wincore::images::ImageEntry>,
+    result: Option<PathBuf>,
+}
+
+impl ImagePicker {
+    fn fill(&mut self) {
+        let old = unsafe { SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_WAIT)) };
+        set_text(self.intro, "Searching the drives for images...");
+        self.entries = wincore::images::find_images().into_iter().filter(|e| self.mrimg || !e.mrimg).collect();
+        lv_clear(self.list);
+        for e in &self.entries {
+            let name = e.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let folder = e.path.parent().map(|p| p.display().to_string()).unwrap_or_default();
+            let what = if e.problem.is_empty() { e.windows.clone() } else { format!("cannot be read: {}", e.problem) };
+            lv_add(self.list, &[wincore::images::fmt_time(e.taken_unix), name, e.source.clone(), what, fmt_bytes(e.file_bytes), folder]);
+        }
+        if !self.entries.is_empty() {
+            let mut it: windows_sys::Win32::UI::Controls::LVITEMW = unsafe { std::mem::zeroed() };
+            it.stateMask = windows_sys::Win32::UI::Controls::LVIS_SELECTED | windows_sys::Win32::UI::Controls::LVIS_FOCUSED;
+            it.state = it.stateMask;
+            send(self.list, windows_sys::Win32::UI::Controls::LVM_SETITEMSTATE, 0, &it as *const _ as isize);
+        }
+        set_text(
+            self.intro,
+            &if self.entries.is_empty() {
+                "No images were found on the drives (searched 3 folder levels deep). Plug in the drive holding your images and click Search again, connect a network folder, or choose a file.".to_string()
+            } else {
+                format!("{} image(s) found on the drives, newest first. Choose one, or choose a file elsewhere.", self.entries.len())
+            },
+        );
+        unsafe { SetCursor(old) };
+    }
+}
+
+impl Dialog for ImagePicker {
+    fn create(&mut self, h: HWND) {
+        self.intro = label(h, "");
+        self.list = lv_create(h, 0);
+        let s = dpi_scale(h);
+        let px = |v: f32| (v * s) as i32;
+        lv_columns(self.list, &[("Taken", px(120.0)), ("Image", px(200.0)), ("Source disk", px(220.0)), ("Windows", px(330.0)), ("Size", px(80.0)), ("Folder", px(260.0))]);
+        self.other = button(h, "Choose a file...", ID_PICK_OTHER);
+        self.rescan = button(h, "Search again", ID_PICK_RESCAN);
+        self.ok = button(h, "OK", ID_OK);
+        self.cancel = button(h, "Cancel", ID_CANCEL);
+        self.fill();
+    }
+
+    fn layout(&self, w: i32, h: i32, s: f32) {
+        let px = |v: f32| (v * s) as i32;
+        let m = px(12.0);
+        place(self.intro, m, m, w - 2 * m, px(36.0));
+        let bottom = h - m - px(30.0);
+        place(self.list, m, m + px(40.0), w - 2 * m, bottom - px(10.0) - m - px(40.0));
+        place(self.other, m, bottom, px(150.0), px(30.0));
+        place(self.rescan, m + px(160.0), bottom, px(130.0), px(30.0));
+        place(self.ok, w - m - px(210.0), bottom, px(100.0), px(30.0));
+        place(self.cancel, w - m - px(100.0), bottom, px(100.0), px(30.0));
+    }
+
+    fn command(&mut self, h: HWND, id: i32, _code: u32) -> bool {
+        match id {
+            ID_OK | ID_DBLCLK => match lv_selected(self.list).and_then(|i| self.entries.get(i)) {
+                Some(e) if e.problem.is_empty() => {
+                    self.result = Some(e.path.clone());
+                    true
+                }
+                Some(e) => {
+                    error(h, &format!("{} cannot be read:\n{}", e.path.display(), e.problem));
+                    false
+                }
+                None => {
+                    info(h, "Choose an image in the list first, or click \"Choose a file...\".");
+                    false
+                }
+            },
+            ID_PICK_OTHER => {
+                let filter: &[(&str, &str)] = if self.mrimg {
+                    &[("Disk images (*.cimg; *.mrimg)", "*.cimg;*.mrimg"), ("Image Rescue images (*.cimg)", "*.cimg"), ("Macrium Reflect images (*.mrimg)", "*.mrimg"), ("All files", "*.*")]
+                } else {
+                    &[("Disk images (*.cimg)", "*.cimg"), ("All files", "*.*")]
+                };
+                match file_dialog(h, false, &self.title, filter, "cimg", "") {
+                    Some(p) => {
+                        self.result = Some(p);
+                        true
+                    }
+                    None => false,
+                }
+            }
+            ID_PICK_RESCAN => {
+                self.fill();
+                false
+            }
+            ID_CANCEL => true,
+            _ => false,
+        }
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+/// Image chooser: images found on the drives, or any file. `mrimg` = Macrium images allowed.
+pub fn pick_image(owner: HWND, title: &str, mrimg: bool) -> Option<PathBuf> {
+    let n = null_hwnd();
+    let d = ImagePicker { mrimg, title: title.to_string(), intro: n, list: n, other: n, rescan: n, ok: n, cancel: n, entries: Vec::new(), result: None };
+    let any = run_modal(owner, title, 1100.0, 480.0, Box::new(d));
+    any.downcast::<ImagePicker>().ok().and_then(|c| c.result)
 }

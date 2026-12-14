@@ -959,13 +959,21 @@ impl RestorePrep {
         target_summary(
             &self.check,
             self.plan.as_ref(),
-            format!(
-                "Image: {} ({} disk, {} data, {} B sectors)",
-                self.image_path.display(),
-                fmt_bytes(self.image.header.disk_size),
-                fmt_bytes(self.image.footer.used_bytes),
-                self.image.header.sector_size
-            ),
+            {
+                let e = crate::images::describe(&self.image_path);
+                let mut l = format!(
+                    "Image: {} ({} disk, {} data, {} B sectors), taken {}",
+                    self.image_path.display(),
+                    fmt_bytes(self.image.header.disk_size),
+                    fmt_bytes(self.image.footer.used_bytes),
+                    self.image.header.sector_size,
+                    crate::images::fmt_time(e.taken_unix)
+                );
+                if !e.windows.is_empty() {
+                    l.push_str(&format!(", holds {}", e.windows));
+                }
+                l
+            },
             &self.compat,
             self.delta,
         )
@@ -1013,6 +1021,40 @@ fn delta_line(delta: bool, same_layout: bool) -> String {
     }
 }
 
+/// What a partition of a disk holds now, for the confirmation screen (the main guard against
+/// choosing the wrong disk): ": E: NTFS 'Data', 120 GiB used, holds Windows 11 Pro ..., computer X".
+/// Empty when the partition has no volume. Read-only.
+pub fn volume_detail(vols: &[crate::volume::Volume], disk: u32, offset: u64) -> String {
+    use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetVolumeInformationW};
+    let Some(vol) = vols.iter().find(|v| v.disk == disk && v.offset == offset) else { return String::new() };
+    let w = crate::handle::wide(&vol.guid_path);
+    let mut label = [0u16; 64];
+    let mut fs = [0u16; 32];
+    let ok = unsafe {
+        GetVolumeInformationW(w.as_ptr(), label.as_mut_ptr(), label.len() as u32, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), fs.as_mut_ptr(), fs.len() as u32)
+    };
+    let z = |b: &[u16]| String::from_utf16_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]);
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(l) = crate::wim::existing_letter(&vol.guid_path) {
+        parts.push(format!("{l}:"));
+    }
+    if ok == 0 {
+        parts.push("no readable file system".into());
+        return format!(": {}", parts.join(" "));
+    }
+    let (label, fs) = (z(&label), z(&fs));
+    parts.push(if label.is_empty() { fs } else { format!("{fs} '{label}'") });
+    let mut line = parts.join(" ");
+    let (mut total, mut free) = (0u64, 0u64);
+    if unsafe { GetDiskFreeSpaceExW(w.as_ptr(), std::ptr::null_mut(), &mut total, &mut free) } != 0 {
+        line.push_str(&format!(", {} used", fmt_bytes(total.saturating_sub(free))));
+    }
+    if let Some(win) = crate::wininfo::read(&vol.guid_path) {
+        line.push_str(&format!(", holds {}", win.describe()));
+    }
+    format!(": {line}")
+}
+
 fn target_summary(check: &TargetCheck, plan: Option<&LayoutPlan>, source_line: String, compat: &[String], delta: bool) -> Vec<String> {
     let d = &check.disk;
     let mut v = vec![format!(
@@ -1026,8 +1068,9 @@ fn target_summary(check: &TargetCheck, plan: Option<&LayoutPlan>, source_line: S
         d.sector_size,
         if d.partitions.is_empty() { "empty (no partitions)".to_string() } else { format!("{:?} with {} partitions", d.style, d.partitions.len()) }
     )];
+    let vols = crate::volume::list_volumes();
     for p in &d.partitions {
-        v.push(format!("  now: partition {} at {} size {} {}", p.number, p.offset, fmt_bytes(p.len), p.name));
+        v.push(format!("  now: partition {} at {} size {} {}{}", p.number, p.offset, fmt_bytes(p.len), p.name, volume_detail(&vols, d.number, p.offset)));
     }
     for vol in &check.volumes {
         v.push(format!("  volume {vol} will be locked and dismounted"));

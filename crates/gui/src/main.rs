@@ -338,13 +338,6 @@ fn update_buttons() {
 // ---------------------------------------------------------------- actions
 
 const IMG_FILTER: &[(&str, &str)] = &[("Disk images (*.cimg)", "*.cimg"), ("All files", "*.*")];
-const RESTORE_FILTER: &[(&str, &str)] = &[
-    ("Disk images (*.cimg; *.mrimg)", "*.cimg;*.mrimg"),
-    ("Image Rescue images (*.cimg)", "*.cimg"),
-    ("Macrium Reflect images (*.mrimg)", "*.mrimg"),
-    ("All files", "*.*"),
-];
-
 fn act_backup(hwnd: HWND) {
     let Some(d) = selected_disk() else { return };
     let preset = with_app(|a| combo_sel(a.c.preset)).unwrap_or(2);
@@ -488,7 +481,7 @@ fn act_clone(hwnd: HWND) {
 }
 
 fn act_browse(hwnd: HWND) {
-    let Some(img) = file_dialog(hwnd, false, "Choose an image to browse", IMG_FILTER, "cimg", "") else { return };
+    let Some(img) = dialogs::pick_image(hwnd, "Choose an image to browse", false) else { return };
     let (size, data) = match imgcore::Image::open(&img) {
         Ok(i) => (i.header.disk_size, i.footer.used_bytes),
         Err(e) => {
@@ -578,7 +571,7 @@ fn act_import(hwnd: HWND) {
 }
 
 fn act_verify(hwnd: HWND) {
-    let Some(img) = file_dialog(hwnd, false, "Choose an image to verify", IMG_FILTER, "cimg", "") else { return };
+    let Some(img) = dialogs::pick_image(hwnd, "Choose an image to verify", false) else { return };
     start_job(
         JobKind::Verify,
         &format!("Verify {}", img.display()),
@@ -591,7 +584,7 @@ fn act_verify(hwnd: HWND) {
 
 fn act_restore(hwnd: HWND) {
     let Some(d) = selected_disk() else { return };
-    let Some(img) = file_dialog(hwnd, false, "Choose the image to restore", RESTORE_FILTER, "cimg", "") else { return };
+    let Some(img) = dialogs::pick_image(hwnd, "Choose the image to restore", true) else { return };
     if img.extension().is_some_and(|e| e.eq_ignore_ascii_case("mrimg")) {
         // Macrium image: written straight onto the disk, no conversion to .cimg.
         let Some((prep, verify_first, readback)) = dialogs::confirm_mrimg_restore(hwnd, &img, d.number) else {

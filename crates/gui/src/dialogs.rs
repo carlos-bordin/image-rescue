@@ -776,6 +776,7 @@ impl Dialog for RescueIso {
                     drivers,
                     this_pc: checked(self.pcdrv),
                     exe_dir: exe.parent().map(Path::to_path_buf).unwrap_or_default(),
+                    winre: false,
                 });
                 true
             }
@@ -1307,8 +1308,10 @@ const ID_UPDATE: i32 = 316;
 struct UsbWriter {
     targets: Vec<(u32, String)>,
     iso: Option<PathBuf>,
-    /// None = the ADK can build the media here; Some(why) = it cannot (ISO only).
+    /// None = the media can be built here; Some(why) = it cannot (ISO only).
     no_build: Option<String>,
+    /// No ADK: the media is built from this PC's Windows Recovery Environment.
+    winre_base: bool,
     l_source: HWND,
     source: HWND,
     bootex: HWND,
@@ -1365,6 +1368,7 @@ impl UsbWriter {
                 drivers: if drv.is_empty() { None } else { Some(PathBuf::from(drv)) },
                 this_pc: checked(self.pcdrv),
                 exe_dir: exe.parent()?.to_path_buf(),
+                winre: self.winre_base,
             }))
         } else {
             self.iso.clone().map(wincore::usb::UsbSource::Iso)
@@ -1438,7 +1442,12 @@ impl Dialog for UsbWriter {
     fn create(&mut self, h: HWND) {
         self.l_source = label(h, "Rescue media:");
         self.source = combo(h, ID_SOURCE);
-        let mut items = vec!["Build it now from the Windows ADK (no ISO needed)".to_string(), "Copy it from a rescue ISO file".to_string()];
+        let build = if self.winre_base {
+            "Build it now from this PC's Windows Recovery Environment (the Windows ADK is not installed)"
+        } else {
+            "Build it now from the Windows ADK (no ISO needed)"
+        };
+        let mut items = vec![build.to_string(), "Copy it from a rescue ISO file".to_string()];
         if let Some(why) = &self.no_build {
             items = vec![format!("Copy it from a rescue ISO file (building here is not possible: {why})")];
         }
@@ -1566,15 +1575,20 @@ pub fn rescue_usb(owner: HWND, iso: Option<PathBuf>, targets: Vec<(u32, String)>
     let n = null_hwnd();
     let mut list = vec![(NO_TARGET, "Choose the USB stick...".to_string())];
     list.extend(targets);
+    let adk = wincore::rescue::find_adk();
+    let winre_base = !wincore::pe::is_winpe() && adk.is_err() && wincore::rescue::winre_wim().is_ok();
     let no_build = if wincore::pe::is_winpe() {
         Some("no Windows ADK in the rescue environment".to_string())
+    } else if winre_base {
+        None
     } else {
-        wincore::rescue::find_adk().err().map(|e| e.split(". ").next().unwrap_or(&e).trim_end_matches('.').to_string())
+        adk.err().map(|e| e.split(". ").next().unwrap_or(&e).trim_end_matches('.').to_string())
     };
     let d = UsbWriter {
         targets: list,
         iso,
         no_build,
+        winre_base,
         l_source: n,
         source: n,
         bootex: n,

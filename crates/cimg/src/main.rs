@@ -41,7 +41,7 @@ USAGE:
   cimg usb-write <rescue.iso> <disk#> [--yes] [--no-data] [--allow-physical]   (rescue USB stick without Rufus: MBR, FAT32 boot + NTFS Images partition; dry run without --yes)
   cimg usb-write <rescue.iso>|--build <disk#> --update [--yes] [--allow-physical]   (existing Image Rescue stick: replace only the rescue
                      files; the Images partition and the boot partition's drivers folder are kept, nothing is repartitioned or formatted)
-  cimg usb-write --build <disk#> [--bootex] [--drivers <folder>] [--no-pc-drivers] [--yes] [--no-data] [--allow-physical]   (same, but builds the rescue media from the Windows ADK first, no ISO)
+  cimg usb-write --build <disk#> [--bootex] [--drivers <folder>] [--no-pc-drivers] [--winre] [--yes] [--no-data] [--allow-physical]   (same, but builds the rescue media first, no ISO: from the Windows ADK, or from this PC's WinRE when there is no ADK or with --winre)
   cimg restore-disk <image.cimg|.mrimg> <disk#> [--yes] [--grow PART#] [--allow-physical] [--no-readback]   (reads the disk back and compares unless --no-readback)
                                         [--zero-unallocated] [--skip-verify]
                                         [--delta|--no-delta]   (delta: read the disk first, write only what differs;
@@ -662,6 +662,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     drivers: opt(rest, "--drivers").map(std::path::PathBuf::from),
                     this_pc: !flag(rest, "--no-pc-drivers"),
                     exe_dir: exe.parent().unwrap_or(std::path::Path::new(".")).to_path_buf(),
+                    winre: flag(rest, "--winre"),
                 })
             } else {
                 wincore::usb::UsbSource::Iso(std::path::PathBuf::from(pos[0]))
@@ -803,6 +804,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 drivers: opt(rest, "--drivers").map(std::path::PathBuf::from),
                 this_pc: !flag(rest, "--no-pc-drivers"),
                 exe_dir: exe.parent().unwrap_or(std::path::Path::new(".")).to_path_buf(),
+                winre: false,
             };
             let r = wincore::rescue::build_iso(&opts, &CliUi::new())?;
             for l in &r.summary {

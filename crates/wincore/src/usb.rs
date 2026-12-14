@@ -91,8 +91,9 @@ impl UsbPrep {
                 if i.ours { ", Image Rescue rescue media" } else { "" }
             ),
             UsbSource::Build(o) => format!(
-                "Rescue media: built now from the Windows ADK (WinPE x64 + Image Rescue{}{}), about {}. \
+                "Rescue media: built now from {} + Image Rescue{}{}), about {}. \
                  The build takes a few minutes; the stick is only touched after it succeeded.",
+                build_base(o),
                 if o.bootex { ", boot files signed with the 2023 certificate" } else { "" },
                 o.drivers.as_ref().map(|d| format!(", drivers from {}", d.display())).unwrap_or_default(),
                 fmt_bytes(i.bytes)
@@ -252,6 +253,15 @@ fn inspect(root: &Path) -> Result<(IsoInfo, Vec<(PathBuf, Option<u64>)>), String
     Ok((info, list))
 }
 
+/// What `build_media` will start from, for messages ("the Windows ADK (WinPE x64").
+fn build_base(o: &RescueOptions) -> &'static str {
+    if o.winre || find_adk().is_err() {
+        "this PC's Windows Recovery Environment (x64"
+    } else {
+        "the Windows ADK (WinPE x64"
+    }
+}
+
 /// Size of everything under `p` (files, count).
 fn tree_size(p: &Path) -> (u64, u64) {
     let mut list = Vec::new();
@@ -266,7 +276,7 @@ fn estimate_build(o: &RescueOptions) -> Result<IsoInfo, String> {
     if crate::pe::is_winpe() {
         return Err("the rescue media cannot be built in the rescue environment (no Windows ADK); choose a rescue ISO instead".into());
     }
-    let adk = find_adk()?;
+    let adk = if o.winre { None } else { find_adk().ok() };
     let gui = o.exe_dir.join("ImageRescue.exe");
     if !gui.is_file() {
         return Err(format!("{} not found: it must be next to this program", gui.display()));
@@ -277,21 +287,34 @@ fn estimate_build(o: &RescueOptions) -> Result<IsoInfo, String> {
         }
     }
     let size = |p: PathBuf| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-    let (media, files) = tree_size(&adk.pe.join("Media"));
+    let (media, files, base) = match &adk {
+        Some(a) => {
+            let (m, f) = tree_size(&a.pe.join("Media"));
+            (m, f, size(a.wim.clone()))
+        }
+        None => {
+            // This PC's WinRE: boot files from %SystemRoot%\Boot (fonts, BCDs, boot managers).
+            let base = crate::rescue::winre_size()?;
+            let boot = PathBuf::from(std::env::var("SystemRoot").unwrap_or("C:\\Windows".into())).join("Boot");
+            let (fonts, nf) = tree_size(&boot.join("Fonts"));
+            (2 * fonts + 24 * MIB, 2 * nf + 80, base)
+        }
+    };
     let exes = size(gui) + size(o.exe_dir.join("cimg.exe"));
     let mut drivers = o.drivers.as_ref().map(|d| tree_size(d).0).unwrap_or(0);
     if o.this_pc {
         // Upper bound: WinPE already has some of them.
         drivers += crate::harvest::this_pc_packages(&|_| false).0.iter().map(|p| p.bytes).sum::<u64>();
     }
-    let wim = size(adk.wim.clone()) + exes + drivers + 64 * MIB;
+    let wim = base + exes + drivers + 64 * MIB;
     Ok(IsoInfo {
         files: files + 6,
         bytes: media + wim + 16 * MIB,
         largest: wim,
         efi_boot: true,
         ours: true,
-        bios: adk.oscdimg.parent().is_some_and(|d| d.join("BCDBoot\\bootsect.exe").is_file()),
+        // WinRE: bootsect.exe comes from the image if it has one (known only after building).
+        bios: adk.as_ref().is_none_or(|a| a.oscdimg.parent().is_some_and(|d| d.join("BCDBoot\\bootsect.exe").is_file())),
     })
 }
 
@@ -525,7 +548,7 @@ pub fn write_usb(prep: &UsbPrep, ui: &dyn JobUi) -> Result<String, String> {
     let files = match &prep.source {
         UsbSource::Iso(p) => Files::Iso(mount_iso(p)?),
         UsbSource::Build(o) => {
-            ui.message("building the rescue media from the Windows ADK (a few minutes; the stick is not touched yet)...");
+            ui.message(&format!("building the rescue media from {}) (a few minutes; the stick is not touched yet)...", build_base(o)));
             let m = build_media(o, 7, ui).map_err(|e| {
                 if ui.cancelled() {
                     format!("cancelled while building the rescue media; nothing was written to disk {n}")
@@ -869,7 +892,7 @@ fn update_usb(prep: &UsbPrep, ui: &dyn JobUi) -> Result<String, String> {
     let files = match &prep.source {
         UsbSource::Iso(p) => Files::Iso(mount_iso(p)?),
         UsbSource::Build(o) => {
-            ui.message("building the rescue media from the Windows ADK (a few minutes; the stick is not touched yet)...");
+            ui.message(&format!("building the rescue media from {}) (a few minutes; the stick is not touched yet)...", build_base(o)));
             let m = build_media(o, 7, ui).map_err(|e| {
                 if ui.cancelled() {
                     format!("cancelled while building the rescue media; nothing was written to disk {n}")

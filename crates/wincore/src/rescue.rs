@@ -5,6 +5,12 @@
 //! -> add drivers (optional) -> inject ImageRescue.exe/cimg.exe and winpeshl.ini -> take the
 //! boot manager for the chosen signer -> unmount /Commit (or /Discard on any failure) ->
 //! put that boot manager into the media -> oscdimg.
+//!
+//! Without the ADK (or with `winre`), USB media are built from this PC's own Windows Recovery
+//! Environment instead: Winre.wim is copied read-only (backup semantics, the recovery
+//! partition gets no drive letter and WinRE stays registered as it is), its winpeshl.ini is
+//! replaced by ours, and the boot files come from `%SystemRoot%\Boot` (the DVD BCD templates
+//! there are the ADK's). An ISO still needs the ADK (oscdimg).
 
 use crate::jobs::{JobUi, Stage};
 use std::path::{Path, PathBuf};
@@ -48,7 +54,8 @@ fn reg_kits_root() -> Option<PathBuf> {
 
 /// Locates the Windows ADK (Deployment Tools) and the WinPE add-on, x64.
 pub fn find_adk() -> Result<Adk, String> {
-    let kits = reg_kits_root().ok_or(
+    // Test hook: behave as on a PC without the ADK (WinRE-based USB media).
+    let kits = reg_kits_root().filter(|_| std::env::var_os("IMAGERESCUE_TEST_NO_ADK").is_none()).ok_or(
         "The Windows ADK is not installed. Install the Windows ADK (Deployment Tools) and the \
          Windows PE add-on, version 10.1.26100, from Microsoft, then try again.",
     )?;
@@ -88,6 +95,92 @@ pub struct RescueOptions {
     pub this_pc: bool,
     /// Folder holding ImageRescue.exe (and optionally cimg.exe) to put on the media.
     pub exe_dir: PathBuf,
+    /// Build from this PC's WinRE even if the ADK is installed (it is used anyway when the ADK
+    /// is missing). USB only.
+    pub winre: bool,
+}
+
+/// Where this PC's Winre.wim is: the location `reagentc /info` reports (read only; its
+/// output is localized, the GLOBALROOT path is not), else `System32\Recovery` (WinRE off).
+pub fn winre_wim() -> Result<PathBuf, String> {
+    let sys = PathBuf::from(std::env::var("SystemRoot").unwrap_or("C:\\Windows".into()));
+    if let Ok(o) = crate::quiet(&mut Command::new(sys.join("System32\\reagentc.exe"))).arg("/info").output() {
+        let text = String::from_utf8_lossy(&o.stdout);
+        if let Some(i) = text.find("\\\\?\\GLOBALROOT\\") {
+            let dir: String = text[i..].chars().take_while(|c| !c.is_whitespace()).collect();
+            return Ok(PathBuf::from(dir).join("Winre.wim"));
+        }
+    }
+    let off = sys.join("System32\\Recovery\\Winre.wim");
+    if std::fs::metadata(&off).is_ok() {
+        return Ok(off);
+    }
+    Err("this PC has no Windows Recovery Environment (Winre.wim) and the Windows ADK is not installed. Install the Windows ADK and its Windows PE add-on, then try again".into())
+}
+
+/// Opens `p` for reading with backup semantics (Winre.wim is readable by SYSTEM only).
+fn open_backup(p: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    crate::ntfs::enable_backup_privilege();
+    std::fs::OpenOptions::new().read(true).custom_flags(0x0200_0000).open(p)
+}
+
+/// Writes `p` (replacing it) with restore semantics: WinRE's own winpeshl.ini belongs to
+/// TrustedInstaller.
+fn write_restore(p: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+    crate::ntfs::enable_privilege("SeRestorePrivilege");
+    crate::ntfs::enable_backup_privilege();
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).custom_flags(0x0200_0000).open(p)?;
+    f.write_all(data)
+}
+
+pub(crate) fn winre_size() -> Result<u64, String> {
+    let p = winre_wim()?;
+    open_backup(&p).and_then(|f| f.metadata()).map(|m| m.len()).map_err(|e| format!("cannot read {}: {e}", p.display()))
+}
+
+/// Copies the boot files of a WinPE media folder from `%SystemRoot%\Boot` into `media`.
+fn windows_boot_files(media: &Path) -> std::io::Result<()> {
+    let boot = PathBuf::from(std::env::var("SystemRoot").unwrap_or("C:\\Windows".into())).join("Boot");
+    let copy = |from: PathBuf, to: PathBuf| -> std::io::Result<()> {
+        if let Some(d) = to.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        std::fs::copy(&from, &to).map(|_| ()).map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", from.display())))
+    };
+    // Language folders: only the .mui files of the boot manager.
+    let muis = |from: &Path, to: &Path| -> std::io::Result<()> {
+        for e in std::fs::read_dir(from)?.flatten() {
+            if e.file_type()?.is_dir() && e.file_name().to_string_lossy().contains('-') {
+                for f in std::fs::read_dir(e.path())?.flatten() {
+                    if f.file_name().to_string_lossy().to_ascii_lowercase().ends_with(".mui") {
+                        copy(f.path(), to.join(e.file_name()).join(f.file_name()))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+    copy(boot.join("PCAT\\bootmgr"), media.join("bootmgr"))?;
+    copy(boot.join("EFI\\bootmgr.efi"), media.join("bootmgr.efi"))?;
+    let b = media.join("Boot");
+    copy(boot.join("DVD\\PCAT\\BCD"), b.join("BCD"))?;
+    copy(boot.join("DVD\\PCAT\\boot.sdi"), b.join("boot.sdi"))?;
+    let _ = copy(boot.join("PCAT\\memtest.exe"), b.join("memtest.exe"));
+    copy_tree(&boot.join("Fonts"), &b.join("Fonts"))?;
+    copy_tree(&boot.join("Resources"), &b.join("Resources"))?;
+    muis(&boot.join("PCAT"), &b)?;
+    let e = media.join("EFI\\Microsoft\\Boot");
+    copy(boot.join("DVD\\EFI\\BCD"), e.join("BCD"))?;
+    let _ = copy(boot.join("EFI\\memtest.efi"), e.join("memtest.efi"));
+    let _ = copy(boot.join("EFI\\boot.stl"), e.join("boot.stl"));
+    copy_tree(&boot.join("Fonts"), &e.join("Fonts"))?;
+    copy_tree(&boot.join("Resources"), &e.join("Resources"))?;
+    muis(&boot.join("EFI"), &e)?;
+    std::fs::create_dir_all(media.join("EFI\\Boot"))?;
+    Ok(())
 }
 
 /// The rescue media folder (what goes on the ISO or the USB stick), in a work folder that is
@@ -138,21 +231,21 @@ fn run(exe: &Path, args: &[&str]) -> Result<String, String> {
 
 /// Discards WIM mounts left under our build root by an earlier interrupted build, then
 /// deletes the old work folders.
-fn clean_stale(adk: &Adk, ui: &dyn JobUi) {
+fn clean_stale(dism: &Path, ui: &dyn JobUi) {
     let root = build_root();
     let root_s = root.to_string_lossy().to_ascii_lowercase();
-    if let Ok(info) = run(&adk.dism, &["/English", "/Get-MountedWimInfo"]) {
+    if let Ok(info) = run(dism, &["/English", "/Get-MountedWimInfo"]) {
         for l in info.lines() {
             if let Some(dir) = l.trim().strip_prefix("Mount Dir :") {
                 let dir = dir.trim();
                 if dir.to_ascii_lowercase().starts_with(&root_s) {
                     ui.message(&format!("discarding a leftover mount from an earlier build: {dir}"));
-                    let _ = run(&adk.dism, &["/English", "/Unmount-Image", &format!("/MountDir:{dir}"), "/Discard"]);
+                    let _ = run(dism, &["/English", "/Unmount-Image", &format!("/MountDir:{dir}"), "/Discard"]);
                 }
             }
         }
     }
-    let _ = run(&adk.dism, &["/English", "/Cleanup-Wim"]);
+    let _ = run(dism, &["/English", "/Cleanup-Wim"]);
     if let Ok(rd) = std::fs::read_dir(&root) {
         for e in rd.flatten() {
             let _ = std::fs::remove_dir_all(e.path());
@@ -208,16 +301,15 @@ fn file_version(path: &Path) -> Option<(u16, u16, u16, u16)> {
 /// - 2011 family (PCA 2011): ADK Media `EFI\Boot\bootx64.efi`, WinPE `Boot\EFI\bootmgfw.efi`,
 ///   this PC's `%SystemRoot%\Boot\EFI\bootmgfw.efi` (kept current by Windows Update).
 /// - 2023 family (UEFI CA 2023): WinPE and this PC's `Boot\EFI_EX\bootmgfw_EX.efi`.
-fn pick_boot_manager(bootex: bool, adk: &Adk, mount: &Path) -> Result<(PathBuf, String), String> {
+fn pick_boot_manager(bootex: bool, adk: Option<&Adk>, mount: &Path) -> Result<(PathBuf, String), String> {
     let sysroot = PathBuf::from(std::env::var("SystemRoot").unwrap_or("C:\\Windows".into()));
     let cands: Vec<PathBuf> = if bootex {
         vec![mount.join("Windows\\Boot\\EFI_EX\\bootmgfw_EX.efi"), sysroot.join("Boot\\EFI_EX\\bootmgfw_EX.efi")]
     } else {
-        vec![
-            adk.pe.join("Media\\EFI\\Boot\\bootx64.efi"),
-            mount.join("Windows\\Boot\\EFI\\bootmgfw.efi"),
-            sysroot.join("Boot\\EFI\\bootmgfw.efi"),
-        ]
+        adk.map(|a| a.pe.join("Media\\EFI\\Boot\\bootx64.efi"))
+            .into_iter()
+            .chain([mount.join("Windows\\Boot\\EFI\\bootmgfw.efi"), sysroot.join("Boot\\EFI\\bootmgfw.efi")])
+            .collect()
     };
     cands
         .into_iter()
@@ -256,9 +348,22 @@ pub fn build_media(opts: &RescueOptions, total: u64, ui: &dyn JobUi) -> Result<B
     }
 
     step(0, "locating the Windows ADK...");
-    let adk = find_adk()?;
-    ui.message(&format!("ADK WinPE: {}", adk.pe.display()));
-    clean_stale(&adk, ui);
+    // No ADK (or asked for): this PC's Windows Recovery Environment is the base.
+    let adk = if opts.winre { None } else { find_adk().ok() };
+    let winre = match &adk {
+        Some(a) => {
+            ui.message(&format!("ADK WinPE: {}", a.pe.display()));
+            None
+        }
+        None => {
+            let w = winre_wim()?;
+            ui.message(&format!("{}: building from this PC's Windows Recovery Environment, {}", if opts.winre { "asked for" } else { "no Windows ADK" }, w.display()));
+            Some(w)
+        }
+    };
+    let dism = adk.as_ref().map(|a| a.dism.clone()).unwrap_or_else(|| PathBuf::from(std::env::var("SystemRoot").unwrap_or("C:\\Windows".into())).join("System32\\dism.exe"));
+    let base_wim = adk.as_ref().map(|a| a.wim.clone()).or(winre.clone()).unwrap();
+    clean_stale(&dism, ui);
     check_cancel()?;
 
     let work = build_root().join(format!("b{}", crate::jobs::unix_now()));
@@ -269,11 +374,22 @@ pub fn build_media(opts: &RescueOptions, total: u64, ui: &dyn JobUi) -> Result<B
         step(1, "copying the WinPE boot files...");
         std::fs::create_dir_all(&mount).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(&bins).map_err(|e| e.to_string())?;
-        copy_tree(&adk.pe.join("Media"), &media).map_err(|e| format!("copying Media: {e}"))?;
         std::fs::create_dir_all(media.join("sources")).map_err(|e| e.to_string())?;
-        std::fs::copy(&adk.wim, media.join("sources").join("boot.wim")).map_err(|e| format!("copying winpe.wim: {e}"))?;
-        for f in ["etfsboot.com", "efisys.bin", "efisys_EX.bin"] {
-            std::fs::copy(adk.oscdimg.join(f), bins.join(f)).map_err(|e| format!("copying {f}: {e}"))?;
+        match &adk {
+            Some(adk) => {
+                copy_tree(&adk.pe.join("Media"), &media).map_err(|e| format!("copying Media: {e}"))?;
+                std::fs::copy(&adk.wim, media.join("sources").join("boot.wim")).map_err(|e| format!("copying winpe.wim: {e}"))?;
+                for f in ["etfsboot.com", "efisys.bin", "efisys_EX.bin"] {
+                    std::fs::copy(adk.oscdimg.join(f), bins.join(f)).map_err(|e| format!("copying {f}: {e}"))?;
+                }
+            }
+            None => {
+                windows_boot_files(&media).map_err(|e| format!("copying this Windows' boot files: {e}"))?;
+                let w = winre.as_ref().unwrap();
+                let mut from = open_backup(w).map_err(|e| format!("cannot read {}: {e}", w.display()))?;
+                let mut to = std::fs::File::create(media.join("sources").join("boot.wim")).map_err(|e| e.to_string())?;
+                std::io::copy(&mut from, &mut to).map_err(|e| format!("copying {}: {e}", w.display()))?;
+            }
         }
         check_cancel()?;
 
@@ -281,14 +397,14 @@ pub fn build_media(opts: &RescueOptions, total: u64, ui: &dyn JobUi) -> Result<B
         let wim = media.join("sources").join("boot.wim");
         let wim_arg = format!("/ImageFile:{}", wim.display());
         let mount_arg = format!("/MountDir:{}", mount.display());
-        let info = run(&adk.dism, &["/English", "/Get-WimInfo", &format!("/WimFile:{}", wim.display()), "/Index:1"])?;
+        let info = run(&dism, &["/English", "/Get-WimInfo", &format!("/WimFile:{}", wim.display()), "/Index:1"])?;
         let field = |k: &str| {
             info.lines()
                 .find_map(|l| l.trim().strip_prefix(k).map(|v| v.trim().to_string()))
                 .unwrap_or_default()
         };
         let pe_version = format!("{}.{}", field("Version :"), field("ServicePack Build :"));
-        run(&adk.dism, &["/English", "/Mount-Image", &wim_arg, "/Index:1", &mount_arg])?;
+        run(&dism, &["/English", "/Mount-Image", &wim_arg, "/Index:1", &mount_arg])?;
 
         // From here on the WIM is mounted: every exit path must unmount.
         let inner = (|| -> Result<(PathBuf, Vec<String>), String> {
@@ -296,13 +412,22 @@ pub fn build_media(opts: &RescueOptions, total: u64, ui: &dyn JobUi) -> Result<B
             let mut notes = Vec::new();
             // Optional components: BitLocker unlock in the rescue environment (manage-bde needs
             // WMI and SecureStartup). Not fatal: without them only unlocking is missing.
-            step(3, "adding BitLocker support (WinPE-WMI, WinPE-SecureStartup)...");
-            let ocs = adk.pe.join("WinPE_OCs");
+            let ocs = adk.as_ref().map(|a| a.pe.join("WinPE_OCs")).unwrap_or_default();
             let mut added = Vec::new();
+            if adk.is_some() {
+                step(3, "adding BitLocker support (WinPE-WMI, WinPE-SecureStartup)...");
+            } else {
+                // WinRE has them already.
+                let ok = mount.join("Windows\\System32\\manage-bde.exe").is_file();
+                notes.push(format!("BitLocker unlock: {}", if ok { "available (WinRE has it)" } else { "not available (manage-bde.exe is not in this WinRE)" }));
+            }
             for cab in ["WinPE-WMI.cab", "en-us\\WinPE-WMI_en-us.cab", "WinPE-SecureStartup.cab", "en-us\\WinPE-SecureStartup_en-us.cab"] {
                 let f = ocs.join(cab);
+                if adk.is_none() {
+                    break;
+                }
                 let r = if f.is_file() {
-                    run(&adk.dism, &["/English", &format!("/Image:{}", mount.display()), "/Add-Package", &format!("/PackagePath:{}", f.display())]).map(|_| ())
+                    run(&dism, &["/English", &format!("/Image:{}", mount.display()), "/Add-Package", &format!("/PackagePath:{}", f.display())]).map(|_| ())
                 } else {
                     Err(format!("{} not found", f.display()))
                 };
@@ -322,7 +447,7 @@ pub fn build_media(opts: &RescueOptions, total: u64, ui: &dyn JobUi) -> Result<B
             if let Some(d) = &opts.drivers {
                 step(3, &format!("adding drivers from {}...", d.display()));
                 let out = run(
-                    &adk.dism,
+                    &dism,
                     &["/English", &format!("/Image:{}", mount.display()), "/Add-Driver", &format!("/Driver:{}", d.display()), "/Recurse"],
                 )?;
                 let n = out.lines().filter(|l| l.trim_start().starts_with("Installing")).count();
@@ -345,7 +470,7 @@ pub fn build_media(opts: &RescueOptions, total: u64, ui: &dyn JobUi) -> Result<B
                 } else {
                     let dir = work.join("pcdrivers");
                     let copied = crate::harvest::copy_packages(&pkgs, &dir)?;
-                    let r = run(&adk.dism, &["/English", &format!("/Image:{}", mount.display()), "/Add-Driver", &format!("/Driver:{}", dir.display()), "/Recurse"]);
+                    let r = run(&dism, &["/English", &format!("/Image:{}", mount.display()), "/Add-Driver", &format!("/Driver:{}", dir.display()), "/Recurse"]);
                     let names: Vec<String> = copied.iter().map(|p| format!("{} ({})", p.devices[0], p.inf)).collect();
                     match r {
                         Ok(_) => notes.push(format!("this PC's drivers added: {}", names.join(", "))),
@@ -362,8 +487,15 @@ pub fn build_media(opts: &RescueOptions, total: u64, ui: &dyn JobUi) -> Result<B
             if cli.is_file() {
                 std::fs::copy(&cli, sys32.join("cimg.exe")).map_err(|e| format!("copying cimg.exe: {e}"))?;
             }
-            std::fs::write(sys32.join("winpeshl.ini"), WINPESHL).map_err(|e| e.to_string())?;
-            let (src, ver) = pick_boot_manager(opts.bootex, &adk, &mount)?;
+            write_restore(&sys32.join("winpeshl.ini"), WINPESHL.as_bytes()).map_err(|e| format!("writing winpeshl.ini: {e}"))?;
+            if adk.is_none() {
+                // For the stick's BIOS boot code (usb.rs runs media\boot\bootsect.exe).
+                let bs = mount.join("Windows\\System32\\bootsect.exe");
+                if bs.is_file() {
+                    std::fs::copy(&bs, media.join("Boot\\bootsect.exe")).map_err(|e| format!("copying bootsect.exe: {e}"))?;
+                }
+            }
+            let (src, ver) = pick_boot_manager(opts.bootex, adk.as_ref(), &mount)?;
             let bm = bins.join("bootmgr-chosen.efi");
             std::fs::copy(&src, &bm).map_err(|e| format!("copying {}: {e}", src.display()))?;
             ui.message(&format!("UEFI boot manager: {} (version {ver})", src.display()));
@@ -373,7 +505,7 @@ pub fn build_media(opts: &RescueOptions, total: u64, ui: &dyn JobUi) -> Result<B
         })();
         step(5, if inner.is_ok() { "saving the WinPE image..." } else { "discarding the WinPE changes..." });
         let commit = if inner.is_ok() { "/Commit" } else { "/Discard" };
-        let un = run(&adk.dism, &["/English", "/Unmount-Image", &mount_arg, commit]);
+        let un = run(&dism, &["/English", "/Unmount-Image", &mount_arg, commit]);
         let (bootmgr, notes) = inner?;
         un?;
         check_cancel()?;
@@ -383,7 +515,7 @@ pub fn build_media(opts: &RescueOptions, total: u64, ui: &dyn JobUi) -> Result<B
             std::fs::copy(&bootmgr, &d).map_err(|e| format!("copying the boot manager to {}: {e}", d.display()))?;
         }
         // For "Create rescue USB...": writes the BIOS boot code into the stick's MBR.
-        let bs = adk.oscdimg.parent().map(|d| d.join("BCDBoot\\bootsect.exe"));
+        let bs = adk.as_ref().and_then(|a| a.oscdimg.parent().map(|d| d.join("BCDBoot\\bootsect.exe")));
         if let Some(bs) = bs.filter(|p| p.is_file()) {
             std::fs::copy(&bs, media.join("boot\\bootsect.exe")).map_err(|e| format!("copying bootsect.exe: {e}"))?;
         }
@@ -393,7 +525,7 @@ pub fn build_media(opts: &RescueOptions, total: u64, ui: &dyn JobUi) -> Result<B
         check_cancel()?;
 
         let mut summary = vec![
-            format!("WinPE {pe_version} (x64) from {}", adk.wim.display()),
+            format!("{} {pe_version} (x64) from {}", if adk.is_some() { "WinPE" } else { "Windows Recovery Environment" }, base_wim.display()),
             format!(
                 "UEFI boot manager signed by {}",
                 if opts.bootex { "Windows UEFI CA 2023 (for PCs that trust the 2023 certificate)" } else { "Microsoft Windows Production PCA 2011 (works on most PCs)" }
@@ -417,8 +549,9 @@ pub fn build_iso(opts: &RescueOptions, ui: &dyn JobUi) -> Result<RescueReport, S
     if !opts.out.extension().is_some_and(|x| x.eq_ignore_ascii_case("iso")) {
         return Err("the output file name must end in .iso".into());
     }
-    let built = build_media(opts, total, ui)?;
+    // An ISO needs oscdimg from the ADK (a WinRE base is for USB sticks only).
     let adk = find_adk()?;
+    let built = build_media(opts, total, ui)?;
     let media = &built.root;
     let bins = built.work.join("bootbins");
     ui.progress(Stage::Rescue, 7, total);

@@ -535,7 +535,8 @@ pub fn restore_shrink(prep: &ShrinkPrep, readback: bool, ui: &dyn JobUi) -> JobR
     drop(guard);
     // MBR: while the temporary copy was attached the target had its disk signature twice, so
     // Windows kept it offline and the moved partitions' references could not be updated.
-    if outcome.bootrefs.as_deref().is_some_and(|b| b.starts_with("WARNING")) {
+    // Only when nothing was done (a partial run must not run twice: offsets could chain).
+    if outcome.bootrefs.as_deref().is_some_and(|b| b.contains("boot entries were not updated")) {
         if let Some(plan) = cp.plan.as_ref() {
             let _ = crate::target::clear_offline_readonly(n);
             let _ = crate::disk::query_disk(n);

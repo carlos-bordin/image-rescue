@@ -13,8 +13,8 @@ use crate::handle::wide;
 use crate::jobs::JobUi;
 use std::path::Path;
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegEnumKeyExW, RegEnumValueW, RegFlushKey, RegLoadAppKeyW, RegOpenKeyExW, RegSetValueExW, HKEY, KEY_ALL_ACCESS, KEY_READ,
-    REG_BINARY, REG_OPTION_BACKUP_RESTORE,
+    RegCloseKey, RegCreateKeyExW, RegEnumKeyExW, RegEnumValueW, RegFlushKey, RegLoadAppKeyW, RegLoadKeyW, RegOpenKeyExW, RegSetValueExW, RegUnLoadKeyW, HKEY,
+    HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_READ, REG_BINARY, REG_OPTION_BACKUP_RESTORE,
 };
 
 /// In a BCD device element: every partition device on MBR disk `sig` whose offset is an old
@@ -188,23 +188,65 @@ fn patch_bcd(file: &Path, sig: u32, moves: &[(u64, u64)]) -> Result<usize, Strin
     Ok(n)
 }
 
-fn patch_mounted_devices(file: &Path, sig: u32, moves: &[(u64, u64)]) -> Result<usize, String> {
-    let root = load_hive(file)?;
-    let Some(k) = open(&root, "MountedDevices") else { return Ok(0) };
-    let mut n = 0;
-    for (name, mut data) in binary_values(&k) {
-        if patch_mounted_device(&mut data, sig, moves) {
-            set_binary(&open_write(&root, "MountedDevices")?, &name, &data)?;
-            n += 1;
+/// A Windows SYSTEM hive loaded under HKLM\<name> (RegLoadKey: an application hive load
+/// refuses a real SYSTEM hive with error 1009); unloaded on drop.
+struct LoadedHive(Vec<u16>);
+
+impl LoadedHive {
+    fn load(file: &Path) -> Result<LoadedHive, String> {
+        crate::ntfs::enable_privilege("SeBackupPrivilege");
+        crate::ntfs::enable_privilege("SeRestorePrivilege");
+        let name = wide(&format!("IR_BOOTFIX_{}", std::process::id()));
+        let e = unsafe { RegLoadKeyW(HKEY_LOCAL_MACHINE, name.as_ptr(), wide(&file.to_string_lossy()).as_ptr()) };
+        if e != 0 {
+            return Err(format!("cannot load {} (error {e})", file.display()));
+        }
+        Ok(LoadedHive(name))
+    }
+
+    fn root(&self) -> Result<Key, String> {
+        let mut h: HKEY = std::ptr::null_mut();
+        let e = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, self.0.as_ptr(), 0, KEY_ALL_ACCESS, &mut h) };
+        if e != 0 {
+            return Err(format!("cannot open the loaded hive (error {e})"));
+        }
+        Ok(Key(h))
+    }
+}
+
+impl Drop for LoadedHive {
+    fn drop(&mut self) {
+        for _ in 0..10 {
+            if unsafe { RegUnLoadKeyW(HKEY_LOCAL_MACHINE, self.0.as_ptr()) } == 0 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
         }
     }
-    unsafe { RegFlushKey(root.0) };
+}
+
+fn patch_mounted_devices(file: &Path, sig: u32, moves: &[(u64, u64)]) -> Result<usize, String> {
+    let hive = LoadedHive::load(file)?;
+    let mut n = 0;
+    {
+        let root = hive.root()?;
+        let Some(k) = open(&root, "MountedDevices") else { return Ok(0) };
+        for (name, mut data) in binary_values(&k) {
+            if patch_mounted_device(&mut data, sig, moves) {
+                set_binary(&open_write(&root, "MountedDevices")?, &name, &data)?;
+                n += 1;
+            }
+        }
+        unsafe { RegFlushKey(root.0) };
+    }
+    drop(hive);
     Ok(n)
 }
 
 /// After the write onto disk `n` (MBR, signature `sig`, partitions now at `parts`): rewrites
 /// the references to the partitions that moved (`moves`). Returns what was changed; `Err`
-/// when nothing could be checked (then the moved partitions may not be found at boot).
+/// when nothing could be checked (then the moved partitions may not be found at boot) or a
+/// step failed (the message lists what was done and what was not; the other steps still ran).
 pub fn remap_mbr_refs(n: u32, sig: u32, moves: &[(u64, u64)], parts: &[(u32, u64, u64)], ui: &dyn JobUi) -> Result<Vec<String>, String> {
     // Windows gives a disk a new signature when another attached disk has the same one; then
     // every boot entry is stale, not just the moved ones.
@@ -221,6 +263,7 @@ pub fn remap_mbr_refs(n: u32, sig: u32, moves: &[(u64, u64)], parts: &[(u32, u64
     }
     ui.message("updating the boot entries for the moved partitions (MBR disk)...");
     let mut lines = Vec::new();
+    let mut failed = Vec::new();
     let mut mounted = 0;
     for &(num, off, _) in parts {
         let Some(vol) = crate::target::volume_at(n, off) else { continue };
@@ -229,14 +272,17 @@ pub fn remap_mbr_refs(n: u32, sig: u32, moves: &[(u64, u64)], parts: &[(u32, u64
         let root = std::path::PathBuf::from(l.root());
         let bcd = root.join("Boot\\BCD");
         if bcd.is_file() {
-            let c = patch_bcd(&bcd, sig, moves).map_err(|e| format!("boot entries (BCD on partition {num}): {e}"))?;
-            lines.push(format!("BCD on partition {num}: {c} device reference(s) updated"));
+            match patch_bcd(&bcd, sig, moves) {
+                Ok(c) => lines.push(format!("BCD on partition {num}: {c} device reference(s) updated")),
+                Err(e) => failed.push(format!("boot entries (BCD on partition {num}): {e}")),
+            }
         }
         let system = root.join("Windows\\System32\\config\\SYSTEM");
         if system.is_file() {
-            let c = patch_mounted_devices(&system, sig, moves).map_err(|e| format!("drive letters of the Windows on partition {num}: {e}"))?;
-            if c > 0 {
-                lines.push(format!("Windows on partition {num}: {c} drive letter mapping(s) updated"));
+            match patch_mounted_devices(&system, sig, moves) {
+                Ok(0) => {}
+                Ok(c) => lines.push(format!("Windows on partition {num}: {c} drive letter mapping(s) updated")),
+                Err(e) => failed.push(format!("drive letters of the Windows on partition {num}: {e}")),
             }
         }
         let xml = root.join("Windows\\System32\\Recovery\\ReAgent.xml");
@@ -247,8 +293,10 @@ pub fn remap_mbr_refs(n: u32, sig: u32, moves: &[(u64, u64)], parts: &[(u32, u64
             if c > 0 {
                 let mut out = if bom { vec![0xEF, 0xBB, 0xBF] } else { Vec::new() };
                 out.extend_from_slice(new.as_bytes());
-                std::fs::write(&xml, out).map_err(|e| format!("cannot update {}: {e}", xml.display()))?;
-                lines.push(format!("Windows on partition {num}: WinRE location updated"));
+                match std::fs::write(&xml, out) {
+                    Ok(()) => lines.push(format!("Windows on partition {num}: WinRE location updated")),
+                    Err(e) => failed.push(format!("WinRE location ({}): {e}", xml.display())),
+                }
             }
         }
     }
@@ -257,6 +305,10 @@ pub fn remap_mbr_refs(n: u32, sig: u32, moves: &[(u64, u64)], parts: &[(u32, u64
     }
     for l in &lines {
         ui.message(l);
+    }
+    if !failed.is_empty() {
+        let done = if lines.is_empty() { String::new() } else { format!(" (done: {})", lines.join("; ")) };
+        return Err(format!("partly: {}{done}", failed.join("; ")));
     }
     Ok(lines)
 }

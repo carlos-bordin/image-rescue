@@ -573,7 +573,7 @@ pub fn clone_disk(prep: &ClonePrep, snapshot: bool, zero_unallocated: bool, read
         grow_line = Some(line);
     }
     let bootrefs = remap_boot_refs(n, a, ui);
-    Ok(RestoreOutcome { data_bytes: data, zero_bytes: zeros, seconds, grow: grow_line, readback: compared, bootrefs, boot: post_boot_check(n, ui), delta })
+    Ok(RestoreOutcome { data_bytes: data, zero_bytes: zeros, seconds, grow: grow_line, readback: compared, bootrefs, boot: post_boot_check(n, ui), secure_boot: post_secure_boot(n, ui), delta })
 }
 
 /// Feeds `extents` read from `source` into `sink` (then `finish`): Data copied, Zero as zeros,
@@ -899,7 +899,7 @@ pub fn restore_mrimg(prep: &MrRestorePrep, verify_first: bool, zero_unallocated:
         grow_line = Some(line);
     }
     let bootrefs = remap_boot_refs(n, a, ui);
-    Ok(RestoreOutcome { data_bytes: data, zero_bytes: zeros, seconds, grow: grow_line, readback: compared, bootrefs, boot: post_boot_check(n, ui), delta })
+    Ok(RestoreOutcome { data_bytes: data, zero_bytes: zeros, seconds, grow: grow_line, readback: compared, bootrefs, boot: post_boot_check(n, ui), secure_boot: post_secure_boot(n, ui), delta })
 }
 
 // ---------------------------------------------------------------- browse / export to VHDX
@@ -1272,11 +1272,35 @@ pub(crate) fn remap_boot_refs(n: u32, plan: &LayoutPlan, ui: &dyn JobUi) -> Opti
     Some(match crate::bootfix::remap_mbr_refs(n, *sig, moves, &plan.target_parts, ui) {
         Ok(l) if l.is_empty() => "partitions moved; no Windows boot entries or WinRE settings on the disk refer to them".into(),
         Ok(l) => l.join("; "),
+        Err(e) if e.starts_with("partly: ") => {
+            ui.message(&format!("warning: {e}"));
+            format!("WARNING: not all references to the moved partitions were updated: {}", &e[8..])
+        }
         Err(e) => {
             ui.message(&format!("warning: {e}"));
             format!("WARNING: the moved partitions' boot entries were not updated: {e}")
         }
     })
+}
+
+/// Rescue environment: is the boot manager just written to disk `n` trusted by this PC's
+/// Secure Boot (warn only)? Returns the warnings; OK lines are only logged. Kept apart from
+/// `boot` (drivers): "New hardware" cannot fix these.
+fn post_secure_boot(n: u32, ui: &dyn JobUi) -> Vec<String> {
+    if !crate::pe::is_winpe() {
+        return Vec::new();
+    }
+    let mut v = Vec::new();
+    for l in crate::secboot::check_disk(n) {
+        match l.strip_prefix("WARNING: ") {
+            Some(w) => {
+                ui.message(&l);
+                v.push(w.to_string());
+            }
+            None => ui.message(&l),
+        }
+    }
+    v
 }
 
 /// Rescue environment: checks that the Windows just written to disk `n` can start on this PC.
@@ -1285,14 +1309,7 @@ fn post_boot_check(n: u32, ui: &dyn JobUi) -> Vec<String> {
         return Vec::new();
     }
     ui.message("checking that the restored Windows can start on this PC...");
-    let mut v = crate::redeploy::boot_check(n, true);
-    // Secure Boot: is the restored boot manager trusted by this PC's firmware? (warn only)
-    for l in crate::secboot::check_disk(n) {
-        match l.strip_prefix("WARNING: ") {
-            Some(w) => v.push(w.to_string()),
-            None => ui.message(&l),
-        }
-    }
+    let v = crate::redeploy::boot_check(n, true);
     for l in &v {
         ui.message(&format!("warning: {l}"));
     }
@@ -1310,8 +1327,11 @@ pub struct RestoreOutcome {
     /// MBR disk whose partitions moved: what was done to Windows' references to them
     /// (starts with "WARNING" when they could not be updated).
     pub bootrefs: Option<String>,
-    /// Rescue environment: reasons the restored Windows may not start on this PC.
+    /// Rescue environment: reasons the restored Windows may not start on this PC (drivers;
+    /// "New hardware" fixes these).
     pub boot: Vec<String>,
+    /// Rescue environment: Secure Boot warnings about the written boot manager.
+    pub secure_boot: Vec<String>,
     /// Delta write outcome; None = every block written.
     pub delta: Option<DeltaStats>,
 }
@@ -1437,7 +1457,7 @@ fn restore_impl(prep: &RestorePrep, verify_first: bool, zero_unallocated: bool, 
         grow_line = Some(line);
     }
     let bootrefs = remap_boot_refs(n, a, ui);
-    Ok(RestoreOutcome { data_bytes: r.data_bytes, zero_bytes: r.zero_bytes, seconds, grow: grow_line, readback: compared, bootrefs, boot: post_boot_check(n, ui), delta })
+    Ok(RestoreOutcome { data_bytes: r.data_bytes, zero_bytes: r.zero_bytes, seconds, grow: grow_line, readback: compared, bootrefs, boot: post_boot_check(n, ui), secure_boot: post_secure_boot(n, ui), delta })
 }
 
 /// `<image>.restore.log`, appended. Logging failures never stop a restore.

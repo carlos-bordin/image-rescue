@@ -1206,5 +1206,5 @@ fn readback_line(r: &wincore::jobs::RestoreOutcome) -> String {
     })
     + &r.bootrefs.as_ref().map(|b| format!("\nBoot entries: {b}")).unwrap_or_default()
     // Rescue environment: may the restored Windows fail to start on this PC?
-    + &r.boot.iter().map(|l| format!("\n\nWARNING: {l}")).collect::<String>()
+    + &r.boot.iter().chain(&r.secure_boot).map(|l| format!("\n\nWARNING: {l}")).collect::<String>()
 }

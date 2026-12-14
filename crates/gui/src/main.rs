@@ -594,7 +594,7 @@ fn act_restore(hwnd: HWND) {
             &format!("Restore Macrium image {} to disk {n}", img.display()),
             Box::new(move |ui| {
                 let r = wincore::jobs::restore_mrimg(&prep, verify_first, false, readback, ui)?;
-                let mut s = format!("Restore finished: {} written to disk {n} in {}.", fmt_bytes(r.data_bytes + r.zero_bytes), fmt_dur(r.seconds));
+                let mut s = format!("Restore finished: {} restored to disk {n} in {}.", fmt_bytes(r.data_bytes + r.zero_bytes), fmt_dur(r.seconds));
                 s.push_str(&readback_line(&r));
                 if let Some(g) = r.grow {
                     s.push_str(&format!("\nGrow: {g}"));
@@ -616,7 +616,7 @@ fn act_restore(hwnd: HWND) {
             &format!("Restore {} to disk {n} (shrunk)", img.display()),
             Box::new(move |ui| {
                 let (r, msg) = wincore::shrink::restore_shrink(&prep, readback, ui)?;
-                let mut s = format!("Restore finished: {} written to disk {n} in {}.\n{msg}.", fmt_bytes(r.data_bytes + r.zero_bytes), fmt_dur(r.seconds));
+                let mut s = format!("Restore finished: {} restored to disk {n} in {}.\n{msg}.", fmt_bytes(r.data_bytes + r.zero_bytes), fmt_dur(r.seconds));
                 if let Some(g) = &r.grow {
                     s.push_str(&format!("\nGrow: {g}"));
                 }
@@ -637,7 +637,7 @@ fn act_restore(hwnd: HWND) {
         Box::new(move |ui| {
             let r = wincore::jobs::restore_to_disk(&prep, verify_first, false, readback, ui)?;
             let mut s = format!(
-                "Restore finished: {} written to disk {n} in {}.",
+                "Restore finished: {} restored to disk {n} in {}.",
                 fmt_bytes(r.data_bytes + r.zero_bytes),
                 fmt_dur(r.seconds)
             );

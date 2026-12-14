@@ -234,22 +234,37 @@ impl<D: SectorDevice> BlockSink for CompareSink<D> {
 /// granules (64 KiB, or the rest of the range) that differ. The result on the device is the
 /// same as a plain write; unchanged areas are not rewritten (slow disks, SSD wear). A granule
 /// that cannot be read is written. With `enabled == false` every write passes straight on.
+/// When most of what was compared differed (the disk holds something else), comparing stops
+/// and the rest is written plainly (`stopped`): reading first would only double the I/O.
 pub struct DeltaDevice<D: SectorDevice> {
     dev: D,
     enabled: bool,
     buf: AlignedBuf,
-    /// Bytes compared / bytes actually written (both 0 when disabled).
+    /// Bytes compared / bytes written while comparing (both 0 when disabled).
     pub compared: u64,
     pub written: u64,
+    /// Comparing stopped because most of the disk differed.
+    pub stopped: bool,
+    give_up_after: u64,
 }
 
 pub const DELTA_GRANULE: usize = 64 << 10;
 
+/// Bytes compared before deciding whether delta pays off.
+pub const DELTA_GIVE_UP_AFTER: u64 = 1 << 30;
+
 impl<D: SectorDevice> DeltaDevice<D> {
     pub fn new(dev: D, enabled: bool) -> DeltaDevice<D> {
-        DeltaDevice { dev, enabled, buf: AlignedBuf::new(0), compared: 0, written: 0 }
+        DeltaDevice { dev, enabled, buf: AlignedBuf::new(0), compared: 0, written: 0, stopped: false, give_up_after: DELTA_GIVE_UP_AFTER }
     }
 
+    /// Changes the amount compared before the give-up check (tests).
+    pub fn give_up_after(mut self, bytes: u64) -> DeltaDevice<D> {
+        self.give_up_after = bytes;
+        self
+    }
+
+    /// Delta was requested (it may have stopped since, see `stopped`).
     pub fn enabled(&self) -> bool {
         self.enabled
     }
@@ -293,7 +308,12 @@ impl<D: SectorDevice> SectorDevice for DeltaDevice<D> {
         self.dev.read_sectors(offset, buf)
     }
     fn write_sectors(&mut self, offset: u64, buf: &[u8]) -> io::Result<()> {
-        if !self.enabled {
+        if !self.enabled || self.stopped {
+            return self.dev.write_sectors(offset, buf);
+        }
+        // Checked once: past the threshold, more than half differed -> stop comparing.
+        if self.compared >= self.give_up_after && self.written * 2 > self.compared {
+            self.stopped = true;
             return self.dev.write_sectors(offset, buf);
         }
         let len = buf.len();

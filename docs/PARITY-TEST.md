@@ -40,7 +40,7 @@ Needs a spare disk SMALLER than the disk the image was made of, but larger than 
 (e.g. image of a 1 TB disk with 200 GB used, restored onto a 500 GB SSD). Everything on the
 spare disk is erased.
 
-1. Rescue USB (or desktop) -> select the smaller disk -> **Restore image to disk...** -> choose
+1. Boot the rescue USB (real disks can only be written there) -> select the smaller disk -> **Restore image to disk...** -> choose
    the `.cimg`. Instead of a refusal, the window "Restore onto a smaller disk" appears: it names
    the partition to shrink, its data, the new size and the work folder for the temporary copy
    (needs about the image's data size free on a local NTFS disk other than the target).
@@ -55,13 +55,14 @@ For a `.mrimg`, run **Import Macrium image...** first, then restore the `.cimg`.
 
 Best on a slow disk (USB hard disk) that you can erase.
 
-1. Back up that disk (or restore any image onto it), so it holds the image's layout.
+1. On the desktop, back up that disk to an image on another disk.
 2. Use the disk a little (copy some files onto it, delete some).
-3. Restore the same image onto it again. The confirmation shows "Delta: the disk already has
-   this partition layout...". The result says how much was compared and how little was
-   written. Note the time.
-4. Restore again with `cimg restore-disk <image> <disk#> --yes --no-delta` (rescue USB:
-   Command prompt) and compare the time.
+3. Boot the rescue USB, **Restore image to disk...** with that image onto that disk. The
+   confirmation shows "Delta: the disk already has this partition layout..." and the box
+   **Write only what differs** is ticked. The result says how much was compared and how
+   little was written. Note the time.
+4. Restore again, this time untick **Write only what differs**, and compare the time.
+   Expected: delta is faster on a slow (USB hard) disk; on a fast SSD about the same.
 
 ## G. Still pending from before
 

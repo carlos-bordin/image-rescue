@@ -524,7 +524,7 @@ fn stream_to_target(
     readback: bool,
     delta: bool,
     ui: &dyn JobUi,
-) -> JobResult<(u64, u64, ReadBack, Option<(u64, u64)>)> {
+) -> JobResult<(u64, u64, ReadBack, Option<DeltaStats>)> {
     let total: u64 = extents.iter().filter(|e| e.kind != ExtentKind::Unallocated || zero_unallocated).map(|e| e.len).sum();
     let mut dev = DiskTarget::open(check).map_err(s)?;
     if readback {
@@ -1073,22 +1073,34 @@ pub struct RestoreOutcome {
     pub readback: Option<u64>,
     /// Rescue environment: reasons the restored Windows may not start on this PC.
     pub boot: Vec<String>,
-    /// Delta write: (bytes compared, bytes actually written); None = every block written.
-    pub delta: Option<(u64, u64)>,
+    /// Delta write outcome; None = every block written.
+    pub delta: Option<DeltaStats>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DeltaStats {
+    pub compared: u64,
+    pub written: u64,
+    /// Comparing stopped early: most of the disk differed.
+    pub stopped: bool,
 }
 
 /// Result line for a delta write.
-pub fn delta_result(d: (u64, u64)) -> String {
-    format!(
+pub fn delta_result(d: DeltaStats) -> String {
+    let mut t = format!(
         "delta: {} compared, {} differed and was written, {} already identical on the disk",
-        fmt_bytes(d.0),
-        fmt_bytes(d.1),
-        fmt_bytes(d.0.saturating_sub(d.1))
-    )
+        fmt_bytes(d.compared),
+        fmt_bytes(d.written),
+        fmt_bytes(d.compared.saturating_sub(d.written))
+    );
+    if d.stopped {
+        t.push_str("; then delta switched itself off (most of the disk differed) and the rest was written plainly");
+    }
+    t
 }
 
-fn delta_stats<D: imgcore::SectorDevice>(d: &DeltaDevice<D>) -> Option<(u64, u64)> {
-    d.enabled().then_some((d.compared, d.written))
+fn delta_stats<D: imgcore::SectorDevice>(d: &DeltaDevice<D>) -> Option<DeltaStats> {
+    d.enabled().then_some(DeltaStats { compared: d.compared, written: d.written, stopped: d.stopped })
 }
 
 /// Restores a confirmed `prep`. Re-checks and re-plans right before writing and refuses if
@@ -1123,7 +1135,7 @@ fn restore_impl(prep: &RestorePrep, verify_first: bool, zero_unallocated: bool, 
     let t0 = std::time::Instant::now();
     ui.message(&format!("writing to disk {n}..."));
     let ropts = RestoreOptions { zero_unallocated, target_is_zeroed };
-    let r = (|| -> JobResult<(imgcore::RestoreReport, ReadBack, Option<(u64, u64)>)> {
+    let r = (|| -> JobResult<(imgcore::RestoreReport, ReadBack, Option<DeltaStats>)> {
         let mut dev = DiskTarget::open(&fresh.check).map_err(s)?;
         if readback {
             dev.defer_layout_update();

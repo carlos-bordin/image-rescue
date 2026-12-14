@@ -411,3 +411,34 @@ fn delta_random_partial_writes_match_plain() {
         delta_run(old, &new, if seed % 2 == 0 { 512 } else { 4096 }, None, seed);
     }
 }
+
+#[test]
+fn delta_stops_when_most_differs() {
+    let old = Rng(9).bytes(4 << 20);
+    let new = Rng(10).bytes(4 << 20);
+    let dev = DeltaTestDev { inner: StrictDev::new(old, 512), written: Vec::new(), bad: None };
+    let mut sink = AlignedSink::new(DeltaDevice::new(dev, true).give_up_after(1 << 20), 256 << 10);
+    sink.write_at(0, &new).unwrap();
+    sink.finish().unwrap();
+    let d = sink.into_device();
+    assert!(d.stopped);
+    assert!(d.compared >= 1 << 20 && d.compared < 2 << 20, "compared {}", d.compared);
+    assert!(d.inner().inner.data == new);
+}
+
+#[test]
+fn delta_keeps_going_when_little_differs() {
+    let old = Rng(11).bytes(4 << 20);
+    let mut new = old.clone();
+    for b in &mut new[..300 << 10] {
+        *b ^= 1;
+    }
+    let dev = DeltaTestDev { inner: StrictDev::new(old, 512), written: Vec::new(), bad: None };
+    let mut sink = AlignedSink::new(DeltaDevice::new(dev, true).give_up_after(1 << 20), 256 << 10);
+    sink.write_at(0, &new).unwrap();
+    sink.finish().unwrap();
+    let d = sink.into_device();
+    assert!(!d.stopped);
+    assert_eq!(d.compared, 4 << 20);
+    assert!(d.inner().inner.data == new);
+}

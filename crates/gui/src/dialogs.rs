@@ -172,6 +172,13 @@ impl Prep {
             Prep::Clone(p) => p.summary(),
         }
     }
+    fn delta_mut(&mut self) -> &mut bool {
+        match self {
+            Prep::Restore(p) => &mut p.delta,
+            Prep::MrRestore(p) => &mut p.delta,
+            Prep::Clone(p) => &mut p.delta,
+        }
+    }
     fn target_bus(&self) -> u32 {
         match self {
             Prep::Restore(p) => p.check.disk.bus_type,
@@ -197,6 +204,8 @@ struct ConfirmRestore {
     verify: HWND,
     /// Read the disk back and compare after writing.
     readback: HWND,
+    /// Delta write (read the disk first, write only what differs).
+    delta: HWND,
     /// Physical target (rescue environment only): the disk number must be typed to enable OK.
     need_typed: bool,
     typed_label: HWND,
@@ -235,6 +244,7 @@ impl ConfirmRestore {
             set_text(self.typed_label, "");
             set_text(self.ok, "Clone");
             enable(self.ok, false);
+            enable(self.delta, false);
             set_text(self.warn, "");
             return;
         }
@@ -247,8 +257,11 @@ impl ConfirmRestore {
             Src::Disk(s) => wincore::jobs::prepare_clone(*s, self.disk, grow, pe).map(Prep::Clone),
         };
         let (text, ok) = match r {
-            Ok(p) => {
+            Ok(mut p) => {
                 let ok = !p.refused();
+                let d = *p.delta_mut();
+                send(self.delta, BM_SETCHECK, d as usize, 0);
+                enable(self.delta, ok);
                 self.need_typed = p.target_bus() != wincore::target::BUS_FILE_BACKED_VIRTUAL;
                 let t = p.summary().join("\r\n");
                 self.prep = Some(p);
@@ -256,6 +269,7 @@ impl ConfirmRestore {
             }
             Err(e) => {
                 self.prep = None;
+                enable(self.delta, false);
                 (format!("Cannot write to disk {}:\r\n{e}", self.disk), false)
             }
         };
@@ -318,6 +332,7 @@ impl Dialog for ConfirmRestore {
             checkbox(h, "Check the whole image before writing (recommended)", 0, true)
         };
         self.readback = checkbox(h, "Read the disk back afterwards and compare (recommended)", 0, true);
+        self.delta = checkbox(h, "Write only what differs (reads the disk first)", ID_DELTA, false);
         self.typed_label = label(h, "");
         self.typed = edit(h, "", ID_TYPED, false);
         self.warn = label(h, "");
@@ -344,6 +359,7 @@ impl Dialog for ConfirmRestore {
         place(self.typed_label, w / 2, sum_bottom + px(62.0), w / 2 - m - px(90.0), px(22.0));
         place(self.typed, w - m - px(80.0), sum_bottom + px(58.0), px(80.0), px(24.0));
         place(self.readback, m, sum_bottom + px(86.0), (w - 2 * m) / 2, px(22.0));
+        place(self.delta, w / 2, sum_bottom + px(86.0), w / 2 - m, px(22.0));
         place(self.warn, m, sum_bottom + px(114.0), w - 2 * m, px(22.0));
         place(self.cancel, w - m - px(100.0), bottom, px(100.0), px(30.0));
         place(self.ok, w - m - px(100.0) - px(8.0) - px(260.0), bottom, px(260.0), px(30.0));
@@ -353,6 +369,13 @@ impl Dialog for ConfirmRestore {
         match id {
             ID_TYPED if code == EN_CHANGE => {
                 enable(self.ok, self.prep.as_ref().is_some_and(|p| !p.refused()) && self.typed_ok());
+                false
+            }
+            ID_DELTA if code == BN_CLICKED => {
+                if let Some(p) = &mut self.prep {
+                    *p.delta_mut() = checked(self.delta);
+                    set_text(self.summary, &p.summary().join("\r\n"));
+                }
                 false
             }
             ID_GROW if code == CBN_SELCHANGE => {
@@ -405,6 +428,7 @@ fn run_confirm(owner: HWND, title: &str, src: Src, disk: u32, targets: Vec<(u32,
         grow: n,
         verify: n,
         readback: n,
+        delta: n,
         need_typed: false,
         typed_label: n,
         typed: n,
@@ -1137,6 +1161,7 @@ const ID_DATA: i32 = 307;
 const ID_SOURCE: i32 = 308;
 const ID_BOOTEX: i32 = 309;
 const ID_PCDRV: i32 = 313;
+const ID_DELTA: i32 = 314;
 const ID_USB_DRIVERS: i32 = 310;
 
 struct UsbWriter {

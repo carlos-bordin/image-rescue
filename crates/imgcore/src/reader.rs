@@ -340,6 +340,11 @@ impl Image {
     }
 
     /// Restores the image into `sink`, reading the file sequentially exactly once.
+    ///
+    /// Pipelined: a reader thread reads PACK records in file order, worker threads decompress
+    /// them and check every chunk's BLAKE3, and this thread writes the packs to `sink` in file
+    /// order. Image reads, decompression and target writes overlap; at most a few packs are in
+    /// memory at a time. The sink never leaves the caller's thread.
     pub fn restore(
         &self,
         sink: &mut dyn BlockSink,
@@ -351,6 +356,7 @@ impl Image {
         let refs = self.stream_refs()?;
         let index = self.index()?;
         let placements = build_placements(&diskmap, &refs, &index.chunk_lens, self.footer.used_bytes)?;
+        drop(refs);
         let mut report = RestoreReport::default();
 
         for e in &diskmap {
@@ -367,51 +373,111 @@ impl Image {
             }
         }
 
+        let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 4);
+        let gate = Gate::new(workers + 2);
         let reader = uncached::open_reader(&self.path, false)?;
-        let mut rr = RecordReader::new(reader);
-        rr.read_header_block()?;
+        let total = self.footer.used_bytes;
         let mut cursor = 0usize;
         let mut next_chunk = 0u64;
-        let total = self.footer.used_bytes;
-        while let Some(rec) = rr.next_record()? {
-            match rec.kind {
-                KIND_META | KIND_CHECKPOINT => continue,
-                KIND_PACK => {}
-                _ => break,
+
+        std::thread::scope(|sc| -> Result<()> {
+            let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<(u64, Vec<u8>)>(workers);
+            let job_rx = std::sync::Arc::new(std::sync::Mutex::new(job_rx));
+            let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<(u64, Result<Decoded>)>(workers * 2);
+            // Reader: PACK payloads in file order, numbered; stops at the first trailing record.
+            {
+                let done_tx = done_tx.clone();
+                let gate = &gate;
+                sc.spawn(move || {
+                    let mut rr = RecordReader::new(reader);
+                    if let Err(e) = rr.read_header_block() {
+                        let _ = done_tx.send((0, Err(e)));
+                        return;
+                    }
+                    let mut seq = 0u64;
+                    loop {
+                        let rec = match rr.next_record() {
+                            Ok(Some(r)) => r,
+                            Ok(None) => return,
+                            Err(e) => {
+                                if gate.acquire() {
+                                    let _ = done_tx.send((seq, Err(e)));
+                                }
+                                return;
+                            }
+                        };
+                        match rec.kind {
+                            KIND_META | KIND_CHECKPOINT => continue,
+                            KIND_PACK => {}
+                            _ => return,
+                        }
+                        if !gate.acquire() || job_tx.send((seq, rec.payload)).is_err() {
+                            return;
+                        }
+                        seq += 1;
+                    }
+                });
             }
-            let pv = decode_pack(&rec.payload)?;
-            if pv.head.first_chunk_id != next_chunk {
-                return Err(Error::Corrupt("chunk ids are not consecutive".into()));
+            for _ in 0..workers {
+                let rx = job_rx.clone();
+                let tx = done_tx.clone();
+                sc.spawn(move || loop {
+                    let job = rx.lock().unwrap().recv();
+                    let Ok((seq, payload)) = job else { return };
+                    if tx.send((seq, decode_checked(&payload))).is_err() {
+                        return;
+                    }
+                });
             }
-            let data = codec::decompress(pv.head.codec, pv.compressed, pv.head.uncompressed_len as usize)?;
-            let mut writes: Vec<(u64, usize, usize)> = Vec::new(); // (disk_offset, from, to) in `data`
-            let mut at = 0usize;
-            for (i, (hash, len)) in pv.table.iter().enumerate() {
-                let id = pv.head.first_chunk_id + i as u64;
-                let end = at + *len as usize;
-                if blake3::hash(&data[at..end]).as_bytes() != hash {
-                    return Err(Error::Corrupt(format!("chunk {id} has the wrong BLAKE3")));
+            drop(done_tx);
+            let r = (|| -> Result<()> {
+                let mut pending: std::collections::BTreeMap<u64, Result<Decoded>> = std::collections::BTreeMap::new();
+                let mut next_seq = 0u64;
+                while let Ok((seq, d)) = done_rx.recv() {
+                    pending.insert(seq, d);
+                    while let Some(d) = pending.remove(&next_seq) {
+                        let d = d?;
+                        if d.first_chunk_id != next_chunk {
+                            return Err(Error::Corrupt("chunk ids are not consecutive".into()));
+                        }
+                        let mut writes: Vec<(u64, usize, usize)> = Vec::new(); // (disk_offset, from, to) in `data`
+                        let mut at = 0usize;
+                        for (i, len) in d.lens.iter().enumerate() {
+                            let id = d.first_chunk_id + i as u64;
+                            while cursor < placements.len() && placements[cursor].chunk_id == id {
+                                let p = &placements[cursor];
+                                let from = at + p.inner as usize;
+                                writes.push((p.disk_offset, from, from + p.len as usize));
+                                cursor += 1;
+                            }
+                            if cursor < placements.len() && placements[cursor].chunk_id < id {
+                                return Err(Error::Corrupt("stream references a chunk out of order".into()));
+                            }
+                            at += *len as usize;
+                        }
+                        next_chunk += d.lens.len() as u64;
+                        // Disk order within the pack keeps target seeks short.
+                        writes.sort_by_key(|w| w.0);
+                        for (off, from, to) in writes {
+                            sink.write_at(off, &d.data[from..to])?;
+                            report.data_bytes += (to - from) as u64;
+                        }
+                        progress(report.data_bytes, total);
+                        next_seq += 1;
+                        gate.release();
+                    }
                 }
-                while cursor < placements.len() && placements[cursor].chunk_id == id {
-                    let p = &placements[cursor];
-                    let from = at + p.inner as usize;
-                    writes.push((p.disk_offset, from, from + p.len as usize));
-                    cursor += 1;
+                if !pending.is_empty() {
+                    return Err(Error::Corrupt("a pack went missing while restoring".into()));
                 }
-                if cursor < placements.len() && placements[cursor].chunk_id < id {
-                    return Err(Error::Corrupt("stream references a chunk out of order".into()));
-                }
-                at = end;
-            }
-            next_chunk += pv.head.chunk_count as u64;
-            // Disk order within the pack keeps target seeks short.
-            writes.sort_by_key(|w| w.0);
-            for (off, from, to) in writes {
-                sink.write_at(off, &data[from..to])?;
-                report.data_bytes += (to - from) as u64;
-            }
-            progress(report.data_bytes, total);
-        }
+                Ok(())
+            })();
+            // Unblocks the reader (and through it the workers) when this side stopped early.
+            gate.close();
+            drop(done_rx);
+            r
+        })?;
+
         if cursor != placements.len() || next_chunk != self.footer.unique_chunks {
             return Err(Error::Corrupt("the image ended before all chunks were restored".into()));
         }
@@ -421,6 +487,66 @@ impl Image {
         sink.finish()?;
         progress(total, total);
         Ok(report)
+    }
+}
+
+/// A pack decompressed and checked by a restore worker.
+struct Decoded {
+    first_chunk_id: u64,
+    lens: Vec<u32>,
+    data: Vec<u8>,
+}
+
+/// Decompresses one PACK payload and checks the BLAKE3 of every chunk.
+fn decode_checked(payload: &[u8]) -> Result<Decoded> {
+    let pv = decode_pack(payload)?;
+    let data = codec::decompress(pv.head.codec, pv.compressed, pv.head.uncompressed_len as usize)?;
+    let mut at = 0usize;
+    let mut lens = Vec::with_capacity(pv.table.len());
+    for (i, (hash, len)) in pv.table.iter().enumerate() {
+        let end = at
+            .checked_add(*len as usize)
+            .filter(|&e| e <= data.len())
+            .ok_or_else(|| Error::Corrupt("pack chunk table is longer than its data".into()))?;
+        if blake3::hash(&data[at..end]).as_bytes() != hash {
+            return Err(Error::Corrupt(format!("chunk {} has the wrong BLAKE3", pv.head.first_chunk_id + i as u64)));
+        }
+        lens.push(*len);
+        at = end;
+    }
+    Ok(Decoded { first_chunk_id: pv.head.first_chunk_id, lens, data })
+}
+
+/// Counting gate bounding the packs between the reader and the writer (memory). `close`
+/// wakes and refuses every waiter (the writer stopped).
+struct Gate {
+    state: std::sync::Mutex<(usize, bool)>,
+    cv: std::sync::Condvar,
+}
+
+impl Gate {
+    fn new(n: usize) -> Gate {
+        Gate { state: std::sync::Mutex::new((n, false)), cv: std::sync::Condvar::new() }
+    }
+    /// Takes a slot; false once closed.
+    fn acquire(&self) -> bool {
+        let mut g = self.state.lock().unwrap();
+        while g.0 == 0 && !g.1 {
+            g = self.cv.wait(g).unwrap();
+        }
+        if g.1 {
+            return false;
+        }
+        g.0 -= 1;
+        true
+    }
+    fn release(&self) {
+        self.state.lock().unwrap().0 += 1;
+        self.cv.notify_one();
+    }
+    fn close(&self) {
+        self.state.lock().unwrap().1 = true;
+        self.cv.notify_all();
     }
 }
 

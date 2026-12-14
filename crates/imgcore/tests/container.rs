@@ -445,3 +445,42 @@ fn cancel_flag_stops_create_image() {
     assert!(e.to_string().contains("cancelled"), "{e}");
     assert!(Image::open(&img).is_err(), "a cancelled image must not look finished");
 }
+
+/// Restore is pipelined (reader thread, decode workers, ordered writes): a damaged pack in the
+/// middle and a sink failing part way must both end in an error, never a hang.
+#[test]
+fn pipelined_restore_stops_cleanly_on_damage_and_on_sink_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("p.cimg");
+    let mut r = Rng(4242);
+    let disk = r.bytes(12 * MIB);
+    let mut o = small_opts();
+    o.pack_bytes = 256 * 1024;
+    let s = make(&disk, vec![ext(0, disk.len(), ExtentKind::Data)], &img, &o);
+    assert!(s.packs >= 30, "want many packs, got {}", s.packs);
+
+    // Sink that fails after a few writes.
+    struct Failing(usize);
+    impl BlockSink for Failing {
+        fn write_at(&mut self, _: u64, _: &[u8]) -> std::io::Result<()> {
+            if self.0 == 0 {
+                return Err(std::io::Error::other("disk unplugged"));
+            }
+            self.0 -= 1;
+            Ok(())
+        }
+    }
+    let image = Image::open(&img).unwrap();
+    let e = image.restore(&mut Failing(20), &RestoreOptions::default(), &mut |_, _| {});
+    assert!(matches!(e, Err(Error::Io(_))), "got {e:?}");
+
+    // Same image, then a byte flipped in the middle of the pack area.
+    let out = restore_into(&img, disk.len(), 0, false);
+    assert_eq!(out, disk);
+    let len = fs::metadata(&img).unwrap().len();
+    flip_byte(&img, len / 2);
+    let image = Image::open(&img).unwrap();
+    let mut sink = FileSink::open_existing(&dir.path().join("target.bin")).unwrap();
+    let e = image.restore(&mut sink, &RestoreOptions::default(), &mut |_, _| {});
+    assert!(e.is_err(), "a damaged pack must fail the restore");
+}

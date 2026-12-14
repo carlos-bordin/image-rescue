@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
-pub fn open_reader(path: &Path, uncached: bool) -> io::Result<Box<dyn Read>> {
+pub fn open_reader(path: &Path, uncached: bool) -> io::Result<Box<dyn Read + Send>> {
     #[cfg(windows)]
     if uncached {
         return Ok(Box::new(windows_impl::UncachedReader::open(path)?));

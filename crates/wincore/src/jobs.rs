@@ -802,7 +802,7 @@ pub fn prepare_mrimg_restore(path: &Path, disk: u32, grow: Option<u32>, allow_ph
             "this disk is smaller than the Macrium image's disk: convert it first with \"Import Macrium image...\", then restore the .cimg (that restore can shrink a partition to fit)".into(),
         );
     }
-    let delta = delta_default(&check.disk, plan.as_ref());
+    let (delta, compat) = resume_check(path, &check.disk, delta_default(&check.disk, plan.as_ref()), compat);
     Ok(MrRestorePrep { path: path.to_path_buf(), image: img, check, plan, grow, allow_physical, compat, delta })
 }
 
@@ -858,6 +858,7 @@ pub fn restore_mrimg(prep: &MrRestorePrep, verify_first: bool, zero_unallocated:
     ));
     let extents = fresh.image.extents();
     let mut source = CancelSource { inner: fresh.image.source().map_err(s)?, cancel: ui.cancel_flag() };
+    log.started(d);
     ui.message(&format!("writing to disk {n}..."));
     let t0 = std::time::Instant::now();
     let (data, zeros, rb, delta) = match stream_to_target(&fresh.check, a, &extents, &mut source, zero_unallocated, readback, prep.delta, ui) {
@@ -878,6 +879,7 @@ pub fn restore_mrimg(prep: &MrRestorePrep, verify_first: bool, zero_unallocated:
     if let Some(c) = compared {
         log.line(&format!("read-back OK: {c} bytes identical"));
     }
+    log.finished(d);
     let mut grow_line = None;
     if let Some(g) = prep.grow {
         ui.progress(Stage::Grow, 0, 1);
@@ -1225,7 +1227,7 @@ pub fn prepare_restore(image: &Path, disk: u32, grow: Option<u32>, allow_physica
     )
     .map_err(|e| format!("cannot check disk {disk}: {e}"))?;
     let compat = boot_compat(img.header.sector_size as u64, img.header.disk_size, &mut |o, l| img.read_disk_range(o, l));
-    let delta = delta_default(&check.disk, plan.as_ref());
+    let (delta, compat) = resume_check(image, &check.disk, delta_default(&check.disk, plan.as_ref()), compat);
     Ok(RestorePrep { image_path: image.to_path_buf(), image: img, check, plan, grow, allow_physical, compat, delta })
 }
 
@@ -1329,6 +1331,7 @@ fn restore_impl(prep: &RestorePrep, verify_first: bool, zero_unallocated: bool, 
         prep.image_path.display(), n, d.vendor, d.model, d.serial, d.size, d.bus_name(), prep.grow, verify_first, zero_unallocated, readback
     ));
     let t0 = std::time::Instant::now();
+    log.started(d);
     ui.message(&format!("writing to disk {n}..."));
     let ropts = RestoreOptions { zero_unallocated, target_is_zeroed };
     let r = (|| -> JobResult<(imgcore::RestoreReport, ReadBack, Option<DeltaStats>)> {
@@ -1377,6 +1380,7 @@ fn restore_impl(prep: &RestorePrep, verify_first: bool, zero_unallocated: bool, 
     if let Some(c) = compared {
         log.line(&format!("read-back OK: {c} bytes identical"));
     }
+    log.finished(d);
     let mut grow_line = None;
     if let Some(g) = prep.grow {
         ui.progress(Stage::Grow, 0, 1);
@@ -1404,11 +1408,63 @@ impl Log {
         let p = PathBuf::from(format!("{}.{what}.log", image.display()));
         Log(std::fs::OpenOptions::new().create(true).append(true).open(p).ok(), unix_now())
     }
+    /// Marks that writing to `d` begins; a restore that never reaches `finished` (power
+    /// loss, crash, cancel, error, read-back mismatch) is found by `unfinished_restore`.
+    fn started(&mut self, d: &DiskInfo) {
+        self.line(&format!("{RESUME_STARTED}{}", target_key(d)));
+    }
+    fn finished(&mut self, d: &DiskInfo) {
+        self.line(&format!("{RESUME_FINISHED}{}", target_key(d)));
+    }
     fn line(&mut self, text: &str) {
         use std::io::Write;
         if let Some(f) = &mut self.0 {
             let _ = writeln!(f, "[{}] {text}", self.1);
         }
+    }
+}
+
+const RESUME_STARTED: &str = "STARTED writing to ";
+const RESUME_FINISHED: &str = "FINISHED writing to ";
+
+/// A disk as the restore log names it: stays the same when disk numbers change after a reboot.
+fn target_key(d: &DiskInfo) -> String {
+    format!("{} {} serial '{}' {} B", d.vendor.trim(), d.model.trim(), d.serial.trim(), d.size)
+}
+
+/// The restore log next to `image` says the last restore of it onto this disk started and
+/// never finished: returns when it started (unix seconds).
+pub fn unfinished_restore(image: &Path, d: &DiskInfo) -> Option<u64> {
+    let text = std::fs::read_to_string(format!("{}.restore.log", image.display())).ok()?;
+    unfinished_in(&text, &target_key(d))
+}
+
+fn unfinished_in(log: &str, key: &str) -> Option<u64> {
+    let mut open = None;
+    for l in log.lines() {
+        let Some((t, rest)) = l.strip_prefix('[').and_then(|l| l.split_once("] ")) else { continue };
+        if rest.strip_prefix(RESUME_STARTED) == Some(key) {
+            open = t.parse().ok();
+        } else if rest.strip_prefix(RESUME_FINISHED) == Some(key) {
+            open = None;
+        }
+    }
+    open
+}
+
+/// Resume: after an unfinished restore of the same image onto the same disk, delta write is
+/// switched on, so running the restore again writes only what is still missing or different
+/// (an interrupted restore is finished in about the time it takes to read the disk).
+fn resume_check(image: &Path, d: &DiskInfo, delta: bool, mut lines: Vec<String>) -> (bool, Vec<String>) {
+    match unfinished_restore(image, d) {
+        Some(t) => {
+            lines.push(format!(
+                "Resume: the restore of this image onto this disk started {} did not finish. Delta write is on, so only what is still missing or different is written.",
+                crate::images::fmt_time(t)
+            ));
+            (true, lines)
+        }
+        None => (delta, lines),
     }
 }
 
@@ -1432,4 +1488,24 @@ pub fn fmt_bytes(n: u64) -> String {
 pub fn fmt_dur(secs: f64) -> String {
     let s = secs as u64;
     format!("{:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+
+    #[test]
+    fn unfinished_restore_is_found_per_disk() {
+        let a = "Msft Virtual Disk serial '' 3221225472 B";
+        let b = "ACME SSD serial 'X1' 500107862016 B";
+        let log = format!(
+            "[100] restore ...\n[100] {RESUME_STARTED}{a}\n[100] OK: restored\n[100] {RESUME_FINISHED}{a}\n\
+             [200] {RESUME_STARTED}{b}\n[300] restore ...\n[300] {RESUME_STARTED}{a}\n[300] FAILED: cancelled\n"
+        );
+        assert_eq!(unfinished_in(&log, a), Some(300));
+        assert_eq!(unfinished_in(&log, b), Some(200));
+        let done = format!("{log}[400] {RESUME_STARTED}{a}\n[400] {RESUME_FINISHED}{a}\n");
+        assert_eq!(unfinished_in(&done, a), None);
+        assert_eq!(unfinished_in("", a), None);
+    }
 }

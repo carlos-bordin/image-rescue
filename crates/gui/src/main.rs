@@ -41,6 +41,7 @@ const ID_REPAIR: i32 = 114;
 const ID_USB: i32 = 115;
 const ID_HW: i32 = 116;
 const ID_NET: i32 = 117;
+const ID_SAVEDRV: i32 = 118;
 
 const WM_JOB_PROGRESS: u32 = WM_APP + 1;
 const WM_JOB_MESSAGE: u32 = WM_APP + 2;
@@ -59,6 +60,7 @@ enum JobKind {
     Clone,
     Repair,
     Usb,
+    SaveDrivers,
 }
 
 struct DiskRow {
@@ -77,6 +79,7 @@ struct Ctl {
     hw: HWND,
     usb: HWND,
     net: HWND,
+    savedrv: HWND,
     verify: HWND,
     restore: HWND,
     apply: HWND,
@@ -222,6 +225,7 @@ fn on_progress(stage: Stage, done: u64, total: u64) {
 }
 
 fn on_done(kind: JobKind, r: Result<String, String>) {
+    let offer = HW_OFFER.lock().unwrap().take();
     let (hwnd, close) = with_app(|a| {
         let close = a.job.as_ref().map(|j| j.close_after).unwrap_or(false);
         a.job = None;
@@ -250,10 +254,67 @@ fn on_done(kind: JobKind, r: Result<String, String>) {
     if kind == JobKind::Drivers {
         return; // the log has the details
     }
-    match r {
-        Ok(s) => info(hwnd, &s),
-        Err(e) => error(hwnd, &e),
+    match (r, offer) {
+        (Ok(s), Some(n)) if matches!(kind, JobKind::Restore | JobKind::Clone) => {
+            let q = format!(
+                "{s}\n\nOpen \"New hardware\" for disk {n} now? It makes that Windows start on this PC's storage controllers \
+                 and adds the drivers from the rescue stick's drivers folder (including those saved from the disk before it was overwritten)."
+            );
+            if confirm(hwnd, &q) {
+                open_hw(hwnd, n);
+            }
+        }
+        (Ok(s), _) => info(hwnd, &s),
+        (Err(e), _) => error(hwnd, &e),
     }
+}
+
+/// Restore / clone ended with boot warnings for disk n: offer "New hardware" (set on the worker thread).
+static HW_OFFER: Mutex<Option<u32>> = Mutex::new(None);
+
+fn act_savedrv(hwnd: HWND) {
+    let disk = if wincore::pe::is_winpe() {
+        let Some(d) = selected_disk() else { return };
+        Some(d.number)
+    } else {
+        None
+    };
+    let Some(stick) = wincore::savedrivers::stick_roots().into_iter().next() else {
+        error(hwnd, &format!("No rescue stick found (a drive with {} in its root). Plug in the rescue stick, then try again.", wincore::pe::MEDIA_MARKER));
+        return;
+    };
+    let msg = match disk {
+        Some(n) => format!(
+            "Save the drivers that the Windows on disk {n} has for this PC's storage and network controllers to the rescue stick ({}drivers\\saved)?\n\n\
+             Disk {n} is only read. The rescue environment loads these drivers when it starts, and \"New hardware\" adds them to a restored Windows.",
+            stick.display()
+        ),
+        None => format!(
+            "Save this PC's storage and network drivers to the rescue stick ({}drivers\\saved\\{})?\n\n\
+             Windows' own drivers are not copied (the rescue environment has them). With these on the stick the rescue environment sees this PC's \
+             disks and network, and \"New hardware\" can add them to a restored Windows.",
+            stick.display(),
+            std::env::var("COMPUTERNAME").unwrap_or_default()
+        ),
+    };
+    if !confirm(hwnd, &msg) {
+        return;
+    }
+    start_job(
+        JobKind::SaveDrivers,
+        "Save drivers to the rescue stick",
+        Box::new(move |ui| {
+            let reports = match disk {
+                Some(n) => wincore::savedrivers::save_from_disk(n, None)?,
+                None => vec![wincore::savedrivers::save_this_pc(None)?],
+            };
+            let lines: Vec<String> = reports.iter().flat_map(|r| r.lines()).collect();
+            for l in &lines {
+                ui.message(l);
+            }
+            Ok(lines.join("\n"))
+        }),
+    );
 }
 
 // ---------------------------------------------------------------- disks
@@ -330,6 +391,8 @@ fn update_buttons() {
         enable(a.c.tool, !busy);
         enable(a.c.usb, !busy);
         enable(a.c.net, !busy);
+        // Rescue environment: from the Windows on the chosen disk; otherwise this PC.
+        enable(a.c.savedrv, !busy && (!wincore::pe::is_winpe() || sel.is_some()));
         enable(a.c.preset, !busy);
         enable(a.c.cancel, busy);
     });
@@ -428,11 +491,15 @@ fn act_repair(_hwnd: HWND) {
 
 fn act_hw(hwnd: HWND) {
     let Some(d) = selected_disk() else { return };
-    let Some(prep) = dialogs::new_hardware(hwnd, d.number) else {
+    open_hw(hwnd, d.number);
+}
+
+/// "New hardware" for disk `n`.
+fn open_hw(hwnd: HWND, n: u32) {
+    let Some(prep) = dialogs::new_hardware(hwnd, n) else {
         log_line("prepare for new hardware cancelled; nothing was written");
         return;
     };
-    let n = d.number;
     start_job(JobKind::Repair, &format!("Prepare Windows on disk {n} for this PC"), Box::new(move |ui| wincore::redeploy::prepare_for_hardware(&prep, ui)));
 }
 
@@ -466,6 +533,9 @@ fn act_clone(hwnd: HWND) {
         &format!("Clone disk {s} to disk {n}"),
         Box::new(move |ui| {
             let r = wincore::jobs::clone_disk(&prep, snapshot, false, readback, ui)?;
+            if !r.boot.is_empty() {
+                *HW_OFFER.lock().unwrap() = Some(n);
+            }
             let mut m = format!(
                 "Clone finished: {} copied from disk {s} to disk {n} in {}.",
                 fmt_bytes(r.data_bytes + r.zero_bytes),
@@ -597,6 +667,9 @@ fn act_restore(hwnd: HWND) {
             &format!("Restore Macrium image {} to disk {n}", img.display()),
             Box::new(move |ui| {
                 let r = wincore::jobs::restore_mrimg(&prep, verify_first, false, readback, ui)?;
+                if !r.boot.is_empty() {
+                    *HW_OFFER.lock().unwrap() = Some(n);
+                }
                 let mut s = format!("Restore finished: {} restored to disk {n} in {}.", fmt_bytes(r.data_bytes + r.zero_bytes), fmt_dur(r.seconds));
                 s.push_str(&readback_line(&r));
                 if let Some(g) = r.grow {
@@ -619,6 +692,9 @@ fn act_restore(hwnd: HWND) {
             &format!("Restore {} to disk {n} (shrunk)", img.display()),
             Box::new(move |ui| {
                 let (r, msg) = wincore::shrink::restore_shrink(&prep, readback, ui)?;
+                if !r.boot.is_empty() {
+                    *HW_OFFER.lock().unwrap() = Some(n);
+                }
                 let mut s = format!("Restore finished: {} restored to disk {n} in {}.\n{msg}.", fmt_bytes(r.data_bytes + r.zero_bytes), fmt_dur(r.seconds));
                 if let Some(g) = &r.grow {
                     s.push_str(&format!("\nGrow: {g}"));
@@ -639,6 +715,9 @@ fn act_restore(hwnd: HWND) {
         &format!("Restore {} to disk {n}", img.display()),
         Box::new(move |ui| {
             let r = wincore::jobs::restore_to_disk(&prep, verify_first, false, readback, ui)?;
+            if !r.boot.is_empty() {
+                *HW_OFFER.lock().unwrap() = Some(n);
+            }
             let mut s = format!(
                 "Restore finished: {} restored to disk {n} in {}.",
                 fmt_bytes(r.data_bytes + r.zero_bytes),
@@ -802,7 +881,7 @@ fn layout(a: &App) {
             w - m - cw - px(98.0),
         ),
         (
-            vec![(a.c.verify, 110.0), (a.c.browse, 120.0), (a.c.import, 170.0), (a.c.newvhd, 150.0), (a.c.detach, 160.0), (a.c.tool, 140.0), (a.c.usb, 150.0), (a.c.net, 130.0)],
+            vec![(a.c.verify, 110.0), (a.c.browse, 120.0), (a.c.import, 170.0), (a.c.newvhd, 150.0), (a.c.detach, 160.0), (a.c.tool, 140.0), (a.c.usb, 150.0), (a.c.net, 130.0), (a.c.savedrv, 150.0)],
             w - m,
         ),
     ] {
@@ -848,6 +927,7 @@ fn create_controls(hwnd: HWND) {
         detach: button(hwnd, "Detach test virtual disk...", ID_DETACH),
         usb: button(hwnd, "Create rescue USB...", ID_USB),
         net: button(hwnd, "Network folder...", ID_NET),
+        savedrv: button(hwnd, "Save drivers to stick", ID_SAVEDRV),
         tool: button(hwnd, if wincore::pe::is_winpe() { "Command prompt" } else { "Create rescue ISO..." }, ID_TOOL),
         preset_label: label(hwnd, "Compression:"),
         preset: combo(hwnd, ID_PRESET),
@@ -923,6 +1003,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 ID_HW => act_hw(hwnd),
                 ID_USB => act_usb(hwnd),
         ID_NET => dialogs::network_folder(hwnd),
+                ID_SAVEDRV => act_savedrv(hwnd),
                 ID_VERIFY => act_verify(hwnd),
                 ID_RESTORE => act_restore(hwnd),
                 ID_NEWVHD => act_newvhd(hwnd),

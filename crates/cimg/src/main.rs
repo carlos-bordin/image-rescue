@@ -30,6 +30,8 @@ USAGE:
   cimg boot-repair <disk#> [--yes] [--allow-physical]   (rebuild the boot files: UEFI on GPT disks, legacy BIOS on MBR disks; dry run without --yes)
   cimg prepare-hw <disk#> [--drivers <folder>] [--yes] [--allow-physical]   (restored Windows onto other hardware: add drivers, storage drivers start at boot; dry run without --yes)
   cimg controllers   (this PC's firmware mode, storage controllers, driver packages for rescue media)
+  cimg save-drivers [--from-disk <disk#>] [--to <folder>]   (save this PC's storage/network driver packages, from the running
+                     Windows or read-only from the Windows on a disk, to the rescue stick's drivers\\saved\\<computer> or a folder)
   cimg boot-check <disk#> [--allow-physical]   (read-only: would the Windows on that disk start on this PC's storage controllers?)
   cimg net-map <\\\\server\\share> [--user U] [--password P] [--letter Z]   (network folder as a drive letter, for images on a NAS)
   cimg net-list | cimg net-unmap <Z:>
@@ -661,6 +663,19 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             for l in v {
                 println!("warning: {l}");
+            }
+            Ok(())
+        }
+        "save-drivers" => {
+            let to = opt(rest, "--to").map(PathBuf::from);
+            let reports = match opt(rest, "--from-disk") {
+                Some(n) => wincore::savedrivers::save_from_disk(n.parse().map_err(|_| "disk number expected")?, to.as_deref())?,
+                None => vec![wincore::savedrivers::save_this_pc(to.as_deref())?],
+            };
+            for r in reports {
+                for l in r.lines() {
+                    println!("{l}");
+                }
             }
             Ok(())
         }

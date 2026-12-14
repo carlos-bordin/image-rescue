@@ -14,7 +14,7 @@ use windows_sys::Win32::System::Registry::*;
 
 const CLASSES: [&str; 4] = ["SCSIAdapter", "HDC", "Net", "USB"];
 /// A single package larger than this is skipped (vendor tool bundles, not boot drivers).
-const MAX_PACKAGE: u64 = 150 << 20;
+pub(crate) const MAX_PACKAGE: u64 = 150 << 20;
 
 /// A driver package of a present device.
 #[derive(Debug, Clone)]
@@ -48,7 +48,7 @@ fn reg_string(key: HKEY, name: &str) -> Option<String> {
     }
 }
 
-fn tree_bytes(p: &Path) -> u64 {
+pub(crate) fn tree_bytes(p: &Path) -> u64 {
     let Ok(rd) = std::fs::read_dir(p) else { return 0 };
     rd.flatten()
         .map(|e| match e.file_type() {

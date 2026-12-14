@@ -12,6 +12,7 @@ pub mod pe;
 pub mod net;
 pub mod redeploy;
 pub mod regf;
+pub mod savedrivers;
 pub mod rescue;
 pub mod shrink;
 pub mod target;

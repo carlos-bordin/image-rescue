@@ -122,6 +122,37 @@ impl HwPrep {
 
 /// Present PCI devices with a mass storage class code (`PCI\CC_01xx`).
 pub fn storage_controllers() -> Vec<Controller> {
+    pci_devices(&["01"])
+        .into_iter()
+        .map(|d| {
+            let kind = match d.cc.as_str() {
+                "010601" => "AHCI (SATA)",
+                "010802" => "NVMe",
+                c if c.starts_with("0101") => "IDE",
+                c if c.starts_with("0104") => "RAID (e.g. Intel RST / VMD)",
+                c if c.starts_with("0107") => "SAS",
+                c if c.starts_with("0100") => "SCSI",
+                _ => "storage controller",
+            };
+            Controller { desc: d.desc, hwid: d.hw.first().cloned().unwrap_or_default(), ids: d.ids, kind: kind.into(), driver: None, services: Vec::new() }
+        })
+        .collect()
+}
+
+/// A present PCI device.
+pub(crate) struct PciDevice {
+    pub desc: String,
+    /// 6-digit class code (class, subclass, interface), e.g. `010802`.
+    pub cc: String,
+    /// Hardware IDs as reported.
+    pub hw: Vec<String>,
+    /// Hardware + compatible IDs, lower case.
+    pub ids: Vec<String>,
+}
+
+/// Present PCI devices whose class code starts with one of `classes` ("01" storage, "02"
+/// network).
+pub(crate) fn pci_devices(classes: &[&str]) -> Vec<PciDevice> {
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
     let mut out = Vec::new();
     let pci = crate::handle::wide("PCI");
@@ -149,28 +180,12 @@ pub fn storage_controllers() -> Vec<Controller> {
         let compat = prop(&dd, SPDRP_COMPATIBLEIDS);
         let ids: Vec<String> = hw.iter().chain(compat.iter()).map(|s| s.to_ascii_lowercase()).collect();
         // The 6-digit class code (class, subclass, interface), e.g. pci\cc_010802.
-        let Some(cc) = ids.iter().find_map(|s| s.strip_prefix("pci\\cc_").filter(|c| c.len() == 6 && c.starts_with("01"))) else {
+        let Some(cc) = ids.iter().find_map(|s| s.strip_prefix("pci\\cc_").filter(|c| c.len() == 6 && classes.iter().any(|k| c.starts_with(k)))) else {
             continue;
         };
         let cc = cc.to_string();
-        let kind = match cc.as_str() {
-            "010601" => "AHCI (SATA)",
-            "010802" => "NVMe",
-            c if c.starts_with("0101") => "IDE",
-            c if c.starts_with("0104") => "RAID (e.g. Intel RST / VMD)",
-            c if c.starts_with("0107") => "SAS",
-            c if c.starts_with("0100") => "SCSI",
-            _ => "storage controller",
-        };
         let desc = prop(&dd, SPDRP_DEVICEDESC).into_iter().next().unwrap_or_else(|| "(no driver loaded)".into());
-        out.push(Controller {
-            desc,
-            hwid: hw.first().cloned().unwrap_or_default(),
-            ids,
-            kind: kind.into(),
-            driver: None,
-            services: Vec::new(),
-        });
+        out.push(PciDevice { desc, cc, hw, ids });
     }
     unsafe { SetupDiDestroyDeviceInfoList(set) };
     out
@@ -193,7 +208,7 @@ fn inbox_service(c: &Controller) -> Option<&'static str> {
 // ---------------------------------------------------------------- INF files
 
 /// An .inf as lower-case text (UTF-16 LE with BOM, or 8-bit).
-fn read_inf(p: &Path) -> Option<String> {
+pub(crate) fn read_inf(p: &Path) -> Option<String> {
     let b = std::fs::read(p).ok()?;
     let s = if b.starts_with(&[0xFF, 0xFE]) {
         let w: Vec<u16> = b[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
@@ -205,7 +220,7 @@ fn read_inf(p: &Path) -> Option<String> {
 }
 
 /// Lines `key = value` (comments dropped), lower case.
-fn inf_values<'a>(text: &'a str, key: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+pub(crate) fn inf_values<'a>(text: &'a str, key: &'a str) -> impl Iterator<Item = &'a str> + 'a {
     text.lines().filter_map(move |l| {
         let l = l.split(';').next().unwrap_or("");
         let (k, v) = l.split_once('=')?;
@@ -234,7 +249,7 @@ fn inf_services(text: &str) -> Vec<String> {
 }
 
 /// Whether the INF lists one of `ids` as a device ID (whole token match).
-fn inf_matches(text: &str, ids: &[String]) -> bool {
+pub(crate) fn inf_matches(text: &str, ids: &[String]) -> bool {
     text.split(|c: char| !(c.is_ascii_alphanumeric() || "\\&_.-".contains(c))).any(|t| ids.iter().any(|i| i == t))
 }
 

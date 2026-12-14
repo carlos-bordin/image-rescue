@@ -548,6 +548,9 @@ pub fn clone_disk(prep: &ClonePrep, snapshot: bool, zero_unallocated: bool, read
     let mut source = std::mem::replace(&mut sp.source, CompositeSource::empty());
     let d: &DiskInfo = &fresh.check.disk;
     let n = d.number;
+    if fresh.source.number != n {
+        keep_target_drivers(d, None, ui);
+    }
     ui.message(&format!("writing to disk {n}..."));
     let t0 = std::time::Instant::now();
     // The read-back checks hashes recorded while writing: the source is read once.
@@ -858,6 +861,7 @@ pub fn restore_mrimg(prep: &MrRestorePrep, verify_first: bool, zero_unallocated:
     ));
     let extents = fresh.image.extents();
     let mut source = CancelSource { inner: fresh.image.source().map_err(s)?, cancel: ui.cancel_flag() };
+    keep_target_drivers(d, Some(&mut log), ui);
     log.started(d);
     ui.message(&format!("writing to disk {n}..."));
     let t0 = std::time::Instant::now();
@@ -1115,6 +1119,16 @@ fn target_summary(check: &TargetCheck, plan: Option<&LayoutPlan>, source_line: S
     v.extend(compat.iter().cloned());
     if check.refusals.is_empty() {
         v.push(delta_line(delta, delta_default(&check.disk, plan)));
+        if crate::pe::is_winpe() && !crate::savedrivers::stick_roots().is_empty() {
+            let w: Vec<String> = crate::savedrivers::windows_on_disk(d.number).into_iter().map(|w| w.1).collect();
+            if !w.is_empty() {
+                v.push(format!(
+                    "Drivers: before writing, the drivers the Windows now on this disk ({}) has for this PC's storage and network \
+                     controllers are saved to the rescue stick (drivers\\saved), so \"New hardware\" can add them afterwards",
+                    w.join(", ")
+                ));
+            }
+        }
     }
     for r in &check.refusals {
         v.push(format!("REFUSED: {r}"));
@@ -1331,6 +1345,7 @@ fn restore_impl(prep: &RestorePrep, verify_first: bool, zero_unallocated: bool, 
         prep.image_path.display(), n, d.vendor, d.model, d.serial, d.size, d.bus_name(), prep.grow, verify_first, zero_unallocated, readback
     ));
     let t0 = std::time::Instant::now();
+    keep_target_drivers(d, Some(&mut log), ui);
     log.started(d);
     ui.message(&format!("writing to disk {n}..."));
     let ropts = RestoreOptions { zero_unallocated, target_is_zeroed };
@@ -1420,6 +1435,30 @@ impl Log {
         use std::io::Write;
         if let Some(f) = &mut self.0 {
             let _ = writeln!(f, "[{}] {text}", self.1);
+        }
+    }
+}
+
+/// Rescue environment: before disk `d` is overwritten, the drivers its Windows has for this PC's
+/// storage and network controllers are saved to the rescue stick (`drivers\saved\<computer>`):
+/// an image taken on other hardware may lack them, and "New hardware" adds them from there.
+/// Never stops the job.
+fn keep_target_drivers(d: &DiskInfo, mut log: Option<&mut Log>, ui: &dyn JobUi) {
+    if !crate::pe::is_winpe() || crate::savedrivers::stick_roots().is_empty() {
+        return;
+    }
+    if crate::savedrivers::windows_on_disk(d.number).is_empty() {
+        return;
+    }
+    ui.message(&format!("saving the drivers the Windows now on disk {} has for this PC to the rescue stick...", d.number));
+    let lines = match crate::savedrivers::save_from_disk(d.number, None) {
+        Ok(rs) => rs.iter().flat_map(|r| r.lines()).collect::<Vec<_>>(),
+        Err(e) => vec![format!("note: the drivers on disk {} were not saved: {e}", d.number)],
+    };
+    for l in lines {
+        ui.message(&l);
+        if let Some(log) = log.as_deref_mut() {
+            log.line(&l);
         }
     }
 }

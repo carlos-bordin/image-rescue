@@ -2,7 +2,7 @@
 
 Written 2026-12-13 at the owner's request ("find at least 2 improvements per existing feature, report
 back so we can decide what to apply"). Each item has an ID so the owner can answer "apply B1, R2, ...".
-**Status:** the recommended first batch (end of this file) was applied on 2026-12-13; everything else is
+**Status:** the recommended first batch and the next tier (end of this file) were applied on 2026-12-13; everything else is
 still a proposal.
 
 Columns:
@@ -223,3 +223,17 @@ Next tier: S1 (shrink for clone), I1 (WinRE source without ADK), L1 (BitLocker u
 | U2 | GUI "Save drivers to stick", `cimg save-drivers` | CLI and GUI onto a fake stick (VHDX with the marker) |
 | G1 | image list dialog (verify, restore, browse) | GUI on the desktop |
 | G3 | per-partition letter / FS / label / used / Windows in the target summary; image date + Windows | dry runs |
+
+## Status of the next tier (applied 2026-12-13)
+
+| ID | Done as | Tested here |
+|----|---------|-------------|
+| U1 | `usb::prepare_usb_update` / `--update` / GUI checkbox (auto-ticked on an Image Rescue stick): file-level replace of the boot partition, `drivers\` and the marker kept, Images untouched, bootsect again | VHDX stick: CLI (ISO) and GUI (ADK build); image and drivers kept, 195/195 files identical to the ISO, chkdsk clean, Gen2 Secure Boot VM boots it |
+| S1 | `shrink::ShrinkSource` (image, `.mrimg`, disk); clone fills the temp VHDX by a normal clone (VSS on a desktop); GUI "Shrink and clone...", CLI `clone --shrink`, `restore-disk x.mrimg --shrink`; MBR sources refused for clone-shrink (disk-signature twin) | GPT 8 -> 4 GB clone by CLI and GUI: same disk GUID, 22/22 files identical, chkdsk 0, Recovery moved left; MBR refusal. `.mrimg` path untested (no sample) |
+| P1 | `wincore::bootfix`: after any write that moves MBR partitions, BCD device elements (incl. WinRE ramdisk), MountedDevices and ReAgent.xml get the new offsets (RegLoadAppKey + backup/restore rights, no bcdedit); `LayoutPlan.mbr_moves` | Gen1 VM, MBR fixture with a WinRE ramdisk default entry: grow-restore by the old build stops at a text screen, by this build boots WinRE; MBR shrink-restore 3 -> 2.5 GB boots WinRE; unit tests on a real bcdedit blob |
+| P2 | `wincore::secboot`: DER walk of the PE signature, Authenticode SHA-256 (checked against the signed digest), firmware db/dbx; warning lines after restore/clone (WinPE) and Repair boot (WinPE); `cimg secboot-check <file>... / --disk N` | this PC's db/dbx (PCA 2011 + UEFI CA 2023, 484 hashes): both Windows boot managers OK, unsigned file flagged, ESP of a VHDX without a letter; unit tests for not-in-db / revoked |
+| L1 | `wincore::bitlocker` (key check, unlock via manage-bde, key masked, never logged); planner reads an unlocked BitLocker volume live when there is no snapshot; GUI asks for the key in "Back up disk..." (masked); `cimg bitlocker-unlock` (stdin) | BitLocker scratch VHDX: wrong key refused, right key (CLI, GUI), backup `--no-vss` -> restore: plain NTFS, 20/20 files identical, chkdsk 0, key not in image or logs. Unlock inside WinPE: owner (`BATCH2-TEST.md` F) |
+| I3 | WinPE-WMI + WinPE-SecureStartup (+ en-us) added in `build_media` (not fatal if missing) | test ISO: 4 packages, manage-bde.exe in the image |
+| I1 | `rescue::winre_wim` (`reagentc /info`, read only) + backup-semantics copy; boot files from `%SystemRoot%\Boot`; WinRE's winpeshl.ini replaced; USB only; automatic without the ADK, `usb-write --build --winre`; test hook `IMAGERESCUE_TEST_NO_ADK` | CLI build (62 s, BIOS code from WinRE's bootsect) boots in Gen2 Secure Boot and Gen1 VMs; GUI (hook) item + update; WinRE still Enabled, recovery partition without a letter |
+
+Owner steps: `docs/BATCH2-TEST.md` (in the kit).

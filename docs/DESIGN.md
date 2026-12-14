@@ -149,6 +149,14 @@ Improvement batch 1 (2026-12-13, owner: "apply the recommended first batch" of `
 - Network drops: image files are opened through `imgcore::retry::RetryFile` (transient error -> wait 2..30 s, about 2 minutes in all, reopen, seek, repeat; logged).
 - Drivers kept on the rescue stick (`wincore::savedrivers`, `<stick>\drivers\saved\<computer>`, loaded by the rescue environment at start, used by New hardware): in the rescue environment a restore/clone first saves the packages the Windows on the target has for this PC's storage and network controllers (non-Microsoft, matched by vendor device IDs); "Save drivers to stick" / `cimg save-drivers` does the same from the running Windows (desktop) or from a chosen disk. A restore/clone that ends with boot warnings offers to open New hardware.
 Owner test steps: `docs/BATCH1-TEST.md`.
+Improvement batch 2 (2026-12-13, the "next tier" of `07-feature-improvements.md`):
+- Rescue USB update (U1): an existing Image Rescue stick gets new rescue files only; Images partition and `drivers\` kept, nothing repartitioned.
+- Rescue USB from this PC's WinRE when the ADK is missing (I1, DESIGN 9 "multiple sources"): Winre.wim copied read-only, WinRE registration never changed; USB only (an ISO needs oscdimg).
+- Shrink for clone and for direct `.mrimg` restore (S1); MBR clone-shrink refused (signature twin of the temporary copy).
+- MBR partitions moved by grow/shrink (P1): boot entries, drive letters and the WinRE location are rewritten to the new offsets (GPT needs nothing: GUIDs).
+- Secure Boot check (P2, section 6.3/6.4): the boot manager's signing CA vs this PC's db, its Authenticode hash and certificates vs dbx; warn only, after restore/clone/boot repair in the rescue environment.
+- BitLocker in the rescue environment (L1 + I3): unlock with the 48-digit recovery key (never stored or logged), then the decrypted volume is backed up (stored decrypted, as from Windows). Media carry WinPE-WMI + WinPE-SecureStartup.
+Owner test steps: `docs/BATCH2-TEST.md`.
 
 Next: restore layout engine (target larger/smaller, backup GPT relocation, GPT/MBR, boot repair, driver injection); boot test of a restored system image in a Hyper-V VM; ISO builder; GUI. Macrium runtime pass in VM before GUI.
 

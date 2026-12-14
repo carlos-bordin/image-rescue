@@ -151,7 +151,11 @@ Descriptor per partition (observed field by field on MBR and GPT; q/w names are 
   then the smallest multiple of 4096 that fits. That rule gives Reflect's value for 236.9, 250 and
   298.9 GiB volumes (0x11000, 0x12000, 0x16000) but not for a 1,050 GiB one (rule 0x4B000, Reflect
   0x4E000, also when that volume is imaged alone); no single block-count limit fits all four, so
-  the real rule is unknown. The writer uses the rule; MRVerify accepts the 0x4B000 image (the size
+  the real rule is unknown. Fifth point (2026-12-14, Reflect backup of this PC's real 953 GiB C:):
+  Reflect 0x47000 (71 clusters), rule 0x45000. Data (volume clusters -> Reflect clusters per block):
+  62,093,312 -> 17; 65,536,000 -> 18; 78,366,644 -> 22; 249,743,616 -> 71; 275,250,688 -> 78.
+  Untested fit: the smallest block with `30 * records + clusters / 64` at or below about 110.6 MB
+  matches all five (a memory budget?). The writer uses the rule; MRVerify accepts the 0x4B000 image (the size
   is read from the descriptor, so any multiple of 4096 within the limit works).
 - Which blocks are stored: intelligent copy stores every block holding a used cluster (zero-filled
   ones too); unformatted/MSR/other partitions are stored whole; data is written in order.

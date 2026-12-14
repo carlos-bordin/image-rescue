@@ -173,6 +173,12 @@ const EXPECTED_RATIO: u64 = 2;
 /// folder exists, its file system takes files over 4 GiB (DESIGN 5: FAT32 refused up front),
 /// enough free space for the expected image, and whether it sits on the disk being backed up.
 pub fn check_backup(disk: u32, out: &Path) -> BackupCheck {
+    check_backup_for(disk, out, 2)
+}
+
+/// `check_backup` with the Macrium compression level (used for `.mrimg` only: level 0 stores the
+/// data uncompressed, so the image needs as much space as the data in use).
+pub fn check_backup_for(disk: u32, out: &Path, mr_compression: u8) -> BackupCheck {
     let mut c = BackupCheck { refusals: Vec::new(), warnings: Vec::new(), used: 0, free: None };
     let dir = match out.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
@@ -216,7 +222,7 @@ pub fn check_backup(disk: u32, out: &Path) -> BackupCheck {
     }
     c.free = crate::shrink::free_bytes(&dir);
     if let Some(free) = c.free {
-        let need = c.used / EXPECTED_RATIO;
+        let need = if is_mrimg(out) && mr_compression == 0 { c.used } else { c.used / EXPECTED_RATIO };
         if free < need {
             c.warnings.push(format!(
                 "only {} free on the destination; the image is expected to need about {} ({} in use on disk {disk}); the backup may stop when the drive is full",
@@ -242,7 +248,7 @@ fn backup_log(out: &Path) -> Log {
 /// Images physical disk `disk` into `out` (VSS snapshot of NTFS volumes), then verifies it.
 pub fn backup(disk: u32, out: &Path, opts: &BackupOptions, ui: &dyn JobUi) -> JobResult<BackupReport> {
     let info = query_disk(disk).map_err(|e| format!("cannot open disk {disk}: {e}"))?;
-    let mut check = check_backup(disk, out);
+    let mut check = check_backup_for(disk, out, opts.mr_compression);
     if is_mrimg(out) {
         if opts.mr_compression > 2 {
             check.refusals.push(format!("unknown Macrium compression level {}", opts.mr_compression));

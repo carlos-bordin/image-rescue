@@ -432,7 +432,7 @@ fn act_backup(hwnd: HWND) {
     // Macrium has two levels: the Fast preset maps to Medium, the others to High.
     let mr_compression: u8 = if preset == 0 { 1 } else { 2 };
     let pe = wincore::pe::is_winpe();
-    let check = wincore::jobs::check_backup(d.number, &out);
+    let check = wincore::jobs::check_backup_for(d.number, &out, mr_compression);
     if !check.refusals.is_empty() {
         error(hwnd, &format!("The image cannot be saved there:\n\n{}", check.refusals.join("\n\n")));
         return;

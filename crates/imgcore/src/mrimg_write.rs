@@ -16,7 +16,6 @@ use crate::error::{Error, Result};
 use crate::format::{Extent, ExtentKind};
 use crate::mrimg::{compress_block, md5};
 use crate::source::BlockSource;
-use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -334,7 +333,8 @@ pub fn write_mrimg(
     let mut lead = vec![0u8; (LEAD_SECTORS * SECTOR) as usize];
     read_block(source, extents, 0, &mut lead)?;
 
-    let file = File::create(out)?;
+    // Retries transient errors (network folder drops), like the .cimg writer.
+    let file = crate::retry::RetryFile::create(out)?;
     let mut w = BufWriter::with_capacity(8 << 20, file);
     let mut pos = 0u64;
     let mut done = 0u64;

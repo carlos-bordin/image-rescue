@@ -2,7 +2,7 @@
 
 Written 2026-12-11 by Claude Code at the owner's request (they left the machine); last updated 2026-12-13 01:20.
 
-**Start here (2026-12-13, night):** owner tests pending, all in the kit `dist\ImageRescue-7ff7c79` (exes + both rescue ISOs at 7ff7c79, `--no-pc-drivers`): `PARITY-TEST.md` (network folder, rescue USB with this PC's drivers, MBR boot repair, rescue warnings, restore onto a smaller disk, delta restore; 4s-4y), `NEW-HARDWARE-TEST.md`, `CLONE-BROWSE-TEST.md` A-D, `MACRIUM-IMPORT.md` route A0, and the SMI-stick USB fix (4r) still unconfirmed. Macrium-parity queue: `docs/research/06-macrium-comparison.md` (done: network folders, driver harvest, boot checks, BIOS repair, shrink on restore, delta write; next: delta phase 2 = skip image reads for chunks already on the target, or owner-gated items). Hyper-V VMs are allowed for tests (owner, 2026-12-13); physical disks never.
+**Start here (2026-12-13, night):** owner tests pending, all in the kit `dist\ImageRescue-9f3ea0b` (exes + both rescue ISOs at 9f3ea0b, `--no-pc-drivers`): `PARITY-TEST.md` (network folder, rescue USB with this PC's drivers, MBR boot repair, rescue warnings, restore onto a smaller disk, delta restore; 4s-4y), `NEW-HARDWARE-TEST.md`, `CLONE-BROWSE-TEST.md` A-D, `MACRIUM-IMPORT.md` route A0, and the SMI-stick USB fix (4r) still unconfirmed. Macrium-parity queue: `docs/research/06-macrium-comparison.md` (done: network folders, driver harvest, boot checks, BIOS repair, shrink on restore, delta write; next: delta phase 2 = skip image reads for chunks already on the target, or owner-gated items). Hyper-V VMs are allowed for tests (owner, 2026-12-13); physical disks never.
 
 ## 1. What this project is
 

@@ -7,6 +7,7 @@ pub mod format;
 pub mod json;
 pub mod layout;
 pub mod mrimg;
+pub mod mrimg_write;
 pub mod reader;
 pub mod retry;
 pub mod sector;

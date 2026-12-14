@@ -99,6 +99,33 @@ pub struct BackupOptions {
     pub preset: Preset,
     pub snapshot: bool,
     pub verify: bool,
+    /// Macrium image (`out` ends in `.mrimg`): 0 none, 1 medium, 2 high (Reflect's levels).
+    pub mr_compression: u8,
+}
+
+/// True when `out` asks for a Macrium Reflect image (`.mrimg`) instead of `.cimg`.
+pub fn is_mrimg(out: &Path) -> bool {
+    out.extension().is_some_and(|e| e.eq_ignore_ascii_case("mrimg"))
+}
+
+/// Random-looking 8-byte image id and backup UUID (time, process, disk, path hashed).
+fn mr_ids(disk: &DiskInfo, out: &Path) -> ([u8; 8], String) {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let mut seed = t.to_le_bytes().to_vec();
+    seed.extend_from_slice(&std::process::id().to_le_bytes());
+    seed.extend_from_slice(disk.serial.as_bytes());
+    seed.extend_from_slice(out.to_string_lossy().as_bytes());
+    let mut b = imgcore::mrimg::md5(&seed).to_vec();
+    seed.push(1);
+    b.extend_from_slice(&imgcore::mrimg::md5(&seed));
+    let mut id = [0u8; 8];
+    id.copy_from_slice(&b[..8]);
+    let mut u = [0u8; 16];
+    u.copy_from_slice(&b[8..24]);
+    u[6] = (u[6] & 0x0f) | 0x40;
+    u[8] = (u[8] & 0x3f) | 0x80;
+    let x: String = u.iter().map(|v| format!("{v:02x}")).collect();
+    (id, format!("{}-{}-{}-{}-{}", &x[0..8], &x[8..12], &x[12..16], &x[16..20], &x[20..32]))
 }
 
 pub struct BackupReport {
@@ -165,6 +192,9 @@ pub fn check_backup(disk: u32, out: &Path) -> BackupCheck {
     }
     // Used space of the disk's volumes; partitions without a volume (MSR, unknown) count whole.
     if let Ok(info) = query_disk(disk) {
+        if is_mrimg(out) {
+            c.refusals.extend(crate::mrout::refusals(&info));
+        }
         let vols: Vec<_> = crate::volume::list_volumes().into_iter().filter(|v| v.disk == disk).collect();
         for p in &info.partitions {
             match vols.iter().find(|v| v.offset == p.offset) {
@@ -212,7 +242,12 @@ fn backup_log(out: &Path) -> Log {
 /// Images physical disk `disk` into `out` (VSS snapshot of NTFS volumes), then verifies it.
 pub fn backup(disk: u32, out: &Path, opts: &BackupOptions, ui: &dyn JobUi) -> JobResult<BackupReport> {
     let info = query_disk(disk).map_err(|e| format!("cannot open disk {disk}: {e}"))?;
-    let check = check_backup(disk, out);
+    let mut check = check_backup(disk, out);
+    if is_mrimg(out) {
+        if opts.mr_compression > 2 {
+            check.refusals.push(format!("unknown Macrium compression level {}", opts.mr_compression));
+        }
+    }
     if !check.refusals.is_empty() {
         return Err(format!("{}; nothing was started", check.refusals.join("; ")));
     }
@@ -262,6 +297,9 @@ pub fn backup(disk: u32, out: &Path, opts: &BackupOptions, ui: &dyn JobUi) -> Jo
     for l in &plan_lines {
         ui.message(l);
         log.line(l);
+    }
+    if is_mrimg(out) {
+        return backup_mrimg(&info, plan, out, opts, ui, &mut log, plan_lines);
     }
     let mut o = CreateOptions {
         sector_size: info.sector_size,
@@ -316,6 +354,89 @@ pub fn backup(disk: u32, out: &Path, opts: &BackupOptions, ui: &dyn JobUi) -> Jo
             return Err(e);
         }
         log.line("verify passed (full, read back uncached)");
+    }
+    Ok(BackupReport {
+        data_bytes: summary.data_bytes,
+        file_bytes: summary.file_bytes,
+        seconds,
+        verified: opts.verify,
+        plan_lines,
+    })
+}
+
+/// Second half of `backup` for a Macrium Reflect image: descriptors, write, check.
+fn backup_mrimg(
+    info: &DiskInfo,
+    mut plan: crate::analyze::Plan,
+    out: &Path,
+    opts: &BackupOptions,
+    ui: &dyn JobUi,
+    log: &mut Log,
+    plan_lines: Vec<String>,
+) -> JobResult<BackupReport> {
+    use imgcore::mrimg_write::{write_mrimg, MrWriteOptions};
+    let fail = |log: &mut Log, why: String| {
+        log.line(&format!("FAILED: {why}"));
+        why
+    };
+    let extents = std::mem::take(&mut plan.extents);
+    let mut source = CancelSource { inner: std::mem::replace(&mut plan.source, CompositeSource::empty()), cancel: ui.cancel_flag() };
+    let mut lead = vec![0u8; 1024];
+    source.read_at(0, &mut lead).map_err(|e| fail(log, format!("cannot read the start of disk {}: {e}", info.number)))?;
+    let disk = crate::mrout::mr_disk(info, &lead).map_err(|e| fail(log, format!("disk {}: {e}", info.number)))?;
+    let vols = crate::volume::list_volumes();
+    let parts = crate::mrout::mr_partitions(info, &mut source, &extents, &vols).map_err(|e| fail(log, format!("cannot describe the partitions: {e}")))?;
+    let (image_id, uuid) = mr_ids(info, out);
+    let full = std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf());
+    let name = out.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let name = name.strip_suffix("-00-00").unwrap_or(&name).to_string();
+    let level = ["none", "medium", "high"][opts.mr_compression.min(2) as usize];
+    let id_hex: String = image_id.iter().map(|b| format!("{b:02X}")).collect();
+    ui.message(&format!("writing Macrium Reflect image {id_hex} (compression {level})..."));
+    log.line(&format!("Macrium Reflect image, id {id_hex}, compression {level}, {} partitions", parts.len()));
+    let mo = MrWriteOptions {
+        compression: opts.mr_compression,
+        image_id,
+        unix_time: unix_now() as u32,
+        name,
+        uuid,
+        recorded_path: full.to_string_lossy().to_string(),
+        threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4),
+        cancel: Some(ui.cancel_flag()),
+    };
+    let t0 = std::time::Instant::now();
+    let r = write_mrimg(&mut source, &extents, &disk, &parts, out, &mo, &mut |d, t| ui.progress(Stage::Backup, d, t));
+    drop(source);
+    drop(plan); // deletes the VSS snapshots
+    let summary = match r {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = std::fs::remove_file(out);
+            let why = if ui.cancelled() { CANCELLED.into() } else { format!("backup failed: {e}") };
+            log.line(&format!("FAILED: {why} (the unfinished image was deleted)"));
+            return Err(why);
+        }
+    };
+    let seconds = t0.elapsed().as_secs_f64();
+    let line = format!(
+        "image {}: {} data -> {} ({:.2}x) in {}",
+        out.display(),
+        fmt_bytes(summary.data_bytes),
+        fmt_bytes(summary.file_bytes),
+        summary.data_bytes as f64 / summary.file_bytes.max(1) as f64,
+        fmt_dur(seconds)
+    );
+    ui.message(&line);
+    log.line(&format!("OK: {line}"));
+    if opts.verify {
+        let checked = imgcore::mrimg::MrImage::open(out)
+            .map_err(|e| format!("VERIFY FAILED: the written image does not open: {e}"))
+            .and_then(|img| verify_mrimg(&img, ui).map_err(|e| format!("VERIFY FAILED: {e}")));
+        if let Err(e) = checked {
+            log.line(&format!("FAILED: {e}"));
+            return Err(e);
+        }
+        log.line("verify passed (every block decoded and MD5-checked)");
     }
     Ok(BackupReport {
         data_bytes: summary.data_bytes,

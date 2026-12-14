@@ -102,7 +102,7 @@ fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 }
 
 fn positional(args: &[String]) -> Vec<&String> {
-    let value_flags = ["--disk", "--preset", "--threads", "--pack-mib", "--cdc", "--level", "--window-log", "--target-size", "--grow", "--sector", "--drivers", "--shrink", "--work", "--user", "--password", "--letter"];
+    let value_flags = ["--disk", "--preset", "--threads", "--pack-mib", "--cdc", "--level", "--window-log", "--target-size", "--grow", "--sector", "--drivers", "--shrink", "--work", "--user", "--password", "--letter", "--mr-compression"];
     let mut out = Vec::new();
     let mut skip = false;
     for a in args {
@@ -409,7 +409,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
         "plan" | "backup" => {
             // cimg plan <disk#> [--no-vss]
-            // cimg backup <disk#> <out.cimg> [--no-vss] [--preset ..] [--no-verify]
+            // cimg backup <disk#> <out.cimg|out.mrimg> [--no-vss] [--preset ..] [--mr-compression none|medium|high] [--no-verify]
             let want = if cmd == "plan" { 1 } else { 2 };
             if pos.len() != want {
                 return Err(USAGE.into());
@@ -427,6 +427,12 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                         preset,
                         snapshot: !flag(rest, "--no-vss"),
                         verify: !flag(rest, "--no-verify"),
+                        mr_compression: match opt(rest, "--mr-compression").unwrap_or("high") {
+                            "none" => 0,
+                            "medium" => 1,
+                            "high" => 2,
+                            _ => return Err("unknown --mr-compression (none|medium|high)".into()),
+                        },
                     },
                     &ui,
                 )?;

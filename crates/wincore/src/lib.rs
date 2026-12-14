@@ -9,6 +9,7 @@ pub mod handle;
 pub mod harvest;
 pub mod images;
 pub mod jobs;
+pub mod mrout;
 pub mod ntfs;
 pub mod pe;
 pub mod net;

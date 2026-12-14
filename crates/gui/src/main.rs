@@ -403,6 +403,8 @@ fn update_buttons() {
 // ---------------------------------------------------------------- actions
 
 const IMG_FILTER: &[(&str, &str)] = &[("Disk images (*.cimg)", "*.cimg"), ("All files", "*.*")];
+const BACKUP_FILTER: &[(&str, &str)] =
+    &[("Disk images (*.cimg)", "*.cimg"), ("Macrium Reflect images (*.mrimg)", "*.mrimg"), ("All files", "*.*")];
 fn act_backup(hwnd: HWND) {
     let Some(d) = selected_disk() else { return };
     // Locked BitLocker partitions: ask for the recovery key first (rescue environment, or a
@@ -415,7 +417,20 @@ fn act_backup(hwnd: HWND) {
     let presets = [wincore::jobs::Preset::Fast, wincore::jobs::Preset::Balanced, wincore::jobs::Preset::Max, wincore::jobs::Preset::Ultra];
     let names = ["Fast", "Balanced", "Maximum", "Ultra"];
     let suggested = format!("disk{}-{}.cimg", d.number, date_stamp());
-    let Some(out) = file_dialog(hwnd, true, "Save the disk image as", IMG_FILTER, "cimg", &suggested) else { return };
+    let Some((mut out, kind)) = file_dialog_ex(hwnd, true, "Save the disk image as (.cimg, or .mrimg for Macrium Reflect)", BACKUP_FILTER, "cimg", &suggested)
+    else {
+        return;
+    };
+    // Type "Macrium Reflect images" chosen: the prefilled name still ends in .cimg.
+    if kind == 2 && !wincore::jobs::is_mrimg(&out) {
+        out.set_extension("mrimg");
+        if out.exists() && !confirm(hwnd, &format!("{} already exists. Replace it?", out.display())) {
+            return;
+        }
+    }
+    let mr = wincore::jobs::is_mrimg(&out);
+    // Macrium has two levels: the Fast preset maps to Medium, the others to High.
+    let mr_compression: u8 = if preset == 0 { 1 } else { 2 };
     let pe = wincore::pe::is_winpe();
     let check = wincore::jobs::check_backup(d.number, &out);
     if !check.refusals.is_empty() {
@@ -423,9 +438,11 @@ fn act_backup(hwnd: HWND) {
         return;
     }
     let mut msg = format!(
-        "Back up disk {} ({} {}, {}) to\n{}\n\nCompression: {}. The disk is only read{}. \
+        "Back up disk {} ({} {}, {}) to\n{}\n\nFormat: {}. Compression: {}. The disk is only read{}. \
          The image is verified afterwards.\n\nIn use on the disk: {}. Free at the destination: {}.",
-        d.number, d.vendor, d.model, fmt_bytes(d.size), out.display(), names[preset.min(3)],
+        d.number, d.vendor, d.model, fmt_bytes(d.size), out.display(),
+        if mr { "Macrium Reflect image (.mrimg)" } else { "Image Rescue image (.cimg)" },
+        if mr { (if mr_compression == 1 { "Medium" } else { "High" }).to_string() } else { names[preset.min(3)].to_string() },
         if pe { "" } else { " (a VSS snapshot is used for NTFS volumes)" },
         fmt_bytes(check.used),
         check.free.map(fmt_bytes).unwrap_or_else(|| "unknown".into())
@@ -442,7 +459,7 @@ fn act_backup(hwnd: HWND) {
         JobKind::Backup,
         &format!("Back up disk {n} to {}", out.display()),
         Box::new(move |ui| {
-            let r = wincore::jobs::backup(n, &out, &wincore::jobs::BackupOptions { preset: p, snapshot: !pe, verify: true }, ui)?;
+            let r = wincore::jobs::backup(n, &out, &wincore::jobs::BackupOptions { preset: p, snapshot: !pe, verify: true, mr_compression }, ui)?;
             let mut s = format!(
                 "Backup finished and verified: {} of data stored in {} ({:.2}x) in {}.\n{}",
                 fmt_bytes(r.data_bytes),

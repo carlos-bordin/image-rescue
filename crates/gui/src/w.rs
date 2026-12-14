@@ -136,6 +136,11 @@ pub fn confirm(parent: HWND, text: &str) -> bool {
 
 /// Open/save dialog. `filter` pairs like ("Disk images (*.cimg)", "*.cimg").
 pub fn file_dialog(parent: HWND, save: bool, title: &str, filter: &[(&str, &str)], def_ext: &str, initial: &str) -> Option<PathBuf> {
+    file_dialog_ex(parent, save, title, filter, def_ext, initial).map(|(p, _)| p)
+}
+
+/// `file_dialog` that also returns the file type chosen (1-based index into `filter`).
+pub fn file_dialog_ex(parent: HWND, save: bool, title: &str, filter: &[(&str, &str)], def_ext: &str, initial: &str) -> Option<(PathBuf, u32)> {
     let mut f: Vec<u16> = Vec::new();
     for (a, b) in filter {
         f.extend(a.encode_utf16());
@@ -163,7 +168,7 @@ pub fn file_dialog(parent: HWND, save: bool, title: &str, filter: &[(&str, &str)
         return None;
     }
     let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
-    Some(PathBuf::from(String::from_utf16_lossy(&buf[..n])))
+    Some((PathBuf::from(String::from_utf16_lossy(&buf[..n])), o.nFilterIndex))
 }
 
 // ---------------------------------------------------------------- list view

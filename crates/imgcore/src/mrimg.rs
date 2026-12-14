@@ -262,7 +262,10 @@ impl MrImage {
             return Err(fmt_err("stored MBR has no signature"));
         }
         let gpt = (0..4).any(|i| mbr[446 + 16 * i + 4] == 0xEE);
-        let mut fixed: Vec<(u64, Vec<u8>)> = vec![(0, mbr.clone())];
+        // Reflect stores the first 63 sectors (MBR or protective MBR + GPT, the gap before the
+        // first partition, e.g. a boot loader there).
+        let lead = get(&m, p, 63 * SECTOR as usize)?.to_vec();
+        let mut fixed: Vec<(u64, Vec<u8>)> = vec![(0, lead)];
         let mut table: Vec<(u64, u64)> = Vec::new();
         let disk_size;
         if gpt {
@@ -620,46 +623,218 @@ impl BlockSource for MrimgSource {
     }
 }
 
+// ---------------------------------------------------------------- block compressor
+
+/// Bytes at the end of a block that are always written as literals. Reflect's decoder (like
+/// QuickLZ, whose short token forms it shares) switches to "literals only" once it meets a
+/// literal within the last 10 bytes of the block; its own encoder never starts a match after a
+/// literal at `len - 11` or later (measured over 4,000 Reflect 8 blocks). Ending every token at
+/// least this far before the end keeps all such positions literal.
+const TAIL_LITERALS: usize = 10;
+
+/// Reflect's decoder copies 4 bytes at a time: its own encoder never emits a match closer than 4
+/// bytes back, and every run length is a multiple of 4 (both observed over 3,000 Reflect 8 blocks;
+/// a block with a 7-byte run or a distance-1 match fails MRVerify).
+const MIN_DIST: usize = 4;
+
+/// Compresses one block into Reflect's block format (9-byte header included): type 3
+/// (compressed) or, when that does not save anything, type 2 (stored). `depth` = match
+/// candidates tried per position (1 = fast, larger = smaller output).
+pub fn compress_block(src: &[u8], depth: usize) -> Vec<u8> {
+    let n = src.len();
+    let mut out: Vec<u8> = Vec::with_capacity(n + n / 8 + 32);
+    out.extend_from_slice(&[3, 0, 0, 0, 0]);
+    out.extend_from_slice(&(n as u32).to_le_bytes());
+    let mut cw_at = out.len();
+    out.extend_from_slice(&[0; 4]);
+    let mut cw: u32 = 0;
+    let mut items = 0u32;
+    // Starts a new control word when the current one holds 31 items (bit 31 is the marker).
+    let mut item = |out: &mut Vec<u8>, cw: &mut u32, cw_at: &mut usize, token: bool| {
+        if items == 31 {
+            out[*cw_at..*cw_at + 4].copy_from_slice(&(*cw | 1 << 31).to_le_bytes());
+            *cw_at = out.len();
+            out.extend_from_slice(&[0; 4]);
+            *cw = 0;
+            items = 0;
+        }
+        if token {
+            *cw |= 1 << items;
+        }
+        items += 1;
+    };
+    const HBITS: u32 = 15;
+    let mut head = vec![u32::MAX; 1 << HBITS];
+    let mut prev = vec![u32::MAX; n];
+    let hash = |p: usize| -> usize {
+        let v = u32::from_le_bytes([src[p], src[p + 1], src[p + 2], 0]);
+        (v.wrapping_mul(2654435761) >> (32 - HBITS)) as usize
+    };
+    let limit = n.saturating_sub(TAIL_LITERALS); // tokens end at or before this
+    let mut i = 0usize;
+    let insert = |p: usize, head: &mut Vec<u32>, prev: &mut Vec<u32>| {
+        if p + 3 <= n {
+            let h = hash(p);
+            prev[p] = head[h];
+            head[h] = p as u32;
+        }
+    };
+    while i < n {
+        let room = limit.saturating_sub(i);
+        // Run of one byte value (needs no history; covers zero-filled blocks).
+        let mut run = 0usize;
+        if room >= 4 {
+            let v = src[i];
+            while run < room && src[i + run] == v {
+                run += 1;
+            }
+            run &= !3;
+        }
+        // Longest earlier match among `depth` candidates.
+        let (mut best, mut dist) = (0usize, 0usize);
+        if room >= 3 {
+            let mut c = head[hash(i)];
+            let mut tries = depth;
+            while c != u32::MAX && tries > 0 {
+                let cp = c as usize;
+                if i - cp < MIN_DIST {
+                    c = prev[cp];
+                    tries -= 1;
+                    continue;
+                }
+                let mut l = 0;
+                while l < room && src[cp + l] == src[i + l] {
+                    l += 1;
+                }
+                if l > best {
+                    best = l;
+                    dist = i - cp;
+                    if l == room {
+                        break;
+                    }
+                }
+                c = prev[cp];
+                tries -= 1;
+            }
+        }
+        if run >= 4 && run >= best {
+            item(&mut out, &mut cw, &mut cw_at, true);
+            if run < 4096 {
+                out.extend_from_slice(&[((run & 15) << 4) as u8 | 0x0f, (run >> 4) as u8, src[i]]);
+            } else {
+                out.extend_from_slice(&[0x0f, 0, src[i]]);
+                out.extend_from_slice(&(run as u32).to_le_bytes());
+            }
+            for p in i..i + run {
+                insert(p, &mut head, &mut prev);
+            }
+            i += run;
+            continue;
+        }
+        // Reflect encodes a 3-byte match only in the 1- and 2-byte forms (never the 3-byte form).
+        if best >= 3 && !(best == 3 && dist >= 16384) {
+            let (l, d) = (best, dist);
+            item(&mut out, &mut cw, &mut cw_at, true);
+            if l == 3 && d < 64 {
+                out.push((d << 2) as u8);
+            } else if l == 3 && d < 16384 {
+                out.extend_from_slice(&(((d << 2) | 1) as u16).to_le_bytes());
+            } else if l <= 18 && d < 1024 {
+                out.extend_from_slice(&(((d << 6) | ((l - 3) << 2) | 2) as u16).to_le_bytes());
+            } else if l <= 34 && d < 65536 {
+                out.push((((l - 3) << 3) | 3) as u8);
+                out.extend_from_slice(&(d as u16).to_le_bytes());
+            } else if l <= 2050 && d < 131072 {
+                out.extend_from_slice(&(((d << 15) | ((l - 3) << 4) | 7) as u32).to_le_bytes());
+            } else {
+                out.extend_from_slice(&7u32.to_le_bytes());
+                out.extend_from_slice(&(l as u32).to_le_bytes());
+                out.extend_from_slice(&(d as u32).to_le_bytes());
+            }
+            for p in i..i + l {
+                insert(p, &mut head, &mut prev);
+            }
+            i += l;
+            continue;
+        }
+        item(&mut out, &mut cw, &mut cw_at, false);
+        out.push(src[i]);
+        insert(i, &mut head, &mut prev);
+        i += 1;
+    }
+    out[cw_at..cw_at + 4].copy_from_slice(&(cw | 1 << 31).to_le_bytes());
+    if out.len() >= n + 9 {
+        out.clear();
+        out.push(2);
+        out.extend_from_slice(&((n + 9) as u32).to_le_bytes());
+        out.extend_from_slice(&(n as u32).to_le_bytes());
+        out.extend_from_slice(src);
+        return out;
+    }
+    let total = out.len() as u32;
+    out[1..5].copy_from_slice(&total.to_le_bytes());
+    out
+}
+
 // ---------------------------------------------------------------- MD5 (RFC 1321)
+
+const MD5_S: [u32; 64] = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 4,
+    11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+];
+const MD5_K: [u32; 64] = [
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501, 0x698098d8, 0x8b44f7af,
+    0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa,
+    0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8,
+    0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244, 0x432aff97,
+    0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1, 0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1,
+    0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+];
+
+fn md5_chunk(st: &mut [u32; 4], chunk: &[u8]) {
+    let mut w = [0u32; 16];
+    for (i, x) in w.iter_mut().enumerate() {
+        *x = u32::from_le_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+    }
+    let [mut a, mut b, mut c, mut d] = *st;
+    for i in 0..64 {
+        let (f, g) = match i / 16 {
+            0 => ((b & c) | (!b & d), i),
+            1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+            2 => (b ^ c ^ d, (3 * i + 5) % 16),
+            _ => (c ^ (b | !d), (7 * i) % 16),
+        };
+        let f2 = f.wrapping_add(a).wrapping_add(MD5_K[i]).wrapping_add(w[g]);
+        a = d;
+        d = c;
+        c = b;
+        b = b.wrapping_add(f2.rotate_left(MD5_S[i]));
+    }
+    st[0] = st[0].wrapping_add(a);
+    st[1] = st[1].wrapping_add(b);
+    st[2] = st[2].wrapping_add(c);
+    st[3] = st[3].wrapping_add(d);
+}
 
 /// MD5 of `data`; Macrium's index stores it for every block.
 pub fn md5(data: &[u8]) -> [u8; 16] {
-    const S: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
-        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-    ];
-    let k: Vec<u32> = (0..64).map(|i| ((i as f64 + 1.0).sin().abs() * 4294967296.0) as u32).collect();
-    let (mut a0, mut b0, mut c0, mut d0) = (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
-    let mut msg = data.to_vec();
-    let bits = (data.len() as u64).wrapping_mul(8);
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
+    let mut st = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476];
+    let full = data.len() / 64 * 64;
+    for chunk in data[..full].chunks_exact(64) {
+        md5_chunk(&mut st, chunk);
     }
-    msg.extend_from_slice(&bits.to_le_bytes());
-    for chunk in msg.chunks_exact(64) {
-        let w: Vec<u32> = (0..16).map(|i| u32::from_le_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap())).collect();
-        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
-        for i in 0..64 {
-            let (f, g) = match i / 16 {
-                0 => ((b & c) | (!b & d), i),
-                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
-                2 => (b ^ c ^ d, (3 * i + 5) % 16),
-                _ => (c ^ (b | !d), (7 * i) % 16),
-            };
-            let f2 = f.wrapping_add(a).wrapping_add(k[i]).wrapping_add(w[g]);
-            a = d;
-            d = c;
-            c = b;
-            b = b.wrapping_add(f2.rotate_left(S[i]));
-        }
-        a0 = a0.wrapping_add(a);
-        b0 = b0.wrapping_add(b);
-        c0 = c0.wrapping_add(c);
-        d0 = d0.wrapping_add(d);
+    let mut tail = data[full..].to_vec();
+    tail.push(0x80);
+    while tail.len() % 64 != 56 {
+        tail.push(0);
+    }
+    tail.extend_from_slice(&((data.len() as u64).wrapping_mul(8)).to_le_bytes());
+    for chunk in tail.chunks_exact(64) {
+        md5_chunk(&mut st, chunk);
     }
     let mut out = [0u8; 16];
-    for (i, v) in [a0, b0, c0, d0].iter().enumerate() {
+    for (i, v) in st.iter().enumerate() {
         out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
     }
     out
@@ -730,6 +905,122 @@ mod tests {
         s.extend_from_slice(&300u32.to_le_bytes());
         expect.extend(std::iter::repeat_n(0u8, 300));
         assert_eq!(decompress(&s, expect.len()).unwrap(), expect);
+    }
+
+    /// Decodes `compress_block` output with the reader's decoder and checks the end rule:
+    /// the last `TAIL_LITERALS` bytes come from literals.
+    fn roundtrip(data: &[u8], depth: usize) -> usize {
+        let b = compress_block(data, depth);
+        assert_eq!(le32(&b, 1), b.len(), "stored length");
+        assert_eq!(le32(&b, 5), data.len());
+        match b[0] {
+            2 => assert_eq!(&b[9..], data),
+            3 => {
+                assert_eq!(decompress(&b[9..], data.len()).unwrap(), data);
+                // Re-walk the items: every item starting in the tail must be a literal.
+                let (s, n) = (&b[9..], data.len());
+                let (mut p, mut dst) = (0usize, 0usize);
+                while dst < n {
+                    let cw = le32(s, p);
+                    assert!(cw >> 31 == 1, "control word marker");
+                    p += 4;
+                    for bit in 0..31 {
+                        if dst >= n {
+                            assert_eq!((cw & ((1usize << 31) - 1)) >> bit, 0, "unused bits set");
+                            break;
+                        }
+                        if cw & (1 << bit) == 0 {
+                            p += 1;
+                            dst += 1;
+                            continue;
+                        }
+                        assert!(dst + TAIL_LITERALS < n, "token in the literal tail at {dst} of {n}");
+                        let b0 = s[p] as usize;
+                        // (length, size, distance; 0 = run)
+                        let (len, sz, dist) = match b0 & 3 {
+                            0 => (3, 1, b0 >> 2),
+                            1 => (3, 2, le16(s, p) >> 2),
+                            2 => (((le16(s, p) >> 2) & 15) + 3, 2, le16(s, p) >> 6),
+                            _ => match b0 & 0xf {
+                                0x3 | 0xb => {
+                                    assert!(b0 >> 3 != 0, "3-byte form used for a 3-byte match");
+                                    ((b0 >> 3) + 3, 3, le16(s, p + 1))
+                                }
+                                0x7 if le32(s, p) == 7 => (le32(s, p + 4), 12, le32(s, p + 8)),
+                                0x7 => (((le32(s, p) >> 4) & 0x7ff) + 3, 4, le32(s, p) >> 15),
+                                _ => {
+                                    let short = ((s[p + 1] as usize) << 4) | (b0 >> 4);
+                                    if short == 0 { (le32(s, p + 3), 7, 0) } else { (short, 3, 0) }
+                                }
+                            },
+                        };
+                        if dist == 0 {
+                            assert!(len % 4 == 0, "run of {len} bytes (Reflect: multiple of 4)");
+                        } else {
+                            assert!(dist >= MIN_DIST, "match distance {dist}");
+                        }
+                        assert!(dst + len + TAIL_LITERALS <= n, "token reaches into the tail");
+                        p += sz;
+                        dst += len;
+                    }
+                }
+                assert_eq!(p, s.len(), "trailing bytes in the stream");
+            }
+            t => panic!("block type {t}"),
+        }
+        b.len()
+    }
+
+    #[test]
+    fn compress_roundtrips() {
+        let mut x = 0x1234_5678u32;
+        let mut rnd = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    x as u8
+                })
+                .collect()
+        };
+        let zeros = vec![0u8; 65536];
+        assert!(roundtrip(&zeros, 8) < 40);
+        let random = rnd(65536);
+        assert_eq!(roundtrip(&random, 8), 65536 + 9, "random data is stored");
+        let mut text = Vec::new();
+        while text.len() < 90112 {
+            text.extend_from_slice(b"Image Rescue writes Macrium Reflect images. ");
+        }
+        text.truncate(90112);
+        assert!(roundtrip(&text, 8) < 2000);
+        // Mixed: text, random, runs of several values, short repeats at every distance form.
+        let mut mixed = Vec::new();
+        for k in 0..200 {
+            mixed.extend_from_slice(&rnd(37 + k));
+            mixed.extend(std::iter::repeat_n((k % 3) as u8 * 0x55, k * 7));
+            let back = mixed.len().saturating_sub(k * 13 + 5);
+            let piece: Vec<u8> = mixed[back..back + 3 + k % 40].to_vec();
+            mixed.extend_from_slice(&piece);
+            if mixed.len() > 65536 {
+                break;
+            }
+        }
+        mixed.truncate(65536);
+        for depth in [1, 4, 32] {
+            roundtrip(&mixed, depth);
+        }
+        for n in [0usize, 1, 5, 10, 11, 12, 13, 20, 100, 4097, 5000] {
+            roundtrip(&vec![7u8; n], 4);
+            roundtrip(&rnd(n), 4);
+            roundtrip(&text[..n.min(text.len())], 4);
+        }
+        // Long match (> 2050) and long run (> 4095).
+        let mut long = rnd(3000);
+        long.extend_from_slice(&long.clone());
+        long.extend(std::iter::repeat_n(0xAB, 9000));
+        long.extend_from_slice(&rnd(100));
+        roundtrip(&long, 4);
     }
 
     #[test]

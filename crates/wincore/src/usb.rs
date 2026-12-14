@@ -70,6 +70,8 @@ pub struct UsbPrep {
     /// (offset, length, MBR type, active)
     pub layout: Vec<(u64, u64, u8, bool)>,
     current: Vec<String>,
+    /// Some = update mode: the existing stick's rescue files are replaced, nothing else.
+    pub update: Option<Stick>,
 }
 
 impl UsbPrep {
@@ -416,7 +418,7 @@ pub fn prepare_usb(source: &UsbSource, n: u32, data_partition: bool, allow_physi
         current.push(format!("  now: volume {letter}\"{label}\" ({fs}) will be erased"));
     }
     let check = TargetCheck { disk, volumes, refusals, warnings };
-    Ok(UsbPrep { source: source.clone(), info, check, data_partition, allow_physical, layout, current })
+    Ok(UsbPrep { source: source.clone(), info, check, data_partition, allow_physical, layout, current, update: None })
 }
 
 // ---------------------------------------------------------------- write
@@ -514,6 +516,9 @@ fn no_volume_reason(n: u32, off: u64) -> String {
 }
 
 pub fn write_usb(prep: &UsbPrep, ui: &dyn JobUi) -> Result<String, String> {
+    if prep.update.is_some() {
+        return update_usb(prep, ui);
+    }
     let t0 = Instant::now();
     let n = prep.check.disk.number;
     recheck(prep)?;
@@ -618,28 +623,9 @@ pub fn write_usb(prep: &UsbPrep, ui: &dyn JobUi) -> Result<String, String> {
         }
     }
     drop(files);
-    let bios = if info.bios {
-        // Legacy BIOS: MBR boot code (CREATE_DISK writes none) + a BOOTMGR boot sector, as
-        // MakeWinPEMedia /UFD does. Run from a temp copy: /force dismounts the stick volume.
-        ui.message("writing the BIOS boot code (bootsect /nt60 /mbr)...");
-        let tmp = std::env::temp_dir().join(format!("ImageRescue-bootsect-{}.exe", std::process::id()));
-        std::fs::copy(dst.join("boot\\bootsect.exe"), &tmp).map_err(|e| format!("copying bootsect.exe: {e}"))?;
-        let r = crate::quiet(&mut std::process::Command::new(&tmp)).args(["/nt60", &boot.drive(), "/mbr", "/force"]).output();
-        let _ = std::fs::remove_file(&tmp);
-        match r {
-            Ok(o) if o.status.success() => "UEFI and legacy BIOS",
-            Ok(o) => {
-                ui.message(&format!("bootsect failed (exit {}); the stick boots on UEFI PCs only", o.status.code().unwrap_or(-1)));
-                "UEFI only (bootsect failed)"
-            }
-            Err(e) => {
-                ui.message(&format!("cannot run bootsect ({e}); the stick boots on UEFI PCs only"));
-                "UEFI only (bootsect failed)"
-            }
-        }
-    } else {
-        "UEFI only"
-    };
+    // Legacy BIOS: MBR boot code (CREATE_DISK writes none) + a BOOTMGR boot sector, as
+    // MakeWinPEMedia /UFD does.
+    let bios = if info.bios { bootsect(&dst, &boot.drive(), ui) } else { "UEFI only" };
     let mut msg = format!(
         "Rescue USB ready on disk {n} ({}): {} files, {} copied and verified in {}.",
         boot.drive(),
@@ -656,5 +642,310 @@ pub fn write_usb(prep: &UsbPrep, ui: &dyn JobUi) -> Result<String, String> {
     if let Some(d) = data {
         std::mem::forget(d);
     }
+    Ok(msg)
+}
+
+// ---------------------------------------------------------------- update an existing stick
+
+/// An Image Rescue stick as `write_usb` makes it: MBR, the first partition FAT32
+/// "IMGRESCUE" with the marker file in its root, optionally an NTFS "Images" partition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stick {
+    /// Boot volume (GUID path with trailing backslash).
+    pub boot_vol: String,
+    /// Capacity of the boot volume's file system.
+    pub boot_capacity: u64,
+    /// What stays on the boot volume: `drivers\` (incl. saved drivers) and the marker.
+    pub kept_bytes: u64,
+    /// The other volumes on the stick (Images), never touched by an update: (letter, label, used).
+    pub others: Vec<String>,
+}
+
+fn volume_sizes(vol: &str) -> Option<(u64, u64)> {
+    let mut total = 0u64;
+    let mut free = 0u64;
+    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide(vol).as_ptr(), null_mut(), &mut total, &mut free) };
+    (ok != 0).then_some((total, free))
+}
+
+/// Disk `n` as an Image Rescue stick, or why it is not one. Read-only.
+pub fn existing_stick(n: u32) -> Result<Stick, String> {
+    let disk = query_disk(n).map_err(|e| format!("cannot open disk {n}: {e}"))?;
+    if disk.style != crate::disk::Style::Mbr {
+        return Err(format!("disk {n} is not an Image Rescue stick (not MBR)"));
+    }
+    let mut parts = disk.partitions.clone();
+    parts.sort_by_key(|p| p.offset);
+    let first = parts.first().ok_or_else(|| format!("disk {n} has no partitions"))?;
+    let vol = volume_at(n, first.offset).ok_or_else(|| format!("the first partition of disk {n} has no volume"))?;
+    let vol = format!("{}\\", vol.trim_end_matches('\\'));
+    let (label, fs) = volume_label(&vol);
+    if !label.eq_ignore_ascii_case(BOOT_LABEL) || !fs.eq_ignore_ascii_case("FAT32") || !Path::new(&format!("{vol}{}", crate::pe::MEDIA_MARKER)).is_file() {
+        return Err(format!("disk {n} is not an Image Rescue stick (its first partition is not the FAT32 \"{BOOT_LABEL}\" rescue partition)"));
+    }
+    let boot_capacity = volume_sizes(&vol).map(|s| s.0).unwrap_or(first.len);
+    let kept_bytes = tree_size(&PathBuf::from(format!("{vol}drivers"))).0
+        + std::fs::metadata(format!("{vol}{}", crate::pe::MEDIA_MARKER)).map(|m| m.len()).unwrap_or(0);
+    let others = volumes_on_disk(n)
+        .into_iter()
+        .filter(|v| v.trim_end_matches('\\') != vol.trim_end_matches('\\'))
+        .map(|v| {
+            let (label, fs) = volume_label(&v);
+            let letter = existing_letter(&v).map(|l| format!("{l}: ")).unwrap_or_default();
+            let used = volume_sizes(&v).map(|(t, f)| format!(", {} used", fmt_bytes(t - f))).unwrap_or_default();
+            format!("{letter}\"{label}\" ({fs}{used})")
+        })
+        .collect();
+    Ok(Stick { boot_vol: vol, boot_capacity, kept_bytes, others })
+}
+
+/// The volume (GUID path, trailing backslash) holding `p`, if local.
+fn volume_of(p: &Path) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::{GetVolumeNameForVolumeMountPointW, GetVolumePathNameW};
+    let mut root = [0u16; 512];
+    if unsafe { GetVolumePathNameW(wide(&p.to_string_lossy()).as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
+        return None;
+    }
+    let mut name = [0u16; 128];
+    if unsafe { GetVolumeNameForVolumeMountPointW(root.as_ptr(), name.as_mut_ptr(), name.len() as u32) } == 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&name[..name.iter().position(|&c| c == 0).unwrap_or(0)]))
+}
+
+/// Room the new media needs on the boot volume next to what is kept (FAT32 cluster slack).
+fn update_need(media: u64, kept: u64) -> u64 {
+    media + media / 20 + kept + 64 * MIB
+}
+
+/// Read-only: plans replacing the rescue files of the Image Rescue stick on disk `n` with the
+/// new media, keeping its partitions, the Images partition and the boot partition's `drivers`
+/// folder (drivers saved there) as they are. Nothing is repartitioned or formatted.
+pub fn prepare_usb_update(source: &UsbSource, n: u32, allow_physical: bool) -> Result<UsbPrep, String> {
+    let info = match source {
+        UsbSource::Iso(iso) => inspect(&mount_iso(iso)?.root)?.0,
+        UsbSource::Build(o) => estimate_build(o)?,
+    };
+    let disk = query_disk(n).map_err(|e| format!("cannot open disk {n}: {e}"))?;
+    let mut refusals = Vec::new();
+    let mut warnings = Vec::new();
+    let stick = match existing_stick(n) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            refusals.push(format!("{e}; only an existing Image Rescue stick can be updated (write it fresh instead)"));
+            None
+        }
+    };
+    // Reading the ISO / drivers from the stick's Images partition is fine; from its boot
+    // partition (which gets rewritten) it is not.
+    let iso_or_build = match source {
+        UsbSource::Iso(iso) => iso.clone(),
+        UsbSource::Build(_) => crate::rescue::build_root(),
+    };
+    let mut from: Vec<(&str, PathBuf)> = Vec::new();
+    match source {
+        UsbSource::Iso(iso) => from.push(("ISO", iso.clone())),
+        UsbSource::Build(o) => {
+            if let Some(d) = &o.drivers {
+                from.push(("drivers folder", d.clone()));
+            }
+        }
+    }
+    if let Some(s) = &stick {
+        for (what, p) in &from {
+            if volume_of(p).is_some_and(|v| v.trim_end_matches('\\').eq_ignore_ascii_case(s.boot_vol.trim_end_matches('\\'))) {
+                refusals.push(format!("the {what} {} is on the stick's boot partition, which is rewritten", p.display()));
+            }
+        }
+    }
+    if !info.efi_boot {
+        refusals.push("the ISO has no EFI\\Boot\\bootx64.efi, so it cannot boot a UEFI PC from a stick".into());
+    }
+    if info.largest >= 4 * GIB {
+        refusals.push("the ISO holds a file of 4 GiB or more, which FAT32 cannot store".into());
+    }
+    if !info.ours {
+        refusals.push("this is not an Image Rescue rescue ISO (no marker file)".into());
+    }
+    let (prot, problems) = protected_disks(&iso_or_build);
+    if let Some(why) = prot.get(&n) {
+        let hard: Vec<&String> = why.iter().filter(|w| w.as_str() != "rescue media" && w.as_str() != "image file").collect();
+        if !hard.is_empty() {
+            refusals.push(format!("disk {n} holds the {}", hard.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
+        }
+    }
+    refusals.extend(problems);
+    let virt = disk.bus_type == BUS_FILE_BACKED_VIRTUAL;
+    if !virt && ![BUS_USB, BUS_SD, BUS_MMC].contains(&disk.bus_type) {
+        refusals.push(format!("disk {n} is a {} disk; only USB sticks/drives and memory cards are written", disk.bus_name()));
+    } else if !virt && !allow_physical {
+        refusals.push(format!("disk {n} is a physical disk; confirm with --allow-physical"));
+    }
+    let mut current = Vec::new();
+    if let Some(s) = &stick {
+        let need = update_need(info.bytes, s.kept_bytes);
+        if need > s.boot_capacity {
+            refusals.push(format!(
+                "the rescue partition holds {} but the new media and the kept drivers need about {}: write the stick fresh instead (that erases the Images partition)",
+                fmt_bytes(s.boot_capacity),
+                fmt_bytes(need)
+            ));
+        }
+        let letter = existing_letter(&s.boot_vol).map(|l| format!("{l}: ")).unwrap_or_default();
+        current.push(format!(
+            "Update: the rescue files on the boot partition {letter}\"{BOOT_LABEL}\" ({}) are replaced; its drivers folder ({}) is kept",
+            fmt_bytes(s.boot_capacity),
+            fmt_bytes(s.kept_bytes)
+        ));
+        for o in &s.others {
+            current.push(format!("  kept as it is: {o}"));
+        }
+        current.push("Nothing is repartitioned or formatted.".into());
+        if !info.bios {
+            warnings.push("this media has no boot\\bootsect.exe: the stick keeps booting UEFI PCs only".into());
+        }
+    }
+    let check = TargetCheck { disk, volumes: stick.iter().map(|s| s.boot_vol.clone()).collect(), refusals, warnings };
+    Ok(UsbPrep { source: source.clone(), info, check, data_partition: false, allow_physical, layout: Vec::new(), current, update: stick })
+}
+
+/// Clears read-only / hidden / system so the entry can be deleted, then deletes it (a folder
+/// with everything in it).
+fn remove_entry(p: &Path) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_NORMAL};
+    let md = std::fs::symlink_metadata(p)?;
+    if md.is_dir() {
+        for e in std::fs::read_dir(p)? {
+            remove_entry(&e?.path())?;
+        }
+        unsafe { SetFileAttributesW(wide(&p.to_string_lossy()).as_ptr(), FILE_ATTRIBUTE_NORMAL) };
+        std::fs::remove_dir(p)
+    } else {
+        unsafe { SetFileAttributesW(wide(&p.to_string_lossy()).as_ptr(), FILE_ATTRIBUTE_NORMAL) };
+        std::fs::remove_file(p)
+    }
+}
+
+/// Runs `bootsect /nt60 <drive> /mbr` from a temp copy of the media's bootsect.exe (BIOS boot
+/// code; touches only the MBR code area and the boot sector, never the partition table).
+fn bootsect(media_root: &Path, drive: &str, ui: &dyn JobUi) -> &'static str {
+    ui.message("writing the BIOS boot code (bootsect /nt60 /mbr)...");
+    let tmp = std::env::temp_dir().join(format!("ImageRescue-bootsect-{}.exe", std::process::id()));
+    if let Err(e) = std::fs::copy(media_root.join("boot\\bootsect.exe"), &tmp) {
+        ui.message(&format!("cannot copy bootsect.exe ({e}); the stick boots on UEFI PCs only"));
+        return "UEFI only (bootsect failed)";
+    }
+    let r = crate::quiet(&mut std::process::Command::new(&tmp)).args(["/nt60", drive, "/mbr", "/force"]).output();
+    let _ = std::fs::remove_file(&tmp);
+    match r {
+        Ok(o) if o.status.success() => "UEFI and legacy BIOS",
+        Ok(o) => {
+            ui.message(&format!("bootsect failed (exit {}); the stick boots on UEFI PCs only", o.status.code().unwrap_or(-1)));
+            "UEFI only (bootsect failed)"
+        }
+        Err(e) => {
+            ui.message(&format!("cannot run bootsect ({e}); the stick boots on UEFI PCs only"));
+            "UEFI only (bootsect failed)"
+        }
+    }
+}
+
+/// Update mode of `write_usb`: file-level work on the boot volume only (no disk lock, no
+/// partition table, no format); the Images partition is never opened.
+fn update_usb(prep: &UsbPrep, ui: &dyn JobUi) -> Result<String, String> {
+    let t0 = Instant::now();
+    let n = prep.check.disk.number;
+    let recheck_update = || -> Result<UsbPrep, String> {
+        let fresh = prepare_usb_update(&prep.source, n, prep.allow_physical)?;
+        if fresh.refused() {
+            return Err(format!("disk {n} is now refused:\n{}\nNothing was written.", fresh.check.refusals.join("\n")));
+        }
+        if fresh.check.disk != prep.check.disk || fresh.update.as_ref().map(|s| &s.boot_vol) != prep.update.as_ref().map(|s| &s.boot_vol) || fresh.info != prep.info {
+            return Err(format!("disk {n} or the rescue media changed since you confirmed; nothing was written"));
+        }
+        Ok(fresh)
+    };
+    recheck_update()?;
+    let files = match &prep.source {
+        UsbSource::Iso(p) => Files::Iso(mount_iso(p)?),
+        UsbSource::Build(o) => {
+            ui.message("building the rescue media from the Windows ADK (a few minutes; the stick is not touched yet)...");
+            let m = build_media(o, 7, ui).map_err(|e| {
+                if ui.cancelled() {
+                    format!("cancelled while building the rescue media; nothing was written to disk {n}")
+                } else {
+                    format!("building the rescue media failed; nothing was written to disk {n}:\n{e}")
+                }
+            })?;
+            for l in &m.summary {
+                ui.message(l);
+            }
+            Files::Built(m)
+        }
+    };
+    let root = match &files {
+        Files::Iso(i) => i.root.clone(),
+        Files::Built(m) => m.root.clone(),
+    };
+    let (info, list) = inspect(&root)?;
+    if matches!(prep.source, UsbSource::Iso(_)) && info != prep.info {
+        return Err("the ISO changed since you confirmed; nothing was written".into());
+    }
+    let fresh = recheck_update()?;
+    let stick = fresh.update.as_ref().ok_or("internal: no stick")?;
+    if !info.efi_boot || info.largest >= 4 * GIB || update_need(info.bytes, stick.kept_bytes) > stick.boot_capacity {
+        return Err(format!("the media ({}) does not fit the stick's rescue partition next to its drivers; nothing was written", fmt_bytes(info.bytes)));
+    }
+    if ui.cancelled() {
+        return Err(format!("cancelled; nothing was written to disk {n}"));
+    }
+    let partial = |e: String| format!("{e}\nThe stick's Images partition and drivers folder were not touched, but the rescue files are incomplete: run the update again.");
+    let boot = TempLetter::mount(&stick.boot_vol)?;
+    let dst = PathBuf::from(boot.root());
+    ui.message(&format!("removing the old rescue files from {} (keeping drivers\\)...", boot.drive()));
+    let keep = |name: &str| name.eq_ignore_ascii_case("drivers") || name.eq_ignore_ascii_case(crate::pe::MEDIA_MARKER) || name.eq_ignore_ascii_case("System Volume Information");
+    for e in std::fs::read_dir(&dst).map_err(|e| format!("reading {}: {e}", dst.display()))? {
+        let e = e.map_err(|e| e.to_string())?;
+        if keep(&e.file_name().to_string_lossy()) {
+            continue;
+        }
+        remove_entry(&e.path()).map_err(|x| partial(format!("removing {}: {x}", e.path().display())))?;
+    }
+    ui.progress(Stage::Usb, 0, info.bytes);
+    ui.message(&format!("copying {} files ({})...", info.files, fmt_bytes(info.bytes)));
+    let mut done = 0;
+    for (rel, size) in &list {
+        let to = dst.join(rel);
+        match size {
+            None => std::fs::create_dir_all(&to).map_err(|e| partial(format!("creating {}: {e}", to.display())))?,
+            Some(_) => {
+                if to.exists() {
+                    remove_entry(&to).map_err(|e| partial(format!("replacing {}: {e}", to.display())))?;
+                }
+                copy_file(&root.join(rel), &to, &mut done, info.bytes, ui).map_err(partial)?
+            }
+        }
+    }
+    ui.message("reading every file back from the stick (uncached) and comparing...");
+    let mut done = 0;
+    for (rel, size) in &list {
+        if size.is_some() {
+            verify_file(&root.join(rel), &dst.join(rel), &mut done, info.bytes, ui).map_err(partial)?;
+        }
+    }
+    let bios = if info.bios { bootsect(&dst, &boot.drive(), ui) } else { "UEFI only" };
+    drop(files);
+    let mut msg = format!(
+        "Rescue USB updated on disk {n} ({}): {} files, {} copied and verified in {}. The drivers folder was kept.",
+        boot.drive(),
+        info.files,
+        fmt_bytes(info.bytes),
+        fmt_dur(t0.elapsed().as_secs_f64())
+    );
+    for o in &stick.others {
+        msg.push_str(&format!("\nNot touched: {o}."));
+    }
+    msg.push_str(&format!("\nBoots: {bios}."));
+    std::mem::forget(boot);
     Ok(msg)
 }

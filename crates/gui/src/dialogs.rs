@@ -1173,6 +1173,7 @@ const ID_BOOTEX: i32 = 309;
 const ID_PCDRV: i32 = 313;
 const ID_DELTA: i32 = 314;
 const ID_USB_DRIVERS: i32 = 310;
+const ID_UPDATE: i32 = 316;
 
 struct UsbWriter {
     targets: Vec<(u32, String)>,
@@ -1195,6 +1196,10 @@ struct UsbWriter {
     l_target: HWND,
     target: HWND,
     data: HWND,
+    /// "Keep the Images partition: replace only the rescue files" (existing Image Rescue stick).
+    update: HWND,
+    /// Disk the update box was last set for (it defaults to on for an existing stick).
+    update_for: Option<u32>,
     summary: HWND,
     typed_label: HWND,
     typed: HWND,
@@ -1240,6 +1245,14 @@ impl UsbWriter {
     fn recompute(&mut self) {
         self.prep = None;
         self.need_typed = false;
+        if self.update_for != self.disk() {
+            self.update_for = self.disk();
+            let stick = self.disk().is_some_and(|n| wincore::usb::existing_stick(n).is_ok());
+            send(self.update, BM_SETCHECK, stick as usize, 0);
+            enable(self.update, stick);
+        }
+        let upd = checked(self.update);
+        enable(self.data, !upd);
         let b = self.building();
         for (c, on) in [(self.file, !b), (self.browse, !b), (self.bootex, b), (self.pcdrv, b), (self.drivers, b), (self.drv_browse, b)] {
             enable(c, on);
@@ -1254,7 +1267,7 @@ impl UsbWriter {
                 }
                 t
             }
-            (Some(src), Some(n)) => match wincore::usb::prepare_usb(src, n, checked(self.data), true) {
+            (Some(src), Some(n)) => match if upd { wincore::usb::prepare_usb_update(src, n, true) } else { wincore::usb::prepare_usb(src, n, checked(self.data), true) } {
                 Ok(p) => {
                     self.need_typed = p.check.disk.bus_type != wincore::target::BUS_FILE_BACKED_VIRTUAL;
                     let t = p.summary().join("\r\n");
@@ -1271,8 +1284,19 @@ impl UsbWriter {
         enable(self.typed, ok && self.need_typed);
         unsafe { ShowWindow(self.typed, if ok && self.need_typed { SW_SHOW } else { SW_HIDE }) };
         set_text(self.typed_label, if ok && self.need_typed { "To confirm, type the disk number of the USB stick:" } else { "" });
-        set_text(self.warn, &if ok { format!("Everything currently on disk {n} will be erased. This cannot be undone.") } else { String::new() });
-        set_text(self.ok, &if ok { format!("Erase disk {n} and write") } else { "Write".to_string() });
+        set_text(
+            self.warn,
+            &match (ok, upd) {
+                (true, true) => format!("Only the rescue files on disk {n} are replaced; the Images partition and the drivers folder stay."),
+                (true, false) => format!("Everything currently on disk {n} will be erased. This cannot be undone."),
+                _ => String::new(),
+            },
+        );
+        set_text(self.ok, &match (ok, upd) {
+            (true, true) => format!("Update disk {n}"),
+            (true, false) => format!("Erase disk {n} and write"),
+            _ => "Write".to_string(),
+        });
         enable(self.ok, ok && self.typed_ok());
     }
 }
@@ -1303,6 +1327,7 @@ impl Dialog for UsbWriter {
         let items: Vec<String> = self.targets.iter().map(|t| t.1.clone()).collect();
         combo_set(self.target, &items, 0);
         self.data = checkbox(h, "Use the rest of the stick for an NTFS partition \"Images\" (to keep backups on the stick)", ID_DATA, true);
+        self.update = checkbox(h, "Existing Image Rescue stick: keep its Images partition and drivers, replace only the rescue files", ID_UPDATE, false);
         self.summary = edit(h, "", 0, true);
         self.typed_label = label(h, "");
         self.typed = edit(h, "", ID_TYPED, false);
@@ -1338,6 +1363,8 @@ impl Dialog for UsbWriter {
         place(self.target, m + lw, y, w - 2 * m - lw, px(300.0));
         let y = y + px(34.0);
         place(self.data, m, y, w - 2 * m, px(22.0));
+        let y = y + px(26.0);
+        place(self.update, m, y, w - 2 * m, px(22.0));
         let top = y + px(30.0);
         let bottom = h - m - px(30.0);
         place(self.summary, m, top, w - 2 * m, bottom - px(70.0) - top);
@@ -1374,7 +1401,7 @@ impl Dialog for UsbWriter {
                 }
                 false
             }
-            ID_DATA | ID_BOOTEX | ID_PCDRV => {
+            ID_DATA | ID_BOOTEX | ID_PCDRV | ID_UPDATE => {
                 self.recompute();
                 false
             }
@@ -1435,6 +1462,8 @@ pub fn rescue_usb(owner: HWND, iso: Option<PathBuf>, targets: Vec<(u32, String)>
         l_target: n,
         target: n,
         data: n,
+        update: n,
+        update_for: Some(u32::MAX),
         summary: n,
         typed_label: n,
         typed: n,
@@ -1442,7 +1471,7 @@ pub fn rescue_usb(owner: HWND, iso: Option<PathBuf>, targets: Vec<(u32, String)>
         ok: n,
         cancel: n,
     };
-    let any = run_modal(owner, "Create a rescue USB stick", 900.0, 710.0, Box::new(d));
+    let any = run_modal(owner, "Create a rescue USB stick", 900.0, 740.0, Box::new(d));
     any.downcast::<UsbWriter>().ok().and_then(|c| c.result)
 }
 

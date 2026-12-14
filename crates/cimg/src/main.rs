@@ -36,6 +36,8 @@ USAGE:
   cimg net-map <\\\\server\\share> [--user U] [--password P] [--letter Z]   (network folder as a drive letter, for images on a NAS)
   cimg net-list | cimg net-unmap <Z:>
   cimg usb-write <rescue.iso> <disk#> [--yes] [--no-data] [--allow-physical]   (rescue USB stick without Rufus: MBR, FAT32 boot + NTFS Images partition; dry run without --yes)
+  cimg usb-write <rescue.iso>|--build <disk#> --update [--yes] [--allow-physical]   (existing Image Rescue stick: replace only the rescue
+                     files; the Images partition and the boot partition's drivers folder are kept, nothing is repartitioned or formatted)
   cimg usb-write --build <disk#> [--bootex] [--drivers <folder>] [--no-pc-drivers] [--yes] [--no-data] [--allow-physical]   (same, but builds the rescue media from the Windows ADK first, no ISO)
   cimg restore-disk <image.cimg|.mrimg> <disk#> [--yes] [--grow PART#] [--allow-physical] [--no-readback]   (reads the disk back and compares unless --no-readback)
                                         [--zero-unallocated] [--skip-verify]
@@ -596,7 +598,11 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 wincore::usb::UsbSource::Iso(std::path::PathBuf::from(pos[0]))
             };
-            let prep = wincore::usb::prepare_usb(&source, n, !flag(rest, "--no-data"), flag(rest, "--allow-physical"))?;
+            let prep = if flag(rest, "--update") {
+                wincore::usb::prepare_usb_update(&source, n, flag(rest, "--allow-physical"))?
+            } else {
+                wincore::usb::prepare_usb(&source, n, !flag(rest, "--no-data"), flag(rest, "--allow-physical"))?
+            };
             for l in prep.summary() {
                 println!("{l}");
             }
@@ -604,7 +610,11 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 return Err("disk refused; nothing was written".into());
             }
             if !flag(rest, "--yes") {
-                println!("dry run: nothing written. Add --yes to erase disk {n} and write the rescue stick.");
+                if prep.update.is_some() {
+                    println!("dry run: nothing written. Add --yes to update the rescue files on disk {n} (Images partition and drivers kept).");
+                } else {
+                    println!("dry run: nothing written. Add --yes to erase disk {n} and write the rescue stick.");
+                }
                 return Ok(());
             }
             println!("{}", wincore::usb::write_usb(&prep, &CliUi::new())?);

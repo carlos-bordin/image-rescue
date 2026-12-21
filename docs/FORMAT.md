@@ -73,6 +73,15 @@ Order written: META first, then PACKs as the pipeline produces them, then DISKMA
 
 A truncated or footer-less file can be opened in **salvage** mode: scan records from offset 4096, keep valid PACKs, report what was recovered.
 
+**Damaged files** (2026-12-21, no format change). Salvage goes on after damage: it looks for the
+next sync word whose record passes its CRC. A damaged header, footer or INDEX does not prevent a
+restore: the records are found by scanning and the INDEX is rebuilt from the chunk tables of the
+PACKs. DISKMAP and STREAM exist once; without them only the chunks can be recovered.
+
+**META may be the last record before DISKMAP.** Readers find it through the footer. A backup that
+skips unreadable sectors writes it at the end, with `"unreadable": [[disk_offset, length], ...]`;
+those ranges are stored as zeros.
+
 ## 5. Restore
 
 Restore is driven **by pack, not by stream**, so the image drive is read sequentially exactly once and no cache is needed:

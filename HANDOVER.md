@@ -70,6 +70,9 @@ NOT done / NOT verified (in rough priority order):
 9. Open facts: (answered: moving the recovery partition keeps WinRE Enabled, no `reagentc` needed.) Does 2023-signed media boot on the 7020 firmware?
 10. Codec follow-ups: try LZMA2, 128 MiB packs, CDC averages on a real NTFS image once step 1 exists.
 
+4f0. **Safety batch** (2026-12-21, from `docs/future-improvements/`; what it does: DESIGN 10b). Written in a session WITHOUT administrator rights: **run `docs/SAFETY-BATCH-TEST.md` part A in an elevated session before making a kit.** New: `imgcore::{fatmap, recover, random, mem}`, `ReadAhead`/`BadSectorSource` (`source.rs`), `TableLast` (`sector.rs`), `Partial` (`jobs.rs`), `Plan::finish` (`analyze.rs`).
+   Not done yet: rescue read order for failing disks and naming the damaged files (`failing-disks-research.md` D3-D9), VSS retry without writers and snapshots of FAT volumes (`snapshots-and-used-space-research.md` S2, S4, S5), ext2/3/4 and FAT12 (U1, U3), format v2 with parity, resume and encryption (`format-v2-research.md`), 4 MiB packs (waits for the size test).
+
 ## 3. Build and test
 
 Windows 11, elevated PowerShell/terminal required for disk and VSS work.

@@ -343,63 +343,120 @@ pub fn write_mrimg(
     let mut sys: Vec<(u64, u64, [u8; 16])> = Vec::new();
     let mut records: Vec<Vec<(u64, [u8; 16], u32)>> = Vec::new();
     let threads = opts.threads.max(1);
-    const BATCH: usize = 64;
-    for (p, pl) in parts.iter().zip(&plans) {
-        if cancelled() {
-            return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled")));
-        }
-        // System area (FAT): raw, at its own file offset.
-        if pl.sys_len > 0 {
-            let mut b = vec![0u8; pl.sys_len as usize];
-            read_block(source, extents, p.offset, &mut b)?;
-            let h = md5(&b);
-            w.write_all(&b)?;
-            sys.push((pos, pl.sys_len, h));
-            pos += pl.sys_len;
-            done += pl.sys_len;
-            sum.data_bytes += pl.sys_len;
-        } else {
-            sys.push((0, 0, [0; 16]));
-        }
-        let mut recs = vec![(0u64, [0u8; 16], 0u32); pl.count as usize];
-        let todo: Vec<usize> = (0..pl.count as usize).filter(|&i| pl.stored[i]).collect();
-        let start = p.index_start();
-        for batch in todo.chunks(BATCH * threads) {
+    // Three stages at once: one thread reads the source, `threads` hash + compress, one writes.
+    enum Item {
+        /// System area (FAT): raw, at its own file offset.
+        Sys(Vec<u8>),
+        Blocks(usize, Vec<(usize, Vec<u8>)>),
+    }
+    // Bytes per batch: bounded, whatever the block size (about four batches are in memory).
+    const BATCH_BYTES: u64 = 32 << 20;
+    for pl in &plans {
+        sys.push((0, 0, [0; 16]));
+        records.push(vec![(0u64, [0u8; 16], 0u32); pl.count as usize]);
+    }
+    let stop = || Error::Io(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"));
+    w = std::thread::scope(|sc| -> Result<_> {
+        let (raw_tx, raw_rx) = std::sync::mpsc::sync_channel::<Result<(usize, Item)>>(1);
+        let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<Vec<Vec<u8>>>(1);
+        let plans = &plans;
+        sc.spawn(move || {
+            let r = (|| -> Result<()> {
+                for (k, (p, pl)) in parts.iter().zip(plans).enumerate() {
+                    if pl.sys_len > 0 {
+                        let mut b = vec![0u8; pl.sys_len as usize];
+                        read_block(source, extents, p.offset, &mut b)?;
+                        if raw_tx.send(Ok((k, Item::Sys(b)))).is_err() {
+                            return Ok(());
+                        }
+                    }
+                    let todo: Vec<usize> = (0..pl.count as usize).filter(|&i| pl.stored[i]).collect();
+                    let start = p.index_start();
+                    let n = (BATCH_BYTES / pl.bs.max(1)).max(1) as usize;
+                    for batch in todo.chunks(n) {
+                        let mut raw = Vec::with_capacity(batch.len());
+                        for &i in batch {
+                            let mut b = vec![0u8; pl.bs as usize];
+                            read_block(source, extents, start + i as u64 * pl.bs, &mut b)?;
+                            raw.push((i, b));
+                        }
+                        if raw_tx.send(Ok((k, Item::Blocks(k, raw)))).is_err() {
+                            return Ok(());
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(e) = r {
+                let _ = raw_tx.send(Err(e));
+            }
+        });
+        let writer = sc.spawn(move || -> std::io::Result<_> {
+            for blocks in out_rx {
+                for c in &blocks {
+                    w.write_all(c)?;
+                }
+            }
+            Ok(w)
+        });
+        let mut failed = None;
+        while let Ok(item) = raw_rx.recv() {
             if cancelled() {
-                return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled")));
+                failed = Some(stop());
+                break;
             }
-            let mut raw: Vec<Vec<u8>> = Vec::with_capacity(batch.len());
-            for &i in batch {
-                let mut b = vec![0u8; pl.bs as usize];
-                read_block(source, extents, start + i as u64 * pl.bs, &mut b)?;
-                raw.push(b);
-            }
-            // Hash + compress in parallel, write in order.
-            let mut enc: Vec<([u8; 16], Vec<u8>)> = vec![([0; 16], Vec::new()); raw.len()];
-            let per = raw.len().div_ceil(threads).max(1);
-            std::thread::scope(|s| {
-                for (src, dst) in raw.chunks(per).zip(enc.chunks_mut(per)) {
-                    s.spawn(move || {
-                        for (b, d) in src.iter().zip(dst.iter_mut()) {
-                            let h = md5(b);
-                            let c = if opts.compression == 0 { b.clone() } else { compress_block(b, depth) };
-                            *d = (h, c);
+            let out = match item {
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+                Ok((k, Item::Sys(b))) => {
+                    let n = b.len() as u64;
+                    sys[k] = (pos, n, md5(&b));
+                    pos += n;
+                    done += n;
+                    sum.data_bytes += n;
+                    vec![b]
+                }
+                Ok((_, Item::Blocks(k, raw))) => {
+                    let mut enc: Vec<([u8; 16], Vec<u8>)> = vec![([0; 16], Vec::new()); raw.len()];
+                    let per = raw.len().div_ceil(threads).max(1);
+                    std::thread::scope(|s| {
+                        for (src, dst) in raw.chunks(per).zip(enc.chunks_mut(per)) {
+                            s.spawn(move || {
+                                for ((_, b), d) in src.iter().zip(dst.iter_mut()) {
+                                    let h = md5(b);
+                                    let c = if opts.compression == 0 { b.clone() } else { compress_block(b, depth) };
+                                    *d = (h, c);
+                                }
+                            });
                         }
                     });
+                    let mut out = Vec::with_capacity(enc.len());
+                    for ((i, _), (h, c)) in raw.iter().zip(enc) {
+                        records[k][*i] = (pos, h, c.len() as u32);
+                        pos += c.len() as u64;
+                        sum.blocks += 1;
+                        sum.data_bytes += plans[k].bs;
+                        done += plans[k].bs;
+                        out.push(c);
+                    }
+                    out
                 }
-            });
-            for (&i, (h, c)) in batch.iter().zip(enc) {
-                w.write_all(&c)?;
-                recs[i] = (pos, h, c.len() as u32);
-                pos += c.len() as u64;
-                sum.blocks += 1;
-                sum.data_bytes += pl.bs;
-                done += pl.bs;
+            };
+            if out_tx.send(out).is_err() {
+                break; // the writer stopped; its error is returned below
             }
             progress(done, total);
         }
-        records.push(recs);
-    }
+        drop(raw_rx); // stops the reader
+        drop(out_tx);
+        let w = writer.join().expect("image writer")?;
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(w),
+        }
+    })?;
 
     // ------------------------------------------------------------ metadata
     let meta_at = pos;

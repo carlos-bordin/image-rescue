@@ -522,7 +522,10 @@ pub struct MrimgSource {
     disk_size: u64,
     parts: Vec<MrPart>,
     fixed: Vec<(u64, Vec<u8>)>,
-    cache: Option<(usize, usize, Vec<u8>)>,
+    /// Decoded blocks by (partition, block).
+    cache: std::collections::HashMap<(usize, usize), Vec<u8>>,
+    /// Where the last read ended.
+    next: u64,
 }
 
 impl MrimgSource {
@@ -533,45 +536,102 @@ impl MrimgSource {
             disk_size: img.disk_size,
             parts: img.parts.clone(),
             fixed: img.fixed.clone(),
-            cache: None,
+            cache: Default::default(),
+            next: u64::MAX,
         })
     }
 
-    fn block(&mut self, pi: usize, bi: usize) -> io::Result<&[u8]> {
-        if self.cache.as_ref().is_none_or(|c| c.0 != pi || c.1 != bi) {
-            let p = &self.parts[pi];
-            let r = &p.records[bi];
-            let want = (p.len - p.heap - bi as u64 * p.block).min(p.block) as usize;
-            let mut b = vec![0u8; r.clen as usize];
-            self.f.seek(SeekFrom::Start(r.off))?;
-            self.f.read_exact(&mut b)?;
-            let ctx = |m: String| io::Error::new(io::ErrorKind::InvalidData, format!("partition {} block {bi}: {m}", p.number));
-            let plain = if self.compression == 0 {
-                b
-            } else {
-                if b.len() < 9 || le32(&b, 1) != b.len() {
-                    return Err(ctx("block header does not match the index".into()));
-                }
-                let dl = le32(&b, 5);
-                if dl as u64 > p.block {
-                    return Err(ctx("block too large".into()));
-                }
-                match b[0] {
-                    3 => decompress(&b[9..], dl).map_err(|e| ctx(e.to_string()))?,
-                    2 if b.len() >= 9 + dl => b[9..9 + dl].to_vec(),
-                    fl => return Err(ctx(format!("unknown block type {fl}"))),
-                }
-            };
-            if md5(&plain) != r.md5 {
-                return Err(ctx("MD5 mismatch: the image is damaged".into()));
-            }
-            if plain.len() < want {
-                return Err(ctx("block shorter than its partition range".into()));
-            }
-            self.cache = Some((pi, bi, plain));
-        }
-        Ok(&self.cache.as_ref().unwrap().2)
+    /// Decoded length a block must at least have.
+    fn want(&self, pi: usize, bi: usize) -> usize {
+        let p = &self.parts[pi];
+        (p.len - p.heap - bi as u64 * p.block).min(p.block) as usize
     }
+
+    /// Makes sure blocks `first..=last` of a partition are decoded. When reads go on where the
+    /// last one ended, blocks after them are decoded too: reading is done here, MD5 and
+    /// decompression by several threads.
+    fn load(&mut self, pi: usize, first: usize, last: usize, ahead: bool) -> io::Result<()> {
+        let recs = &self.parts[pi].records;
+        let last = last.min(recs.len().saturating_sub(1));
+        if (first..=last).all(|b| recs[b].clen == 0 || self.cache.contains_key(&(pi, b))) {
+            return Ok(());
+        }
+        self.cache.retain(|k, _| k.0 == pi && (first..=last).contains(&k.1));
+        let mut todo: Vec<usize> = (first..=last).filter(|&b| recs[b].clen != 0 && !self.cache.contains_key(&(pi, b))).collect();
+        if ahead {
+            let room = (READ_AHEAD / self.parts[pi].block.max(1)) as usize;
+            todo.extend((last + 1..recs.len()).take(4 * room).filter(|&b| recs[b].clen != 0).take(room));
+        }
+        let mut raw: Vec<(usize, Vec<u8>)> = Vec::with_capacity(todo.len());
+        for b in todo {
+            let mut v = vec![0u8; recs[b].clen as usize];
+            let r = self.f.seek(SeekFrom::Start(recs[b].off)).and_then(|_| self.f.read_exact(&mut v));
+            match r {
+                Ok(()) => raw.push((b, v)),
+                Err(e) if b <= last => return Err(e),
+                // Only read ahead: reported when that block is really needed.
+                Err(_) => break,
+            }
+        }
+        let (p, compression) = (&self.parts[pi], self.compression);
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(raw.len().div_ceil(4)).max(1);
+        let per = raw.len().div_ceil(threads).max(1);
+        let one = |(b, v): (usize, Vec<u8>)| (b, decode_block(p, b, v, compression, self.want(pi, b)));
+        let done: Vec<(usize, io::Result<Vec<u8>>)> = if threads == 1 {
+            raw.into_iter().map(one).collect()
+        } else {
+            let mut groups: Vec<Vec<(usize, Vec<u8>)>> = Vec::new();
+            let mut it = raw.into_iter().peekable();
+            while it.peek().is_some() {
+                groups.push(it.by_ref().take(per).collect());
+            }
+            std::thread::scope(|s| {
+                let h: Vec<_> = groups.into_iter().map(|g| s.spawn(|| g.into_iter().map(one).collect::<Vec<_>>())).collect();
+                h.into_iter().flat_map(|h| h.join().expect("block decoder")).collect()
+            })
+        };
+        for (b, r) in done {
+            match r {
+                Ok(v) => {
+                    self.cache.insert((pi, b), v);
+                }
+                Err(e) if b <= last => return Err(e),
+                Err(_) => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Decoded bytes kept ready after a sequential read.
+const READ_AHEAD: u64 = 8 << 20;
+
+/// Decompresses block `bi` of `p` and checks its MD5.
+fn decode_block(p: &MrPart, bi: usize, b: Vec<u8>, compression: u8, want: usize) -> io::Result<Vec<u8>> {
+    let ctx = |m: String| io::Error::new(io::ErrorKind::InvalidData, format!("partition {} block {bi}: {m}", p.number));
+    let plain = if compression == 0 {
+        b
+    } else {
+        if b.len() < 9 || le32(&b, 1) != b.len() {
+            return Err(ctx("block header does not match the index".into()));
+        }
+        let dl = le32(&b, 5);
+        if dl as u64 > p.block {
+            return Err(ctx("block too large".into()));
+        }
+        match b[0] {
+            3 => decompress(&b[9..], dl).map_err(|e| ctx(e.to_string()))?,
+            2 if b.len() >= 9 + dl => b[9..9 + dl].to_vec(),
+            fl => return Err(ctx(format!("unknown block type {fl}"))),
+        }
+    };
+    if md5(&plain) != p.records[bi].md5 {
+        return Err(ctx("MD5 mismatch: the image is damaged".into()));
+    }
+    if plain.len() < want {
+        return Err(ctx("block shorter than its partition range".into()));
+    }
+    Ok(plain)
 }
 
 impl BlockSource for MrimgSource {
@@ -585,6 +645,8 @@ impl BlockSource for MrimgSource {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "read past the end of the disk"));
         }
         buf.fill(0);
+        let ahead = offset == self.next;
+        self.next = end;
         for pi in 0..self.parts.len() {
             // Indexed range of the partition: [offset + heap, offset + len). The system area
             // before it (FAT) is in `fixed`.
@@ -595,6 +657,13 @@ impl BlockSource for MrimgSource {
             let s = offset.max(po);
             let e = end.min(po + pl);
             let mut at = s;
+            if s < e && !self.parts[pi].records.is_empty() {
+                let bs = self.parts[pi].block;
+                let first = ((s - po) / bs) as usize;
+                if first < self.parts[pi].records.len() {
+                    self.load(pi, first, ((e - 1 - po) / bs) as usize, ahead)?;
+                }
+            }
             while at < e {
                 let rel = at - po;
                 let bs = self.parts[pi].block;
@@ -603,7 +672,7 @@ impl BlockSource for MrimgSource {
                 let take = ((bs - rel % bs).min(e - at)) as usize;
                 let stored = self.parts[pi].records.get(bi).is_some_and(|r| r.clen != 0);
                 if stored {
-                    let b = self.block(pi, bi)?;
+                    let b = &self.cache[&(pi, bi)];
                     let d = (at - offset) as usize;
                     buf[d..d + take].copy_from_slice(&b[in_blk..in_blk + take]);
                 }

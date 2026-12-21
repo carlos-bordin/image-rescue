@@ -78,6 +78,10 @@ pub fn send(h: HWND, msg: u32, wp: usize, lp: isize) -> isize {
 }
 
 pub fn dpi_scale(h: HWND) -> f32 {
+    #[cfg(feature = "demo")]
+    if let Some(s) = std::env::var("IR_SCALE").ok().and_then(|s| s.parse().ok()) {
+        return s;
+    }
     let d = unsafe { GetDpiForWindow(h) };
     if d == 0 {
         1.0
@@ -86,16 +90,47 @@ pub fn dpi_scale(h: HWND) -> f32 {
     }
 }
 
-/// The system message font (Segoe UI) scaled for `dpi_scale`.
-pub fn ui_font(scale: f32) -> HFONT {
+/// The system message font (Segoe UI) at `px` pixels for 96 DPI, scaled.
+pub fn font(scale: f32, px: f32, weight: i32) -> HFONT {
     unsafe {
         let mut m: NONCLIENTMETRICSW = std::mem::zeroed();
         m.cbSize = std::mem::size_of::<NONCLIENTMETRICSW>() as u32;
         SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, m.cbSize, &mut m as *mut _ as *mut _, 0);
         let mut lf = m.lfMessageFont;
-        lf.lfHeight = (lf.lfHeight as f32 * scale) as i32;
-        CreateFontIndirectW(&lf)
+        lf.lfHeight = -(px * scale).round() as i32;
+        lf.lfWeight = weight;
+        // Windows PE has Segoe UI in italics only: take the first font that comes out upright.
+        for face in ["", "Tahoma", "Microsoft Sans Serif"] {
+            if !face.is_empty() {
+                let f = wide(face);
+                lf.lfFaceName = [0; 32];
+                lf.lfFaceName[..f.len()].copy_from_slice(&f);
+            }
+            let h = CreateFontIndirectW(&lf);
+            if lf.lfItalic != 0 || !is_italic(h) {
+                return h;
+            }
+            DeleteObject(h);
+        }
+        CreateFontIndirectW(&m.lfMessageFont)
     }
+}
+
+/// Whether the font Windows really chose is an italic one.
+fn is_italic(f: HFONT) -> bool {
+    unsafe {
+        let dc = GetDC(null_mut());
+        let old = SelectObject(dc, f);
+        let mut tm: TEXTMETRICW = std::mem::zeroed();
+        GetTextMetricsW(dc, &mut tm);
+        SelectObject(dc, old);
+        ReleaseDC(null_mut(), dc);
+        tm.tmItalic != 0
+    }
+}
+
+pub fn ui_font(scale: f32) -> HFONT {
+    crate::theme::fonts(scale).body
 }
 
 pub fn mono_font(scale: f32) -> HFONT {
@@ -130,6 +165,7 @@ pub fn error(parent: HWND, text: &str) {
     msgbox(parent, text, "Image Rescue", MB_OK | MB_ICONERROR);
 }
 
+/// OK/Cancel box, for small questions inside a dialog; main window questions use `ask`.
 pub fn confirm(parent: HWND, text: &str) -> bool {
     msgbox(parent, text, "Image Rescue", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) == IDOK
 }
@@ -182,7 +218,7 @@ pub fn lv_create(parent: HWND, id: i32) -> HWND {
         0,
         id,
     );
-    let ex = LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER;
+    let ex = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER;
     send(h, LVM_SETEXTENDEDLISTVIEWSTYLE, ex as usize, ex as isize);
     h
 }
@@ -217,6 +253,13 @@ pub fn lv_add(h: HWND, cells: &[String]) {
             send(h, LVM_SETITEMTEXTW, count as usize, &it as *const _ as isize);
         }
     }
+}
+
+pub fn lv_select(h: HWND, i: usize) {
+    let mut it: LVITEMW = unsafe { std::mem::zeroed() };
+    it.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+    it.state = it.stateMask;
+    send(h, LVM_SETITEMSTATE, i, &it as *const _ as isize);
 }
 
 pub fn lv_selected(h: HWND) -> Option<usize> {

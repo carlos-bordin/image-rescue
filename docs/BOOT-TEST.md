@@ -1,5 +1,7 @@
 # Boot test (run by the owner on the test machine)
 
+The interface changed on 2026-12-21: `UI-TEST.md` says where each button is now.
+
 Goal: back up a live Windows system disk, restore it into a virtual disk (VHDX) and boot that
 virtual disk in a Hyper-V virtual machine. Nothing here writes to a physical disk: the program
 only allows restores onto virtual disks, and physical disks are shown as "backup only".

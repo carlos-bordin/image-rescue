@@ -1,5 +1,7 @@
 # Owner test: Macrium-parity features (2026-12-13)
 
+The interface changed on 2026-12-21: `UI-TEST.md` says where each button is now.
+
 Everything here was tested on scratch virtual disks and Hyper-V VMs on the dev PC. These steps
 need your hardware. Do them in any order; report the exact message of anything that fails.
 

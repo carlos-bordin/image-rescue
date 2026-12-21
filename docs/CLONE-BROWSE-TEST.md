@@ -1,5 +1,7 @@
 # New in this kit: Clone disk, Browse image, Repair boot, Create rescue USB (run by the owner on the test machine)
 
+The interface changed on 2026-12-21: `UI-TEST.md` says where each button is now.
+
 ## A. Browse an image (safe: writes only a new file)
 
 1. Double-click `ImageRescue.exe` (desktop Windows), accept the administrator prompt.

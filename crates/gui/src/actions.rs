@@ -1,0 +1,574 @@
+//! What the buttons do: ask, then start a job. All disk work goes through `wincore::jobs`.
+
+use super::*;
+use crate::ask::{ask, Ask};
+
+pub fn act_savedrv(hwnd: HWND) {
+    let disk = if wincore::pe::is_winpe() {
+        let Some(d) = selected_disk() else { return };
+        Some(d.number)
+    } else {
+        None
+    };
+    let Some(stick) = wincore::savedrivers::stick_roots().into_iter().next() else {
+        error(hwnd, &format!("No rescue stick found (a drive with {} in its root). Plug in the rescue stick, then try again.", wincore::pe::MEDIA_MARKER));
+        return;
+    };
+    let msg = match disk {
+        Some(n) => format!(
+            "Save the drivers that the Windows on disk {n} has for this PC's storage and network controllers to the rescue stick ({}drivers\\saved)?\n\n\
+             Disk {n} is only read. The rescue environment loads these drivers when it starts, and \"New hardware\" adds them to a restored Windows.",
+            stick.display()
+        ),
+        None => format!(
+            "Save this PC's storage and network drivers to the rescue stick ({}drivers\\saved\\{})?\n\n\
+             Windows' own drivers are not copied (the rescue environment has them). With these on the stick the rescue environment sees this PC's \
+             disks and network, and \"New hardware\" can add them to a restored Windows.",
+            stick.display(),
+            std::env::var("COMPUTERNAME").unwrap_or_default()
+        ),
+    };
+    if !ask(hwnd, &Ask { title: "Save drivers to the rescue stick?", body: &msg, warnings: &[], yes: "Save drivers", no: "Cancel", danger: false }) {
+        return;
+    }
+    start_job(
+        JobKind::SaveDrivers,
+        "Save drivers to the rescue stick",
+        Box::new(move |ui| {
+            let reports = match disk {
+                Some(n) => wincore::savedrivers::save_from_disk(n, None)?,
+                None => vec![wincore::savedrivers::save_this_pc(None)?],
+            };
+            let lines: Vec<String> = reports.iter().flat_map(|r| r.lines()).collect();
+            for l in &lines {
+                ui.message(l);
+            }
+            Ok(lines.join("\n"))
+        }),
+    );
+}
+
+const IMG_FILTER: &[(&str, &str)] = &[("Disk images (*.cimg)", "*.cimg"), ("All files", "*.*")];
+const BACKUP_FILTER: &[(&str, &str)] =
+    &[("Disk images (*.cimg)", "*.cimg"), ("Macrium Reflect images (*.mrimg)", "*.mrimg"), ("All files", "*.*")];
+pub fn act_backup(hwnd: HWND) {
+    let Some(d) = selected_disk() else { return };
+    // Locked BitLocker partitions: ask for the recovery key first (rescue environment, or a
+    // drive Windows did not unlock).
+    if !dialogs::unlock_bitlocker(hwnd, d.number) {
+        log_line("backup cancelled: a BitLocker partition is still locked");
+        return;
+    }
+    let preset = with_app(|a| combo_sel(a.c.preset)).unwrap_or(2);
+    let presets = [wincore::jobs::Preset::Fast, wincore::jobs::Preset::Balanced, wincore::jobs::Preset::Max, wincore::jobs::Preset::Ultra];
+    let names = ["Fast", "Balanced", "Maximum", "Ultra"];
+    let want_mr = with_app(|a| combo_sel(a.c.format)).unwrap_or(0) == 1;
+    let ext = if want_mr { "mrimg" } else { "cimg" };
+    let mut filter = BACKUP_FILTER.to_vec();
+    if want_mr {
+        filter.swap(0, 1);
+    }
+    let suggested = format!("disk{}-{}.{ext}", d.number, date_stamp());
+    let Some((mut out, kind)) = file_dialog_ex(hwnd, true, "Save the disk image as (.cimg, or .mrimg for Macrium Reflect)", &filter, ext, &suggested) else {
+        return;
+    };
+    // Type "Macrium Reflect images" chosen in the dialog: a prefilled name still ends in .cimg.
+    let macrium_type = filter.get((kind as usize).wrapping_sub(1)).is_some_and(|f| f.1 == "*.mrimg");
+    if macrium_type && !wincore::jobs::is_mrimg(&out) {
+        out.set_extension("mrimg");
+        if out.exists() && !confirm(hwnd, &format!("{} already exists. Replace it?", out.display())) {
+            return;
+        }
+    }
+    let mr = wincore::jobs::is_mrimg(&out);
+    // Macrium has two levels: the Fast preset maps to Medium, the others to High.
+    let mr_compression: u8 = if preset == 0 { 1 } else { 2 };
+    let pe = wincore::pe::is_winpe();
+    let check = wincore::jobs::check_backup_for(d.number, &out, mr_compression);
+    if !check.refusals.is_empty() {
+        error(hwnd, &format!("The image cannot be saved there:\n\n{}", check.refusals.join("\n\n")));
+        return;
+    }
+    let msg = format!(
+        "{} {}, {}\n\nSave to: {}\nFormat: {}. Compression: {}.\n\nIn use on the disk: {}. Free at the destination: {}.\n\n\
+         The disk is only read{}. The image is verified afterwards.",
+        d.vendor, d.model, fmt_bytes(d.size), out.display(),
+        if mr { "Macrium Reflect image (.mrimg)" } else { "Image Rescue image (.cimg)" },
+        if mr { if mr_compression == 1 { "Medium" } else { "High" } } else { names[preset.min(3)] },
+        fmt_bytes(check.used),
+        check.free.map(fmt_bytes).unwrap_or_else(|| "unknown".into()),
+        if pe { "" } else { " (a VSS snapshot is used for NTFS volumes)" }
+    );
+    let warnings: Vec<String> = check.warnings.iter().map(|w| format!("WARNING: {w}")).collect();
+    if !ask(hwnd, &Ask { title: &format!("Back up disk {}?", d.number), body: msg.trim(), warnings: &warnings, yes: "Back up", no: "Cancel", danger: false }) {
+        return;
+    }
+    let p = presets[preset.min(3)];
+    let n = d.number;
+    start_job(
+        JobKind::Backup,
+        &format!("Back up disk {n} to {}", out.display()),
+        Box::new(move |ui| {
+            let r = wincore::jobs::backup(n, &out, &wincore::jobs::BackupOptions { preset: p, snapshot: !pe, verify: true, mr_compression }, ui)?;
+            let mut s = format!(
+                "Backup finished and verified: {} of data stored in {} ({:.2}x) in {}.\n{}",
+                fmt_bytes(r.data_bytes),
+                fmt_bytes(r.file_bytes),
+                r.data_bytes as f64 / r.file_bytes.max(1) as f64,
+                fmt_dur(r.seconds),
+                out.display()
+            );
+            // Warnings that change what the image is (e.g. BitLocker stored decrypted) belong in the result box.
+            for w in r.plan_lines.iter().filter(|l| l.contains("BitLocker") && l.starts_with("warning:")) {
+                s.push_str("\n\n");
+                s.push_str(w.trim_start_matches("warning: "));
+            }
+            Ok(s)
+        }),
+    );
+}
+
+pub fn act_usb(hwnd: HWND) {
+    // Only USB sticks/drives and memory cards (and test virtual disks) are offered.
+    let disks = disks();
+    let targets: Vec<(u32, String)> = {
+        disks
+            .iter()
+            .filter(|r| [7, 12, 13, wincore::target::BUS_FILE_BACKED_VIRTUAL].contains(&r.info.bus_type))
+            .map(|r| {
+                let d = &r.info;
+                (d.number, format!("Disk {} - {} {} [{}], {}", d.number, d.vendor, d.model, d.bus_name(), fmt_bytes(d.size)))
+            })
+            .collect()
+    };
+    if targets.is_empty() {
+        info(hwnd, "No USB stick found. Plug one in and click Refresh.");
+        return;
+    }
+    let iso = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("ImageRescue-rescue.iso"))).filter(|p| p.is_file());
+    let Some(prep) = dialogs::rescue_usb(hwnd, iso, targets) else {
+        log_line("rescue USB cancelled; nothing was written");
+        return;
+    };
+    let n = prep.check.disk.number;
+    start_job(JobKind::Usb, &format!("Create rescue USB on disk {n}"), Box::new(move |ui| wincore::usb::write_usb(&prep, ui)));
+}
+
+pub fn act_repair(hwnd: HWND) {
+    let Some(d) = selected_disk() else { return };
+    let Some(prep) = dialogs::repair_boot(hwnd, d.number) else {
+        log_line("boot repair cancelled; nothing was written");
+        return;
+    };
+    let n = d.number;
+    start_job(JobKind::Repair, &format!("Repair boot files on disk {n}"), Box::new(move |ui| wincore::wim::repair_boot(&prep, ui)));
+}
+
+pub fn act_hw(hwnd: HWND) {
+    let Some(d) = selected_disk() else { return };
+    open_hw(hwnd, d.number);
+}
+
+/// "New hardware" for disk `n`.
+pub fn open_hw(hwnd: HWND, n: u32) {
+    let Some(prep) = dialogs::new_hardware(hwnd, n) else {
+        log_line("prepare for new hardware cancelled; nothing was written");
+        return;
+    };
+    start_job(JobKind::Repair, &format!("Prepare Windows on disk {n} for this PC"), Box::new(move |ui| wincore::redeploy::prepare_for_hardware(&prep, ui)));
+}
+
+pub fn act_clone(hwnd: HWND) {
+    let Some(src) = selected_disk() else { return };
+    // Every other disk is offered; allowed targets (virtual disks here, any free disk in the
+    // rescue environment) first. Refused ones show why in the summary.
+    let disks = disks();
+    let mut targets: Vec<(u32, String, bool)> = {
+        disks
+            .iter()
+            .filter(|r| r.info.number != src.number)
+            .map(|r| {
+                let d = &r.info;
+                (d.number, format!("Disk {} - {} {} [{}], {}", d.number, d.vendor, d.model, d.bus_name(), fmt_bytes(d.size)), r.restorable)
+            })
+            .collect()
+    };
+    targets.sort_by_key(|t| (!t.2, t.0));
+    if targets.is_empty() {
+        info(hwnd, "There is no other disk to clone onto. Attach the target disk (or create a test virtual disk) first.");
+        return;
+    }
+    let (prep, snapshot, readback) = match dialogs::confirm_clone(hwnd, src.number, targets.into_iter().map(|t| (t.0, t.1)).collect()) {
+        Some(dialogs::CloneChoice::Clone(p, s, r)) => (p, s, r),
+        Some(dialogs::CloneChoice::Shrink(t)) => {
+            shrink_job(hwnd, wincore::shrink::ShrinkSource::Disk(src.number), t);
+            return;
+        }
+        None => {
+            log_line("clone cancelled at the confirmation screen; nothing was written");
+            return;
+        }
+    };
+    let (s, n) = (src.number, prep.check.disk.number);
+    start_job(
+        JobKind::Clone,
+        &format!("Clone disk {s} to disk {n}"),
+        Box::new(move |ui| {
+            let r = wincore::jobs::clone_disk(&prep, snapshot, false, readback, ui)?;
+            if !r.boot.is_empty() {
+                *HW_OFFER.lock().unwrap() = Some(n);
+            }
+            let mut m = format!(
+                "Clone finished: {} copied from disk {s} to disk {n} in {}.",
+                fmt_bytes(r.data_bytes + r.zero_bytes),
+                fmt_dur(r.seconds)
+            );
+            m.push_str(&readback_line(&r));
+            if let Some(g) = r.grow {
+                m.push_str(&format!("\nGrow: {g}"));
+            }
+            Ok(m)
+        }),
+    );
+}
+
+pub fn act_browse(hwnd: HWND, img: PathBuf) {
+    let (size, data) = match imgcore::Image::open(&img) {
+        Ok(i) => (i.header.disk_size, i.footer.used_bytes),
+        Err(e) => {
+            error(hwnd, &format!("Cannot open {}:\n{e}", img.display()));
+            return;
+        }
+    };
+    let stem = img.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "image".into());
+    let Some(out) = file_dialog(hwnd, true, "Save the browsable virtual disk as", &[("Virtual disks (*.vhdx)", "*.vhdx")], "vhdx", &format!("{stem}-browse.vhdx"))
+    else {
+        return;
+    };
+    let msg = format!(
+        "{}\n\nThe image is restored into a new virtual disk file\n{}\n(a {} disk; the file grows to about {}, so that much free space is needed there), \
+         then attached read-only and opened in Explorer. Copy out any files you need.\n\n\
+         When done: \"Detach test virtual disk...\" (Tools page) and pick that file, then delete it. \
+         The file can also be booted in Hyper-V (detach it first).",
+        img.display(),
+        out.display(),
+        fmt_bytes(size),
+        fmt_bytes(data)
+    );
+    if !ask(hwnd, &Ask { title: "Browse this image?", body: &msg, warnings: &[], yes: "Open for browsing", no: "Cancel", danger: false }) {
+        return;
+    }
+    let pe = wincore::pe::is_winpe();
+    start_job(
+        JobKind::Browse,
+        &format!("Browse {} via {}", img.display(), out.display()),
+        Box::new(move |ui| {
+            let r = wincore::jobs::export_vhdx(&img, &out, true, ui)?;
+            if !pe {
+                for c in &r.letters {
+                    let _ = std::process::Command::new("explorer.exe").arg(format!("{c}:\\")).spawn();
+                }
+            }
+            Ok(format!(
+                "The image is attached read-only as disk {}{}.\n\nClose it with \"Detach test virtual disk...\" (Tools page) ({}) and delete the file when done.",
+                r.disk,
+                if r.letters.is_empty() { String::new() } else { format!(", volumes {}", r.letters.iter().map(|c| format!("{c}:")).collect::<Vec<_>>().join(" ")) },
+                out.display()
+            ))
+        }),
+    );
+}
+
+pub fn act_import(hwnd: HWND, input: PathBuf) {
+    let img = match imgcore::mrimg::MrImage::open(&input) {
+        Ok(i) => i,
+        Err(e) => {
+            info(hwnd, &format!("This Macrium image cannot be imported:\n\n{e}\n\nFallback: restore it with Macrium into a test virtual disk, then back that disk up here (see MACRIUM-IMPORT.md in the kit)."));
+            return;
+        }
+    };
+    let preset = with_app(|a| combo_sel(a.c.preset)).unwrap_or(2);
+    let presets = [wincore::jobs::Preset::Fast, wincore::jobs::Preset::Balanced, wincore::jobs::Preset::Max, wincore::jobs::Preset::Ultra];
+    let stem = input.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "macrium".into());
+    let Some(out) = file_dialog(hwnd, true, "Save the converted image as", IMG_FILTER, "cimg", &format!("{stem}.cimg")) else { return };
+    let mut msg = format!("{}\n\n", wincore::jobs::mrimg_summary(&img).join("\n"));
+    msg.push_str(&format!(
+        "Output: {}\nNeeds up to {} of free space. The Macrium file is only read; every block is checked against its MD5, and the new image is verified afterwards. Then restore it with \"Restore image to disk...\".",
+        out.display(),
+        fmt_bytes(img.stored_bytes())
+    ));
+    if !ask(hwnd, &Ask { title: "Convert this Macrium image?", body: &msg, warnings: &[], yes: "Convert", no: "Cancel", danger: false }) {
+        return;
+    }
+    let p = presets[preset.min(3)];
+    start_job(
+        JobKind::Import,
+        &format!("Import {} to {}", input.display(), out.display()),
+        Box::new(move |ui| {
+            let r = wincore::jobs::import_mrimg(&input, &out, p, true, ui)?;
+            Ok(format!(
+                "Import finished and verified: {} of data stored in {} ({:.2}x) in {}.\n{}",
+                fmt_bytes(r.data_bytes),
+                fmt_bytes(r.file_bytes),
+                r.data_bytes as f64 / r.file_bytes.max(1) as f64,
+                fmt_dur(r.seconds),
+                out.display()
+            ))
+        }),
+    );
+}
+
+pub fn act_verify(img: PathBuf) {
+    start_job(
+        JobKind::Verify,
+        &format!("Verify {}", img.display()),
+        Box::new(move |ui| {
+            if wincore::jobs::is_mrimg(&img) {
+                let m = imgcore::mrimg::MrImage::open(&img).map_err(|e| format!("cannot open the image: {e}"))?;
+                wincore::jobs::verify_mrimg(&m, ui)?;
+            } else {
+                wincore::jobs::verify(&img, ui)?;
+            }
+            Ok(format!("The image is intact: {}", img.display()))
+        }),
+    );
+}
+
+/// Restore / clone onto a disk smaller than the source's layout: shows the shrink plan and runs it.
+pub fn shrink_job(hwnd: HWND, src: wincore::shrink::ShrinkSource, n: u32) {
+    let clone = matches!(src, wincore::shrink::ShrinkSource::Disk(_));
+    let what = match &src {
+        wincore::shrink::ShrinkSource::Disk(s) => format!("Clone disk {s}"),
+        wincore::shrink::ShrinkSource::Image(p) | wincore::shrink::ShrinkSource::Mrimg(p) => format!("Restore {}", p.display()),
+    };
+    let Some((prep, readback)) = dialogs::shrink_restore(hwnd, src, n) else {
+        log_line(&format!("{} cancelled at the confirmation screen; nothing was written", if clone { "clone" } else { "restore" }));
+        return;
+    };
+    start_job(
+        if clone { JobKind::Clone } else { JobKind::Restore },
+        &format!("{what} to disk {n} (shrunk)"),
+        Box::new(move |ui| {
+            let (r, msg) = wincore::shrink::restore_shrink(&prep, readback, ui)?;
+            if !r.boot.is_empty() {
+                *HW_OFFER.lock().unwrap() = Some(n);
+            }
+            let msg = msg[..1].to_uppercase() + &msg[1..];
+            let mut s = format!(
+                "{} finished: {} written to disk {n} in {}.\n{msg}.",
+                if clone { "Clone" } else { "Restore" },
+                fmt_bytes(r.data_bytes + r.zero_bytes),
+                fmt_dur(r.seconds)
+            );
+            if let Some(g) = &r.grow {
+                s.push_str(&format!("\nGrow: {g}"));
+            }
+            s.push_str(&readback_line(&r));
+            Ok(s)
+        }),
+    );
+}
+
+pub fn act_restore(hwnd: HWND) {
+    let Some(d) = selected_disk() else { return };
+    // The image chosen on the page; none yet (or its drive was unplugged): ask now.
+    let chosen = with_app(|a| a.image.as_ref().map(|e| e.path.clone())).flatten().filter(|p| p.is_file());
+    let Some(img) = chosen.or_else(|| choose_image(hwnd)) else { return };
+    if img.extension().is_some_and(|e| e.eq_ignore_ascii_case("mrimg")) {
+        // Macrium image: written straight onto the disk, no conversion to .cimg.
+        let src = wincore::shrink::ShrinkSource::Mrimg(img.clone());
+        if wincore::shrink::needs_shrink_src(&src, d.number) {
+            shrink_job(hwnd, src, d.number);
+            return;
+        }
+        let Some((prep, verify_first, readback)) = dialogs::confirm_mrimg_restore(hwnd, &img, d.number) else {
+            log_line("restore cancelled at the confirmation screen; nothing was written");
+            return;
+        };
+        let n = d.number;
+        start_job(
+            JobKind::Restore,
+            &format!("Restore Macrium image {} to disk {n}", img.display()),
+            Box::new(move |ui| {
+                let r = wincore::jobs::restore_mrimg(&prep, verify_first, false, readback, ui)?;
+                if !r.boot.is_empty() {
+                    *HW_OFFER.lock().unwrap() = Some(n);
+                }
+                let mut s = format!("Restore finished: {} restored to disk {n} in {}.", fmt_bytes(r.data_bytes + r.zero_bytes), fmt_dur(r.seconds));
+                s.push_str(&readback_line(&r));
+                if let Some(g) = r.grow {
+                    s.push_str(&format!("\nGrow: {g}"));
+                }
+                Ok(s)
+            }),
+        );
+        return;
+    }
+    if wincore::shrink::needs_shrink(&img, d.number) {
+        // The layout does not fit: offer shrink on restore instead of a refused summary.
+        shrink_job(hwnd, wincore::shrink::ShrinkSource::Image(img), d.number);
+        return;
+    }
+    let Some((prep, verify_first, readback)) = dialogs::confirm_restore(hwnd, &img, d.number) else {
+        log_line("restore cancelled at the confirmation screen; nothing was written");
+        return;
+    };
+    let n = d.number;
+    start_job(
+        JobKind::Restore,
+        &format!("Restore {} to disk {n}", img.display()),
+        Box::new(move |ui| {
+            let r = wincore::jobs::restore_to_disk(&prep, verify_first, false, readback, ui)?;
+            if !r.boot.is_empty() {
+                *HW_OFFER.lock().unwrap() = Some(n);
+            }
+            let mut s = format!(
+                "Restore finished: {} restored to disk {n} in {}.",
+                fmt_bytes(r.data_bytes + r.zero_bytes),
+                fmt_dur(r.seconds)
+            );
+            if let Some(g) = &r.grow {
+                s.push_str(&format!("\nGrow: {g}"));
+            }
+            s.push_str(&readback_line(&r));
+            s.push_str(&format!("\nA log was written to {}.restore.log", prep.image_path.display()));
+            Ok(s)
+        }),
+    );
+}
+
+pub fn act_apply(hwnd: HWND) {
+    let Some(d) = selected_disk() else { return };
+    let Some(prep) = dialogs::apply_wim(hwnd, d.number) else {
+        log_line("apply cancelled at the confirmation screen; nothing was written");
+        return;
+    };
+    let n = d.number;
+    start_job(
+        JobKind::Apply,
+        &format!("Apply {} (index {}) to disk {n}", prep.wim.display(), prep.image.index),
+        Box::new(move |ui| wincore::wim::apply_to_disk(&prep, ui)),
+    );
+}
+
+pub fn act_newvhd(hwnd: HWND) {
+    let Some(n) = dialogs::new_test_disk(hwnd) else { return };
+    refresh_disks();
+    set_page(Page::Restore);
+    select_disk(n);
+}
+
+pub fn act_detach(hwnd: HWND) {
+    let Some(p) = file_dialog(hwnd, false, "Choose the test virtual disk to detach", &[("Virtual disks (*.vhdx)", "*.vhdx")], "vhdx", "") else { return };
+    match wincore::vhd::detach(&p) {
+        Ok(()) => {
+            log_line(&format!("detached {}", p.display()));
+            refresh_disks();
+            info(hwnd, &format!("Detached {}.\nIt can now be used by a Hyper-V virtual machine.", p.display()));
+        }
+        Err(e) => error(hwnd, &format!("Could not detach {}:\n{e}", p.display())),
+    }
+}
+
+/// Question for stopping a running job: title, what happens, button.
+pub fn stop_question(kind: JobKind) -> (&'static str, &'static str, &'static str) {
+    match kind {
+        JobKind::Usb => (
+            "Stop writing the rescue USB?",
+            "While the rescue media is still being built, nothing has been written to the stick yet. Once writing has started, the stick is left incomplete until it is written again.",
+            "Stop",
+        ),
+        JobKind::Clone => ("Stop the clone?", "The target disk will be left incomplete and unusable until it is cloned or restored again.", "Stop the clone"),
+        JobKind::Restore => (
+            "Stop the restore?",
+            "The target disk will be left incomplete and unusable until it is restored again. Starting the same restore again continues where it stopped.",
+            "Stop the restore",
+        ),
+        JobKind::Rescue => ("Stop building the rescue ISO?", "The unfinished file is not usable.", "Stop"),
+        JobKind::Apply => ("Stop applying the image?", "The target disk will be left incomplete and will not boot.", "Stop"),
+        JobKind::Repair => ("Stop this task?", "The disk's boot files or drivers may be left incomplete. Run the task again before starting from that disk.", "Stop"),
+        JobKind::Import => ("Stop the conversion?", "The unfinished image file is deleted. The Macrium image is not changed.", "Stop"),
+        JobKind::Backup => ("Stop the backup?", "The unfinished image file is deleted. The disk itself is not affected.", "Stop the backup"),
+        JobKind::Browse => ("Stop opening the image?", "The unfinished virtual disk file is not usable.", "Stop"),
+        JobKind::SaveDrivers => ("Stop saving the drivers?", "The rescue stick keeps the drivers saved so far.", "Stop"),
+        JobKind::Verify | JobKind::Drivers => ("Please wait", "This task cannot be interrupted; it finishes on its own.", "OK"),
+    }
+}
+
+pub fn act_cancel(hwnd: HWND) {
+    let Some(kind) = with_app(|a| a.job.as_ref().map(|j| j.kind)).flatten() else { return };
+    if !can_stop(kind) {
+        return;
+    }
+    let (title, body, yes) = stop_question(kind);
+    if ask(hwnd, &Ask { title, body, warnings: &[], yes, no: "Keep running", danger: true }) {
+        with_app(|a| {
+            if let Some(j) = &a.job {
+                // Another job cannot have started meanwhile: this window was blocked.
+                j.cancel.store(true, Ordering::Relaxed);
+                append_line(a.c.log, "cancelling...");
+                set_text(a.c.detail, "Stopping...");
+            }
+        });
+    }
+}
+
+pub fn act_tool(hwnd: HWND) {
+    if wincore::pe::is_winpe() {
+        let r = std::process::Command::new("cmd.exe").args(["/c", "start", "Command prompt", "cmd.exe", "/k", "cd /d X:\\"]).spawn();
+        if let Err(e) = r {
+            error(hwnd, &format!("Cannot start the command prompt: {e}"));
+        }
+        return;
+    }
+    let Some(opts) = dialogs::rescue_iso(hwnd) else { return };
+    start_job(
+        JobKind::Rescue,
+        &format!("Create rescue ISO {}", opts.out.display()),
+        Box::new(move |ui| {
+            let r = wincore::rescue::build_iso(&opts, ui)?;
+            Ok(format!(
+                "Rescue ISO created: {} ({}) in {}.\n\n{}\n\nWrite it to a USB stick with \"Create rescue USB...\".",
+                opts.out.display(),
+                fmt_bytes(r.iso_bytes),
+                fmt_dur(r.seconds),
+                r.summary.join("\n")
+            ))
+        }),
+    );
+}
+
+pub fn start_driver_load() {
+    start_job(
+        JobKind::Drivers,
+        "Loading drivers from the drivers folder (if any)",
+        Box::new(|ui| {
+            let lines = wincore::pe::load_drivers();
+            for l in &lines {
+                ui.message(l);
+            }
+            Ok(format!("{} driver(s) processed", lines.len()))
+        }),
+    );
+}
+
+pub fn date_stamp() -> String {
+    let st = unsafe {
+        let mut t: windows_sys::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t);
+        t
+    };
+    format!("{:04}{:02}{:02}-{:02}{:02}", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute)
+}
+
+/// Result-box line for a restore/clone read-back.
+pub fn readback_line(r: &wincore::jobs::RestoreOutcome) -> String {
+    r.delta.map(|d| format!("\nOnly what differed was written ({}).", wincore::jobs::delta_result(d))).unwrap_or_default()
+        + &(match r.readback {
+        Some(c) => format!("\nRead back from the disk and compared: {} identical.", fmt_bytes(c)),
+        None => "\n(The disk was not read back.)".to_string(),
+    })
+    + &r.bootrefs.as_ref().map(|b| format!("\nBoot entries: {b}")).unwrap_or_default()
+    // Rescue environment: may the restored Windows fail to start on this PC?
+    + &r.boot.iter().chain(&r.secure_boot).map(|l| format!("\n\nWARNING: {l}")).collect::<String>()
+}

@@ -1,5 +1,7 @@
 # Test: restore onto another PC ("New hardware...")
 
+The interface changed on 2026-12-21: `UI-TEST.md` says where each button is now.
+
 What it does: after a restore (or clone) onto the disk of a *different* PC, it makes that
 Windows able to start there. It adds drivers from a folder (DISM, offline), and switches the
 storage drivers (AHCI `storahci`, NVMe `stornvme`, plus those of this PC's controllers) to

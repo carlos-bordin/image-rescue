@@ -1,5 +1,7 @@
 # Windows image (.wim / .esd) test (run by the owner on the test machine)
 
+The interface changed on 2026-12-21: `UI-TEST.md` says where each button is now.
+
 Goal: apply a Windows image file onto a disk and boot it. Image Rescue erases the disk, creates
 the UEFI layout (EFI system 260 MiB FAT32, MSR 16 MiB, Windows NTFS for the rest), applies the
 chosen edition with DISM and installs the boot files with bcdboot. UEFI/GPT only for now.

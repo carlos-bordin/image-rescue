@@ -1,0 +1,143 @@
+//! Question window with the action as the button text ("Back up", "Stop the restore"), instead
+//! of OK/Cancel message boxes. Its state is its own, so it may open over any other window.
+
+use crate::theme::{self, Role};
+use crate::w::*;
+use std::cell::Cell;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const CLASS: &str = "ImageRescueAsk";
+const ID_YES: i32 = 100;
+const ID_NO: i32 = 2;
+
+pub struct Ask<'a> {
+    pub title: &'a str,
+    pub body: &'a str,
+    /// Shown in red under the text.
+    pub warnings: &'a [String],
+    pub yes: &'a str,
+    pub no: &'a str,
+    /// The action loses data: red button.
+    pub danger: bool,
+}
+
+unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if let Some(r) = theme::paint_message(msg, wp, lp) {
+        return r;
+    }
+    match msg {
+        WM_COMMAND => {
+            let yes = GetDlgItem(h, ID_YES);
+            let answer = match (wp & 0xFFFF) as i32 {
+                ID_YES => true,
+                // Enter without a pushed button: only the focused button counts.
+                1 => GetFocus() == yes,
+                ID_NO => false,
+                _ => return 0,
+            };
+            let p = GetWindowLongPtrW(h, GWLP_USERDATA) as *const Cell<bool>;
+            if !p.is_null() {
+                (*p).set(answer);
+            }
+            DestroyWindow(h);
+            0
+        }
+        _ => DefWindowProcW(h, msg, wp, lp),
+    }
+}
+
+pub fn register() {
+    let class = wide(CLASS);
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(proc_),
+        hInstance: hinstance(),
+        hCursor: unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW) },
+        hbrBackground: theme::brush(theme::WHITE),
+        lpszClassName: class.as_ptr(),
+        ..unsafe { std::mem::zeroed() }
+    };
+    unsafe { RegisterClassExW(&wc) };
+}
+
+/// Asks and waits. Closing the window or Esc = no; "no" has the keyboard focus.
+pub fn ask(owner: HWND, a: &Ask) -> bool {
+    let s = dpi_scale(owner);
+    let px = |v: f32| (v * s).round() as i32;
+    let f = theme::fonts(s);
+    let mut work: RECT = unsafe { std::mem::zeroed() };
+    unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut _, 0) };
+    let m = px(20.0);
+    let w = px(600.0).min(work.right - work.left - px(20.0));
+    let inner = w - 2 * m;
+    let warn = a.warnings.join("\n\n");
+    let title_h = theme::text_size(owner, a.title, f.title, inner).1;
+    let mut body_h = theme::text_size(owner, a.body, f.body, inner).1 + px(4.0);
+    let mut warn_h = if warn.is_empty() { 0 } else { theme::text_size(owner, &warn, f.body, inner).1 + px(4.0) };
+    let rest = m + title_h + px(12.0) + if warn_h > 0 { px(12.0) } else { 0 } + px(20.0) + px(32.0) + m;
+    // Too long for the screen: the text scrolls.
+    let room = (work.bottom - work.top) - px(60.0) - rest;
+    let scroll = body_h + warn_h > room;
+    if scroll {
+        warn_h = warn_h.min(room / 2);
+        body_h = body_h.min(room - warn_h);
+    }
+    let client_h = rest + body_h + warn_h;
+    let answer = Cell::new(false);
+    unsafe {
+        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+        let mut r = RECT { left: 0, top: 0, right: w, bottom: client_h };
+        windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi(&mut r, style, 0, WS_EX_DLGMODALFRAME, (s * 96.0) as u32);
+        let (ww, hh) = (r.right - r.left, r.bottom - r.top);
+        let mut o: RECT = std::mem::zeroed();
+        GetWindowRect(owner, &mut o);
+        let x = (o.left + (o.right - o.left - ww) / 2).clamp(work.left, (work.right - ww).max(work.left));
+        let y = (o.top + (o.bottom - o.top - hh) / 3).clamp(work.top, (work.bottom - hh).max(work.top));
+        let (class, caption) = (wide(CLASS), wide(crate::APP_TITLE));
+        let h = CreateWindowExW(WS_EX_DLGMODALFRAME, class.as_ptr(), caption.as_ptr(), style, x, y, ww, hh, owner, std::ptr::null_mut(), hinstance(), std::ptr::null());
+        if h.is_null() {
+            return false;
+        }
+        SetWindowLongPtrW(h, GWLP_USERDATA, &answer as *const Cell<bool> as isize);
+        let block = |t: &str| if scroll { edit(h, &t.replace('\n', "\r\n"), 0, true) } else { label(h, t) };
+        let title = label(h, a.title);
+        let body = block(a.body);
+        let warning = (!warn.is_empty()).then(|| block(&warn));
+        let yes = button(h, a.yes, ID_YES);
+        let no = button(h, a.no, ID_NO);
+        set_font_all(h, f.body);
+        send(title, WM_SETFONT, f.title as usize, 1);
+        theme::set_role(yes, if a.danger { Role::Danger } else { Role::Primary });
+        let mut y = m;
+        place(title, m, y, inner, title_h);
+        y += title_h + px(12.0);
+        place(body, m, y, inner, body_h);
+        y += body_h;
+        if let Some(l) = warning {
+            theme::set_role(l, Role::Warning);
+            y += px(12.0);
+            place(l, m, y, inner, warn_h);
+            y += warn_h;
+        }
+        y += px(20.0);
+        let bw = |t: &str| (theme::text_size(h, t, f.body, 4000).0 + px(36.0)).max(px(110.0));
+        let (yw, nw) = (bw(a.yes), bw(a.no));
+        place(no, w - m - nw, y, nw, px(32.0));
+        place(yes, w - m - nw - px(8.0) - yw, y, yw, px(32.0));
+        EnableWindow(owner, 0);
+        ShowWindow(h, SW_SHOW);
+        SetFocus(no);
+        let mut msg: MSG = std::mem::zeroed();
+        while IsWindow(h) != 0 && GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            if IsDialogMessageW(h, &msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        EnableWindow(owner, 1);
+        SetForegroundWindow(owner);
+    }
+    answer.get()
+}

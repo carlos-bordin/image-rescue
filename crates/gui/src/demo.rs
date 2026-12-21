@@ -1,0 +1,112 @@
+//! Made-up disks, images and job states, to look at the screens without administrator rights
+//! or real disks (`cargo build -p gui --features demo`). Never part of a normal build.
+//! `IR_DEMO=<page>`: backup, restore, images, repair, media, tools, running, done, failed, ask.
+
+use super::*;
+use wincore::disk::{Partition, Style};
+use wincore::diskview::{describe, PartKind};
+
+const G: u64 = 1 << 30;
+const M: u64 = 1 << 20;
+
+fn disk(number: u32, size: u64, model: &str, serial: &str, bus: u32, parts: &[(u64, PartKind, Option<char>, &str, u64, &str)]) -> DiskRow {
+    let mut at = M;
+    let mut partitions = Vec::new();
+    for (i, p) in parts.iter().enumerate() {
+        partitions.push(Partition { number: i as u32 + 1, offset: at, len: p.0, type_guid: String::new(), mbr_type: 7, name: String::new() });
+        at += p.0;
+    }
+    let info = DiskInfo { number, size, sector_size: 512, style: Style::Gpt, vendor: String::new(), model: model.into(), serial: serial.into(), bus_type: bus, removable: false, partitions };
+    let mut views = describe(&info, &[]);
+    for (v, p) in views.iter_mut().zip(parts) {
+        v.kind = p.1;
+        v.letter = p.2;
+        v.label = p.3.into();
+        v.fs = "NTFS".into();
+        v.used = (p.4 > 0).then_some(p.4);
+        v.windows = p.5.into();
+    }
+    DiskRow { info, parts: views, status: String::new(), restorable: false, system: false }
+}
+
+pub fn disks() -> Vec<DiskRow> {
+    use PartKind::*;
+    let win = "Windows 11 Pro 24H2 (build 26100.2894), computer OFFICE-PC";
+    let mut a = disk(
+        0,
+        954 * G,
+        "Samsung SSD 990 PRO 1TB",
+        "S6Z1NJ0W",
+        17,
+        &[(200 * M, System, None, "", 32 * M, ""), (16 * M, Reserved, None, "", 0, ""), (700 * G, Data, Some('C'), "Windows", 412 * G, ""), (200 * G, Data, Some('D'), "Data", 90 * G, ""), (900 * M, Recovery, None, "", 700 * M, "")],
+    );
+    a.status = "Protected: holds the running Windows, running program, system (boot) partition".into();
+    a.system = true;
+    let mut b = disk(1, 477 * G, "ADATA SM2P41C3Q", "0000_707C", 17, &[(512 * M, System, None, "", 30 * M, ""), (163 * G, Data, Some('E'), "", 92 * G, win), (948 * M, Recovery, None, "", 800 * M, "")]);
+    b.status = "Physical disk: backup only here (restore it from the rescue USB)".into();
+    let mut c = disk(2, 64 * G, "Msft Virtual Disk", "", wincore::target::BUS_FILE_BACKED_VIRTUAL, &[]);
+    c.status = "Virtual disk (VHD/VHDX): can be a restore target".into();
+    c.restorable = true;
+    let mut d = disk(3, 58 * G, "SanDisk Ultra USB 3.0", "4C5300", 7, &[(2 * G, Data, Some('F'), "RESCUE", G, ""), (56 * G, Data, Some('G'), "Images", 40 * G, "")]);
+    d.status = "Protected: holds the rescue media".into();
+    vec![a, b, c, d]
+}
+
+pub fn images() -> Vec<ImageEntry> {
+    let e = |p: &str, t: u64, s: &str, w: &str, b: u64| ImageEntry { path: p.into(), mrimg: p.ends_with("mrimg"), file_bytes: b, taken_unix: t, source: s.into(), windows: w.into(), problem: String::new() };
+    vec![
+        e("G:\\Images\\disk1-20261214-2007.cimg", 1797289666, "ADATA SM2P41C3Q (476.94 GiB)", "Windows 11 Pro 24H2 (build 26100.2894), computer OFFICE-PC", 58 * G),
+        e("G:\\Images\\office-00-00.mrimg", 1797206400, "ADATA SM2P41C3Q (476.94 GiB), Macrium Reflect 8.0.6353", "", 61 * G),
+    ]
+}
+
+pub fn show(hwnd: HWND) {
+    let what = std::env::var("IR_DEMO").unwrap_or_default();
+    let page = match what.as_str() {
+        "restore" => Page::Restore,
+        "images" => Page::Images,
+        "repair" => Page::Repair,
+        "media" => Page::Media,
+        "tools" => Page::Tools,
+        _ => Page::Backup,
+    };
+    set_page(page);
+    if what == "restore" {
+        set_image(images().remove(0));
+        select_disk(2);
+    }
+    if what == "ask" {
+        let w = ["WARNING: the image is saved on the disk that is being backed up; if that disk fails, the image is lost too".to_string()];
+        ask(hwnd, &Ask {
+            title: "Back up disk 1?",
+            body: "ADATA SM2P41C3Q, 476.94 GiB\n\nSave to: G:\\Images\\disk1-20261214-2007.cimg\nFormat: Image Rescue image (.cimg). Compression: Maximum.\n\nIn use on the disk: 93.31 GiB. Free at the destination: 212.00 GiB.\n\nThe disk is only read (a VSS snapshot is used for NTFS volumes). The image is verified afterwards.",
+            warnings: &w,
+            yes: "Back up",
+            no: "Cancel",
+            danger: false,
+        });
+    }
+    if matches!(what.as_str(), "running" | "done" | "failed") {
+        let end = what.clone();
+        start_job(
+            JobKind::Backup,
+            "Back up disk 1 to G:\\Images\\disk1-20261214-2007.cimg",
+            Box::new(move |ui| {
+                for l in ["planning disk 1 (VSS snapshot)...", "partition 1 FAT32 512.00 MiB: stored 30.10 MiB, excluded 0.00 B", "partition 2 NTFS 163.39 GiB: stored 92.15 GiB, excluded 36.46 GiB"] {
+                    ui.message(l);
+                }
+                ui.progress(Stage::Backup, 0, 93 * G);
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                ui.progress(Stage::Backup, 39 * G, 93 * G);
+                match end.as_str() {
+                    "running" => {
+                        std::thread::sleep(std::time::Duration::from_secs(60));
+                        Err("demo".into())
+                    }
+                    "failed" => Err("read error on disk 1 at 41875931136: the device is not ready (os error 21)".into()),
+                    _ => Ok("Backup finished and verified: 93.31 GiB of data stored in 58.20 GiB (1.60x) in 00:44:22.\nG:\\Images\\disk1-20261214-2007.cimg".into()),
+                }
+            }),
+        );
+    }
+}

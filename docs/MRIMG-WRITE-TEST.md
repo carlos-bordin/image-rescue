@@ -1,5 +1,7 @@
 # Test steps: back up to a Macrium Reflect image (.mrimg)
 
+The interface changed on 2026-12-21: `UI-TEST.md` says where each button is now.
+
 For the test machine (not the dev PC), with Macrium Reflect 8 installed there (Free is enough).
 Write only to a **spare** disk. Note anything different from what is expected (a photo of the
 screen is enough).
@@ -12,9 +14,9 @@ opening, browsing and restoring such an image, and Windows booting after that re
 
 ## A. Back up to .mrimg (desktop)
 
-1. Start `ImageRescue.exe`, select the Windows system disk, click "Back up disk...".
-2. In the save dialog choose the file type "Macrium Reflect images (*.mrimg)" and leave the
-   suggested name as it is (it still shows `.cimg`). Save it on another disk (not the spare disk).
+1. Start `ImageRescue.exe`. On the Back up page select the Windows system disk, set Format to
+   "Macrium Reflect (.mrimg)" and click "Back up disk N...".
+2. The suggested name ends in `.mrimg`. Save it on another disk (not the spare disk).
 3. The confirmation should show the name ending in `.mrimg` and "Format: Macrium Reflect image
    (.mrimg). Compression: High" ("Medium" with the Fast preset). If it says `.cimg`, note it,
    cancel, and type a name ending in `.mrimg` instead. Run it. Expect "writing Macrium Reflect image <16 hex digits> (compression high)",
@@ -41,5 +43,6 @@ opening, browsing and restoring such an image, and Windows booting after that re
 
 ## D. Image Rescue still reads it
 
-1. In `ImageRescue.exe`: "Verify image..." on the file from A: expect OK.
+1. In `ImageRescue.exe`, Images page: select the file from A ("Add a file..." if it is not listed),
+   "Verify": expect "Done".
 2. Optional: "Restore image to disk..." with the `.mrimg` onto the spare disk; it should boot too.

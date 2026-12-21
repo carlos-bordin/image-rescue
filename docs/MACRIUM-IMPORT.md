@@ -1,5 +1,7 @@
 # Bring a Macrium Reflect image (.mrimg) into Image Rescue (run by the owner on the test machine)
 
+The interface changed on 2026-12-21: `UI-TEST.md` says where each button is now.
+
 ## A0. Restore the .mrimg straight onto a disk (newest, simplest)
 
 No conversion: Image Rescue reads the Macrium image and writes it directly onto the target disk.

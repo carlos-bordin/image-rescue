@@ -1,5 +1,7 @@
 # Test steps: improvement batch 1 (backup checks, image list, faster restore, resume, network drops, drivers)
 
+The interface changed on 2026-12-21: `UI-TEST.md` says where each button is now.
+
 For the test machine (not the dev PC). Everything is GUI clicks in `ImageRescue.exe` from this kit,
 on the desktop or in the rescue environment (rescue USB made from this kit's ISO with "Create
 rescue USB..."). Restore only onto a **spare** disk. Each step says what to look for; note anything
@@ -76,7 +78,7 @@ different (a photo of the screen is enough).
 
 ## G. Save this PC's drivers to the stick (desktop)
 
-1. Plug in the rescue stick, click "Save drivers to stick" (second button row), OK.
+1. Plug in the rescue stick, click "Save drivers to stick" (Rescue media page), "Save drivers".
    Expect: "N driver package(s) for this PC in E:\drivers\saved\<computer name> ..." listing e.g.
    the network and storage drivers that are not Microsoft's (a PC that only uses Windows' own
    drivers gets "no driver packages ... to save"). A second click says "already saved".

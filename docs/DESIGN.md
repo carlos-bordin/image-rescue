@@ -161,6 +161,8 @@ Improvement batch 2 (2026-12-13, the "next tier" of `07-feature-improvements.md`
 - BitLocker in the rescue environment (L1 + I3): unlock with the 48-digit recovery key (never stored or logged), then the decrypted volume is backed up (stored decrypted, as from Windows). Media carry WinPE-WMI + WinPE-SecureStartup.
 Owner test steps: `docs/BATCH2-TEST.md`.
 
+UI overhaul (2026-12-21, owner: "overhaul the UI/UX"): sidebar with a page per task (Back up, Restore, Images, Repair, Rescue media, Tools, Activity) instead of 17 equal buttons; disks as cards with a partition map (`wincore::diskview`: letter, label, used space, Windows); a grey card says why a disk cannot be written to; progress, result and log on the Activity page instead of message boxes; questions name the action on the button (`ask.rs`), red when data is lost. Still plain Win32: real controls (keyboard, screen readers) with GDI painting of our own (`theme.rs`), so it looks the same in Windows PE, where there is no theme service and Segoe UI exists in italics only (`w::font` then takes Tahoma). Light colors only; dark mode not done. The restore gates, summaries and the typed disk number are unchanged. `.mrimg` files can be verified in the GUI. Owner steps: `docs/UI-TEST.md`.
+
 Next: restore layout engine (target larger/smaller, backup GPT relocation, GPT/MBR, boot repair, driver injection); boot test of a restored system image in a Hyper-V VM; ISO builder; GUI. Macrium runtime pass in VM before GUI.
 
 ## 11. Build order

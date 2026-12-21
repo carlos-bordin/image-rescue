@@ -1,4 +1,4 @@
-//! Modal windows: restore confirmation and "new test virtual disk".
+//! Modal windows: restore, clone and other confirmations, rescue media, network folder, image list.
 
 use crate::w::*;
 use std::any::Any;
@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use wincore::jobs::{fmt_bytes, ClonePrep, RestorePrep};
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Gdi::{COLOR_BTNFACE, HBRUSH};
+use crate::theme::{self, Role};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 
@@ -33,6 +33,10 @@ trait Dialog: Any {
     fn into_any(self: Box<Self>) -> Box<dyn Any>;
     /// After the UI font is set (e.g. monospace for summaries).
     fn fonts(&mut self, _s: f32) {}
+    /// The OK button overwrites a disk (drawn red).
+    fn danger(&self) -> bool {
+        false
+    }
 }
 
 thread_local! {
@@ -40,6 +44,10 @@ thread_local! {
 }
 
 unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // Before the dialog state: these arrive while it is in use (a control changed by `command`).
+    if let Some(r) = theme::paint_message(msg, wp, lp) {
+        return r;
+    }
     let handled = DLG.with(|d| {
         let Ok(mut g) = d.try_borrow_mut() else { return None };
         let dlg = g.as_mut()?;
@@ -85,7 +93,7 @@ pub fn register() {
         lpfnWndProc: Some(proc_),
         hInstance: hinstance(),
         hCursor: unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW) },
-        hbrBackground: (COLOR_BTNFACE + 1) as usize as HBRUSH,
+        hbrBackground: theme::brush(theme::WHITE),
         lpszClassName: class.as_ptr(),
         ..unsafe { std::mem::zeroed() }
     };
@@ -100,13 +108,15 @@ fn run_modal(owner: HWND, title: &str, w: f32, hgt: f32, dlg: Box<dyn Dialog>) -
     let t = wide(title);
     let mut rc: RECT = unsafe { std::mem::zeroed() };
     unsafe { GetWindowRect(owner, &mut rc) };
-    let (ww, hh) = ((w * s) as i32, (hgt * s) as i32);
+    let mut work: RECT = unsafe { std::mem::zeroed() };
+    unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut _, 0) };
+    let (ww, hh) = (((w * s) as i32).min(work.right - work.left), ((hgt * s) as i32).min(work.bottom - work.top));
     let h = unsafe {
         CreateWindowExW(
             WS_EX_DLGMODALFRAME,
             class.as_ptr(),
             t.as_ptr(),
-            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
+            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN,
             rc.left + ((rc.right - rc.left) - ww) / 2,
             rc.top + ((rc.bottom - rc.top) - hh) / 3,
             ww,
@@ -123,6 +133,11 @@ fn run_modal(owner: HWND, title: &str, w: f32, hgt: f32, dlg: Box<dyn Dialog>) -
         }
     });
     set_font_all(h, ui_font(s));
+    let danger = DLG.with(|d| d.borrow().as_ref().is_some_and(|dl| dl.danger()));
+    let ok = unsafe { GetDlgItem(h, ID_OK) };
+    if !ok.is_null() {
+        theme::set_role(ok, if danger { Role::Danger } else { Role::Primary });
+    }
     DLG.with(|d| {
         if let Some(dl) = d.borrow_mut().as_mut() {
             dl.fonts(s);
@@ -324,6 +339,10 @@ impl ConfirmRestore {
 }
 
 impl Dialog for ConfirmRestore {
+    fn danger(&self) -> bool {
+        true
+    }
+
     fn fonts(&mut self, s: f32) {
         send(self.summary, WM_SETFONT, mono_font(s) as usize, 1);
     }
@@ -362,6 +381,7 @@ impl Dialog for ConfirmRestore {
         self.typed_label = label(h, "");
         self.typed = edit(h, "", ID_TYPED, false);
         self.warn = label(h, "");
+        theme::set_role(self.warn, Role::Warning);
         self.ok = button(h, "", ID_OK);
         self.cancel = button(h, "Cancel", ID_CANCEL);
         self.recompute();
@@ -889,6 +909,10 @@ impl ApplyWim {
 }
 
 impl Dialog for ApplyWim {
+    fn danger(&self) -> bool {
+        true
+    }
+
     fn fonts(&mut self, s: f32) {
         send(self.summary, WM_SETFONT, mono_font(s) as usize, 1);
     }
@@ -903,6 +927,7 @@ impl Dialog for ApplyWim {
         self.typed_label = label(h, "");
         self.typed = edit(h, "", ID_TYPED, false);
         self.warn = label(h, "");
+        theme::set_role(self.warn, Role::Warning);
         self.ok = button(h, &format!("Erase disk {} and apply", self.disk), ID_OK);
         self.cancel = button(h, "Cancel", ID_CANCEL);
         self.recompute();
@@ -1209,6 +1234,10 @@ impl ShrinkRestore {
 }
 
 impl Dialog for ShrinkRestore {
+    fn danger(&self) -> bool {
+        true
+    }
+
     fn fonts(&mut self, s: f32) {
         send(self.summary, WM_SETFONT, mono_font(s) as usize, 1);
     }
@@ -1435,6 +1464,10 @@ impl UsbWriter {
 }
 
 impl Dialog for UsbWriter {
+    fn danger(&self) -> bool {
+        true
+    }
+
     fn fonts(&mut self, s: f32) {
         send(self.summary, WM_SETFONT, mono_font(s) as usize, 1);
     }
@@ -1470,6 +1503,7 @@ impl Dialog for UsbWriter {
         self.typed_label = label(h, "");
         self.typed = edit(h, "", ID_TYPED, false);
         self.warn = label(h, "");
+        theme::set_role(self.warn, Role::Warning);
         self.ok = button(h, "Write", ID_OK);
         self.cancel = button(h, "Cancel", ID_CANCEL);
         if let Some(p) = &self.iso {
@@ -1974,6 +2008,16 @@ const ID_PICK_RESCAN: i32 = 331;
 
 /// Lists the images found on the drives (DESIGN 4: the tool discovers image drives itself),
 /// newest first, with when they were taken, the source disk and its Windows.
+pub const IMAGE_COLUMNS: [(&str, f32); 6] = [("Taken", 120.0), ("Image", 200.0), ("Source disk", 220.0), ("Windows", 330.0), ("Size", 80.0), ("Folder", 260.0)];
+
+/// One image as a row of the image lists.
+pub fn image_cells(e: &wincore::images::ImageEntry) -> [String; 6] {
+    let name = e.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let folder = e.path.parent().map(|p| p.display().to_string()).unwrap_or_default();
+    let what = if e.problem.is_empty() { e.windows.clone() } else { format!("cannot be read: {}", e.problem) };
+    [wincore::images::fmt_time(e.taken_unix), name, e.source.split_whitespace().collect::<Vec<_>>().join(" "), what, fmt_bytes(e.file_bytes), folder]
+}
+
 struct ImagePicker {
     mrimg: bool,
     title: String,
@@ -1994,10 +2038,7 @@ impl ImagePicker {
         self.entries = wincore::images::find_images().into_iter().filter(|e| self.mrimg || !e.mrimg).collect();
         lv_clear(self.list);
         for e in &self.entries {
-            let name = e.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            let folder = e.path.parent().map(|p| p.display().to_string()).unwrap_or_default();
-            let what = if e.problem.is_empty() { e.windows.clone() } else { format!("cannot be read: {}", e.problem) };
-            lv_add(self.list, &[wincore::images::fmt_time(e.taken_unix), name, e.source.clone(), what, fmt_bytes(e.file_bytes), folder]);
+            lv_add(self.list, &image_cells(e));
         }
         if !self.entries.is_empty() {
             let mut it: windows_sys::Win32::UI::Controls::LVITEMW = unsafe { std::mem::zeroed() };
@@ -2023,7 +2064,7 @@ impl Dialog for ImagePicker {
         self.list = lv_create(h, 0);
         let s = dpi_scale(h);
         let px = |v: f32| (v * s) as i32;
-        lv_columns(self.list, &[("Taken", px(120.0)), ("Image", px(200.0)), ("Source disk", px(220.0)), ("Windows", px(330.0)), ("Size", px(80.0)), ("Folder", px(260.0))]);
+        lv_columns(self.list, &IMAGE_COLUMNS.map(|(n, w)| (n, px(w))));
         self.other = button(h, "Choose a file...", ID_PICK_OTHER);
         self.rescan = button(h, "Search again", ID_PICK_RESCAN);
         self.ok = button(h, "OK", ID_OK);

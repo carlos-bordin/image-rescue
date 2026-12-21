@@ -1,5 +1,7 @@
 # Test steps: improvement batch 2 (stick update, shrink for clone, MBR WinRE, Secure Boot check, BitLocker, WinRE-based stick)
 
+The interface changed on 2026-12-21: `UI-TEST.md` says where each button is now.
+
 For the test machine (not the dev PC). Everything is GUI clicks in `ImageRescue.exe` from this kit,
 on the desktop or in the rescue environment (rescue USB made with "Create rescue USB..."). Write
 only to a **spare** disk and a stick you can erase. Each step says what to look for; note anything

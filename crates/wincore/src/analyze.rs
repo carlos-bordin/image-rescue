@@ -52,6 +52,41 @@ pub struct Plan {
     pub windows: Vec<(u32, crate::wininfo::WindowsInfo)>,
     /// Keep alive until the image is written; dropping deletes the snapshots.
     pub snapshot: Option<SnapshotSet>,
+    disk: u32,
+    /// FAT/exFAT tables as planned: partition, disk offset, length, MD5.
+    tables: Vec<(u32, u64, usize, [u8; 16])>,
+}
+
+impl Plan {
+    /// Call when the disk has been read. Deletes the snapshots, and returns warnings about FAT
+    /// and exFAT partitions that changed meanwhile (they are read live, without a snapshot).
+    pub fn finish(mut self, ok: bool) -> Vec<String> {
+        if let Some(s) = &mut self.snapshot {
+            s.succeeded = ok;
+        }
+        if !ok || self.tables.is_empty() {
+            return Vec::new();
+        }
+        let mut changed: Vec<u32> = Vec::new();
+        match RawDisk::open_disk(self.disk) {
+            Ok(mut raw) => {
+                for (part, off, len, md5) in &self.tables {
+                    let mut b = vec![0u8; *len];
+                    let same = raw.read_at(*off, &mut b).is_ok() && imgcore::mrimg::md5(&b) == *md5;
+                    if !same && !changed.contains(part) {
+                        changed.push(*part);
+                    }
+                }
+            }
+            Err(e) => return vec![format!("could not check whether FAT partitions changed while they were read: {e}")],
+        }
+        changed
+            .iter()
+            .map(|p| {
+                format!("partition {p} (FAT/exFAT, read without a snapshot) was changed while it was being read: files written during that time may be damaged in the copy. Close the programs that use it and do it again")
+            })
+            .collect()
+    }
 }
 
 // ---------------------------------------------------------------- composite source
@@ -66,14 +101,30 @@ struct Range {
 /// Where a range of the disk image comes from.
 enum Backend {
     Disk(RawDisk),
+    /// A VSS snapshot device.
+    Snapshot(RawDisk),
     /// Synthesized bytes: zeros except the given patches (offset, bytes), backend-local.
     Mem(Vec<(u64, Vec<u8>)>),
 }
 
 impl Backend {
+    /// After a read error: why nothing can be read any more, or None when only that place failed.
+    /// Checked at the start, middle and end, since any one of them can be damaged itself.
+    fn gone(&mut self) -> Option<&'static str> {
+        let (d, why) = match self {
+            Backend::Disk(d) => (d, "the disk does not answer any more (disconnected or failed)"),
+            Backend::Snapshot(d) => (
+                d,
+                "Windows deleted the snapshot or the disk does not answer any more. Snapshots are deleted when their storage space runs out: free some space on that drive, close programs that write a lot, and try again",
+            ),
+            Backend::Mem(_) => return None,
+        };
+        all_fail(d).then_some(why)
+    }
+
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         match self {
-            Backend::Disk(d) => d.read_at(offset, buf),
+            Backend::Disk(d) | Backend::Snapshot(d) => d.read_at(offset, buf),
             Backend::Mem(patches) => {
                 buf.fill(0);
                 let end = offset + buf.len() as u64;
@@ -88,6 +139,14 @@ impl Backend {
             }
         }
     }
+}
+
+/// True when the first, middle and last block of `s` all fail to read.
+fn all_fail(s: &mut dyn BlockSource) -> bool {
+    const N: u64 = 4096;
+    let last = s.size().saturating_sub(N) / N * N;
+    let mut b = vec![0u8; N.min(s.size()) as usize];
+    [0, last / 2 / N * N, last].iter().all(|&at| s.read_at(at, &mut b).is_err())
 }
 
 pub struct CompositeSource {
@@ -129,7 +188,10 @@ impl BlockSource for CompositeSource {
             self.backends[b].read_at(at - base, &mut buf[done..done + n]).map_err(|e| {
                 let text = format!("read of {n} bytes at disk offset {at} (backend {b}, local {}): {e}", at - base);
                 // The error code is lost in the text; "bad sector" must stay recognizable.
-                if imgcore::is_bad_sector(&e) {
+                // A vanished disk or snapshot is not a bad sector: nothing after it can be read.
+                if let Some(why) = self.backends[b].gone() {
+                    io::Error::new(e.kind(), format!("{why} ({text})"))
+                } else if imgcore::is_bad_sector(&e) {
                     io::Error::new(e.kind(), imgcore::BadSector(text))
                 } else {
                     io::Error::new(e.kind(), text)
@@ -374,6 +436,7 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions) -> io::Result<Plan> {
     }
 
     let mut notes = Vec::new();
+    let mut tables = Vec::new();
     let mut windows = Vec::new();
     let mut backends: Vec<Backend> = vec![Backend::Disk(physical)];
     let mut ranges: Vec<Range> = Vec::new();
@@ -444,7 +507,7 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions) -> io::Result<Plan> {
                         } else {
                             None
                         };
-                        backends.push(Backend::Disk(rd));
+                        backends.push(if snap { Backend::Snapshot(rd) } else { Backend::Disk(rd) });
                         ranges.push(Range {
                             start: p.offset,
                             len: vol_bytes,
@@ -486,11 +549,15 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions) -> io::Result<Plan> {
         } else if opts.fat_used && matches!(fs[i], "FAT32" | "FAT" | "exFAT") {
             let map = match &mut backends[0] {
                 Backend::Disk(raw) => imgcore::fatmap::used_extents(p.len, &mut |o, b| raw.read_at(p.offset + o, b)),
-                Backend::Mem(_) => None,
+                _ => None,
             };
             match map {
                 Some(Ok(m)) => {
                     note.fs = m.fs.to_string();
+                    if m.dirty {
+                        warnings.push(format!("partition {}: {} was not closed properly (or is being written); its allocation table is used as it is", p.number, m.fs));
+                    }
+                    tables.extend(m.frozen.iter().map(|(o, b)| (p.number, p.offset + o, b.len(), imgcore::mrimg::md5(b))));
                     note.stored_bytes = m.extents.iter().filter(|e| e.kind == ExtentKind::Data).map(|e| e.len).sum();
                     splice(&mut extents, p.offset, p.len, m.extents.iter().map(|e| Extent::new(p.offset + e.offset, e.len, e.kind)).collect());
                     frozen_ranges(p.offset, p.len, m.frozen, &mut ranges, &mut backends);
@@ -520,6 +587,8 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions) -> io::Result<Plan> {
         warnings,
         windows,
         snapshot,
+        disk: disk.number,
+        tables,
     })
 }
 
@@ -570,6 +639,13 @@ fn ntfs_extents(path: &str, part_len: u64, opts: &PlanOptions) -> io::Result<(Ve
                 paint(&mut v, lcn * bpc, head, ExtentKind::Zero);
                 excluded -= head;
             }
+        }
+    }
+    // Clusters chkdsk marked as bad: NTFS counts them as used, but nothing is stored there and
+    // reading them would fail.
+    if let Ok(bad) = ntfs::file_extents(&format!("{root}\\$BadClus:$Bad")) {
+        for (lcn, n) in bad {
+            paint(&mut v, lcn * bpc, n * bpc, ExtentKind::Unallocated);
         }
     }
     // VSS shadow-copy storage ("diff area") files, `System Volume Information\{guid}{3808876b-...}`:
@@ -629,6 +705,24 @@ mod tests {
         assert!(unsupported_layout(&disk("", 0x42)).is_some());
         assert!(unsupported_layout(&disk("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7", 0)).is_none());
         assert!(unsupported_layout(&disk("", 7)).is_none());
+    }
+
+    struct Flaky(Vec<u64>);
+    impl BlockSource for Flaky {
+        fn size(&self) -> u64 {
+            1 << 20
+        }
+        fn read_at(&mut self, at: u64, _: &mut [u8]) -> io::Result<()> {
+            if self.0.contains(&at) { Err(io::Error::from_raw_os_error(23)) } else { Ok(()) }
+        }
+    }
+
+    #[test]
+    fn a_vanished_source_is_told_apart_from_a_bad_sector() {
+        let (mid, last) = (127 * 4096, 255 * 4096);
+        assert!(all_fail(&mut Flaky(vec![0, mid, last])));
+        assert!(!all_fail(&mut Flaky(vec![0, mid])));
+        assert!(!all_fail(&mut Flaky(vec![])));
     }
 
     #[test]

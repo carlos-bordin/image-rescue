@@ -297,9 +297,10 @@ pub struct BadSectorSource<S: BlockSource> {
 }
 
 /// Errors that mean the medium could not be read at that place: 23 CRC, 27 sector not found,
-/// 30 read fault, 483 device hardware error, 1117 I/O device error.
+/// 30 read fault, 121 timeout, 483 device hardware error, 1117 I/O device error. The last
+/// three also come from a disk that is going away: the caller checks that it still answers.
 pub fn is_bad_sector(e: &io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(23 | 27 | 30 | 483 | 1117)) || e.get_ref().is_some_and(|i| i.is::<BadSector>())
+    matches!(e.raw_os_error(), Some(23 | 27 | 30 | 121 | 483 | 1117)) || e.get_ref().is_some_and(|i| i.is::<BadSector>())
 }
 
 /// Marks a wrapped error as "bad sector" when the original code is lost in a longer message.

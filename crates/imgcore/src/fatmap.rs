@@ -11,6 +11,8 @@ pub struct FatMap {
     /// The allocation tables as they were read here (offset, bytes). A mounted volume can
     /// change meanwhile; the image must hold the tables its extents were made from.
     pub frozen: Vec<(u64, Vec<u8>)>,
+    /// The volume was not unmounted cleanly, or is mounted and being written.
+    pub dirty: bool,
 }
 
 /// Larger tables are not kept in memory (the partition is stored whole).
@@ -105,6 +107,11 @@ fn fat(b: &[u8], part_len: u64, read: Read) -> Res<FatMap> {
     let active = if ext & 0x80 != 0 { ext & 0x0F } else { 0 };
     check(active < fats, "implausible active FAT")?;
     let tables = get(read, reserved * bps, fat_len * fats)?;
+    if ext & 0x80 == 0 && fats == 2 {
+        let (a, b) = tables.split_at(fat_len as usize);
+        let n = ((count + 2) * width) as usize;
+        check(a[..n] == b[..n], "the two FATs differ")?;
+    }
     let t = &tables[(active * fat_len) as usize..];
     let entry = |c: u64| -> u64 {
         let o = ((c + 2) * width) as usize;
@@ -121,7 +128,11 @@ fn fat(b: &[u8], part_len: u64, read: Read) -> Res<FatMap> {
         let root = u32_(b, 44);
         check(root >= 2 && root - 2 < count && used(root - 2), "the root folder is not marked as used")?;
     }
+    // Two marks: a bit in the boot sector, and the top bit of FAT entry 1 (cleared = dirty).
+    let clean = if is32 { u32_(t, 4) & 0x0800_0000 != 0 } else { u16_(t, 2) & 0x8000 != 0 };
+    let dirty = !clean || b[if is32 { 65 } else { 37 }] & 1 != 0;
     Ok(FatMap {
+        dirty,
         fs: if is32 { "FAT32" } else { "FAT16" },
         extents: build(heap_sector * bps, spc * bps, count, part_len, used),
         frozen: vec![(reserved * bps, tables)],
@@ -139,15 +150,16 @@ fn exfat(b: &[u8], part_len: u64, read: Read) -> Res<FatMap> {
     let count = u32_(b, 92);
     let root = u32_(b, 96);
     let flags = u16_(b, 106);
-    let fats = b[110] as u64;
-    check((1..=2).contains(&fats) && count > 0, "implausible boot sector")?;
+    // Two FATs exist only in TexFAT.
+    check(b[110] == 1 && count > 0, "implausible boot sector")?;
+    // After a crash the bitmap can miss clusters that are in use.
+    check(flags & 2 == 0, "the volume was not closed properly, or is being written")?;
     check(volume.checked_mul(sector).is_some_and(|v| v <= part_len && heap + count * cluster <= v), "implausible sizes in the boot sector")?;
-    check(fat_off > 0 && fat_off + fats * fat_len <= heap && fat_len >= (count + 2) * 4, "implausible FAT position")?;
-    check(fats * fat_len <= MAX_TABLE, "the FAT is very large")?;
-    let active = flags & 1;
-    check(active < fats, "implausible active FAT")?;
-    let tables = get(read, fat_off, fats * fat_len)?;
-    let t = &tables[(active * fat_len) as usize..];
+    check(fat_off > 0 && fat_off + fat_len <= heap && fat_len >= (count + 2) * 4, "implausible FAT position")?;
+    check(fat_len <= MAX_TABLE, "the FAT is very large")?;
+    check(flags & 1 == 0, "implausible active FAT")?;
+    let tables = get(read, fat_off, fat_len)?;
+    let t = &tables[..];
     let pos = |c: u64| heap + (c - 2) * cluster;
     let chain = |first: u64, max: u64| -> Res<Vec<u64>> {
         let mut v = Vec::new();
@@ -166,7 +178,7 @@ fn exfat(b: &[u8], part_len: u64, read: Read) -> Res<FatMap> {
         for e in get(read, pos(c), cluster)?.chunks_exact(32) {
             match e[0] {
                 0 => break 'root,
-                0x81 if (e[1] & 1) as u64 == active => found = Some((u32_(e, 20), u64_(e, 24))),
+                0x81 if e[1] & 1 == 0 => found = Some((u32_(e, 20), u64_(e, 24))),
                 _ => {}
             }
         }
@@ -175,17 +187,19 @@ fn exfat(b: &[u8], part_len: u64, read: Read) -> Res<FatMap> {
     check(len == count.div_ceil(8) && len <= MAX_TABLE, "the allocation bitmap has the wrong size")?;
     let clusters = chain(first, len.div_ceil(cluster))?;
     check(clusters.len() as u64 == len.div_ceil(cluster), "the allocation bitmap is cut off")?;
-    let mut frozen = vec![(fat_off, tables.clone())];
+    let mut parts = Vec::new();
     let mut map = Vec::with_capacity(len as usize);
     for &c in &clusters {
         let d = get(read, pos(c), cluster)?;
         map.extend_from_slice(&d);
-        frozen.push((pos(c), d));
+        parts.push((pos(c), d));
     }
     let used = |c: u64| map[(c / 8) as usize] >> (c % 8) & 1 != 0;
     check(clusters.iter().chain(&root_chain).all(|&c| used(c - 2)), "the allocation bitmap does not cover its own clusters")?;
+    parts.push((fat_off, tables));
+    let mut frozen = parts;
     frozen.sort_by_key(|f| f.0);
-    Ok(FatMap { fs: "exFAT", extents: build(heap, cluster, count, part_len, used), frozen })
+    Ok(FatMap { fs: "exFAT", dirty: false, extents: build(heap, cluster, count, part_len, used), frozen })
 }
 
 #[cfg(test)]
@@ -245,8 +259,20 @@ mod tests {
     #[test]
     fn damaged_fat_is_not_trusted() {
         let mut d = fat32();
-        d[32 * 512 + 8..32 * 512 + 12].fill(0); // root cluster free
-        assert!(run(&d).unwrap().is_err());
+        d[32 * 512 + 8..32 * 512 + 12].fill(0); // root cluster free in one FAT
+        assert!(run(&d).unwrap().is_err_and(|e| e.contains("differ")));
+        d[(32 + 516) * 512 + 8..(32 + 516) * 512 + 12].fill(0); // and in the other
+        assert!(run(&d).unwrap().is_err_and(|e| e.contains("root folder")));
+        // Dirty (either mark): used, but reported.
+        assert!(!run(&fat32()).unwrap().unwrap().dirty);
+        let mut d = fat32();
+        d[65] = 1;
+        assert!(run(&d).unwrap().unwrap().dirty);
+        let mut d = fat32();
+        for f in [32usize, 32 + 516] {
+            d[f * 512 + 7] &= !0x08;
+        }
+        assert!(run(&d).unwrap().unwrap().dirty);
         let mut d = fat32();
         put(&mut d, 32, &0xFFFF_FFF0u32.to_le_bytes()); // larger than the partition
         assert!(run(&d).unwrap().is_err());
@@ -293,6 +319,9 @@ mod tests {
         assert_eq!(used, 64 * 512 + 4 * 4096);
         assert!(m.extents.iter().any(|e| e.kind == ExtentKind::Data && e.offset == 64 * 512 + 7 * 4096 && e.len == 8192));
         assert_eq!(m.frozen.len(), 2);
+        let mut dirty = d.clone();
+        dirty[106] = 2;
+        assert!(run(&dirty).unwrap().is_err());
         // Bitmap that does not mark the root folder: not trusted.
         let mut bad = d.clone();
         bad[64 * 512] = 0;

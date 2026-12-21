@@ -334,6 +334,9 @@ pub fn backup(disk: u32, out: &Path, opts: &BackupOptions, ui: &dyn JobUi) -> Jo
             check.refusals.push(format!("unknown Macrium compression level {}", opts.mr_compression));
         }
     }
+    if opts.skip_bad && crate::target::disks_of_path(out.parent().unwrap_or(Path::new("."))).is_ok_and(|ds| ds.contains(&disk)) {
+        check.refusals.push(format!("disk {disk} has unreadable sectors and may be failing: save the image on another disk"));
+    }
     if !check.refusals.is_empty() {
         return Err(format!("{}; nothing was started", check.refusals.join("; ")));
     }
@@ -424,7 +427,13 @@ pub fn backup(disk: u32, out: &Path, opts: &BackupOptions, ui: &dyn JobUi) -> Jo
         &o,
         &mut |d, t| ui.progress(Stage::Backup, d, t),
     );
-    drop(plan); // deletes the VSS snapshots
+    // Deletes the VSS snapshots.
+    for w in plan.finish(r.is_ok()) {
+        let l = format!("warning: {w}");
+        ui.message(&l);
+        log.line(&l);
+        plan_lines.push(l);
+    }
     let summary = match r {
         Ok(v) => v,
         Err(e) => {
@@ -484,7 +493,7 @@ fn backup_mrimg(
     opts: &BackupOptions,
     ui: &dyn JobUi,
     log: &mut Log,
-    plan_lines: Vec<String>,
+    mut plan_lines: Vec<String>,
 ) -> JobResult<BackupReport> {
     use imgcore::mrimg_write::{write_mrimg, MrWriteOptions};
     let fail = |log: &mut Log, why: String| {
@@ -521,7 +530,13 @@ fn backup_mrimg(
     let t0 = std::time::Instant::now();
     let r = write_mrimg(&mut source, &extents, &disk, &parts, &part.tmp, &mo, &mut |d, t| ui.progress(Stage::Backup, d, t));
     drop(source);
-    drop(plan); // deletes the VSS snapshots
+    // Deletes the VSS snapshots.
+    for w in plan.finish(r.is_ok()) {
+        let l = format!("warning: {w}");
+        ui.message(&l);
+        log.line(&l);
+        plan_lines.push(l);
+    }
     let summary = match r {
         Ok(v) => v,
         Err(e) => {
@@ -806,7 +821,12 @@ pub fn clone_disk(prep: &ClonePrep, snapshot: bool, zero_unallocated: bool, read
     let t0 = std::time::Instant::now();
     // The read-back checks hashes recorded while writing: the source is read once.
     let r = stream_to_target(&fresh.check, a, &extents, &mut source, zero_unallocated, readback, prep.delta, ui);
-    drop(sp); // deletes the VSS snapshots
+    // Deletes the VSS snapshots.
+    for w in sp.finish(r.is_ok()) {
+        let l = format!("WARNING: {w}");
+        ui.message(&l);
+        log.line(&l);
+    }
     let (data, zeros, rb, delta) = r.map_err(|e| {
         log.line(&format!("FAILED: {e} (the target disk is now incomplete)"));
         format!("{e}. The target disk is now incomplete and must be cloned or restored again.")

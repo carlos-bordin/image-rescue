@@ -132,7 +132,7 @@ pub fn start_backup(n: u32, out: PathBuf, p: wincore::jobs::Preset, mr_compressi
                 s.push_str(&format!("\n\nWARNING: {l}."));
             }
             // Warnings that change what the image is (e.g. BitLocker stored decrypted) belong in the result box.
-            for w in r.plan_lines.iter().filter(|l| l.contains("BitLocker") && l.starts_with("warning:")) {
+            for w in r.plan_lines.iter().filter(|l| l.starts_with("warning:") && ["BitLocker", "power cut", "was changed while"].iter().any(|k| l.contains(k))) {
                 s.push_str("\n\n");
                 s.push_str(w.trim_start_matches("warning: "));
             }

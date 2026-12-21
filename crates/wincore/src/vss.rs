@@ -122,19 +122,24 @@ pub struct SnapshotSet {
     snaps: Vec<(String, GUID, String)>, // (volume path, snapshot id, device path)
     /// Programs (VSS writers) that did not get their files into a consistent state.
     pub failed_writers: Vec<String>,
+    /// Set once everything was read: only then are the writers told that the backup is complete.
+    pub succeeded: bool,
 }
 
-/// A writer state after the snapshot that means "failed" (VSS_WS_FAILED_AT_*), in words.
+/// A writer state that means "failed" (VSS_WS_FAILED_AT_*, vss.h), in words. 5, waiting for
+/// backup complete, is the normal state after a snapshot.
 fn writer_failed_at(state: i32) -> Option<&'static str> {
     Some(match state {
-        7 => "identify",
-        8 => "prepare backup",
-        9 => "prepare snapshot",
-        10 => "freeze",
-        11 => "thaw",
-        12 => "post snapshot",
-        13 => "backup complete",
-        14..=16 => "shutdown",
+        6 => "identify",
+        7 => "prepare backup",
+        8 => "prepare snapshot",
+        9 => "freeze",
+        10 => "thaw",
+        11 => "post snapshot",
+        12 => "backup complete",
+        13 => "pre-restore",
+        14 => "post-restore",
+        15 => "shutdown",
         _ => return None,
     })
 }
@@ -147,7 +152,19 @@ fn writer_reason(hr: Hr) -> String {
         0x800423F2 => "it timed out between freeze and thaw".into(),
         0x800423F3 => "a temporary error; trying again may work".into(),
         0x800423F4 => "an error that will happen again until it is fixed".into(),
+        0x80042319 => "it did not respond".into(),
+        0x80042409 => "its state is not available".into(),
         x => format!("error {x:#010x}"),
+    }
+}
+
+/// What to report about a writer, None when it did its part. A writer that does not respond
+/// can have a normal state and only an error code.
+fn writer_failure(state: i32, why: Hr) -> Option<String> {
+    match writer_failed_at(state) {
+        Some(at) => Some(format!("failed at {at}: {}", writer_reason(why))),
+        None if why < 0 => Some(writer_reason(why)),
+        None => None,
     }
 }
 
@@ -184,7 +201,7 @@ impl SnapshotSet {
             if hr < 0 || comp.is_null() {
                 return Err(hr_err("create components", hr));
             }
-            let mut set = SnapshotSet { comp, snaps: Vec::new(), failed_writers: Vec::new() };
+            let mut set = SnapshotSet { comp, snaps: Vec::new(), failed_writers: Vec::new(), succeeded: false };
 
             let init: unsafe extern "system" fn(*mut c_void, *const u16) -> Hr = vcall(comp, M_INITIALIZE_FOR_BACKUP);
             let hr = init(comp, std::ptr::null());
@@ -319,7 +336,9 @@ impl SnapshotSet {
                 let (mut inst, mut id) = (GUID::zeroed(), GUID::zeroed());
                 let mut name: *mut u16 = std::ptr::null_mut();
                 let (mut state, mut why) = (0i32, 0i32);
-                if get(self.comp, i, &mut inst, &mut id, &mut name, &mut state, &mut why) < 0 {
+                let hr = get(self.comp, i, &mut inst, &mut id, &mut name, &mut state, &mut why);
+                if hr < 0 {
+                    self.failed_writers.push(format!("writer {} of {n} (its state could not be read: {:#010x})", i + 1, hr as u32));
                     continue;
                 }
                 let text = if name.is_null() {
@@ -330,8 +349,8 @@ impl SnapshotSet {
                     SysFreeString(name);
                     t
                 };
-                if let Some(at) = writer_failed_at(state) {
-                    self.failed_writers.push(format!("{text} (failed at {at}: {})", writer_reason(why)));
+                if let Some(f) = writer_failure(state, why) {
+                    self.failed_writers.push(format!("{text} ({f})"));
                 }
             }
             let free: unsafe extern "system" fn(*mut c_void) -> Hr = vcall(self.comp, M_FREE_WRITER_STATUS);
@@ -350,7 +369,7 @@ impl SnapshotSet {
 impl Drop for SnapshotSet {
     fn drop(&mut self) {
         unsafe {
-            if !self.snaps.is_empty() {
+            if self.succeeded && !self.snaps.is_empty() {
                 // Tells the writers the backup is over (they otherwise wait for a timeout).
                 let done: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hr = vcall(self.comp, M_BACKUP_COMPLETE);
                 let mut pa: *mut c_void = std::ptr::null_mut();
@@ -367,5 +386,22 @@ impl Drop for SnapshotSet {
             }
             release(self.comp);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writer_states_match_vss_h() {
+        for ok in 0..=5 {
+            assert_eq!(writer_failure(ok, 0), None, "state {ok}");
+        }
+        assert!(writer_failure(6, 0).unwrap().contains("identify"));
+        assert!(writer_failure(9, 0x800423F2u32 as i32).unwrap().starts_with("failed at freeze: it timed out"));
+        assert!(writer_failure(12, 0).unwrap().contains("backup complete"));
+        assert!(writer_failure(15, 0).unwrap().contains("shutdown"));
+        assert!(writer_failure(1, 0x80042319u32 as i32).unwrap().contains("did not respond"));
     }
 }

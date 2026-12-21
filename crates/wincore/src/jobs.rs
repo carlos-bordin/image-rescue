@@ -1588,7 +1588,7 @@ fn restore_impl(prep: &RestorePrep, verify_first: bool, zero_unallocated: bool, 
 }
 
 /// `<image>.restore.log`, appended. Logging failures never stop a restore.
-struct Log(Option<std::fs::File>, u64);
+struct Log(Option<std::fs::File>);
 
 impl Log {
     fn open(image: &Path) -> Log {
@@ -1596,7 +1596,10 @@ impl Log {
     }
     fn open_suffix(image: &Path, what: &str) -> Log {
         let p = PathBuf::from(format!("{}.{what}.log", image.display()));
-        Log(std::fs::OpenOptions::new().create(true).append(true).open(p).ok(), unix_now())
+        let mut log = Log(std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
+        let place = if crate::pe::is_winpe() { "the rescue environment (WinPE)" } else { "Windows" };
+        log.line(&format!("Image Rescue {} running in {place}", env!("CARGO_PKG_VERSION")));
+        log
     }
     /// Marks that writing to `d` begins; a restore that never reaches `finished` (power
     /// loss, crash, cancel, error, read-back mismatch) is found by `unfinished_restore`.
@@ -1609,7 +1612,7 @@ impl Log {
     fn line(&mut self, text: &str) {
         use std::io::Write;
         if let Some(f) = &mut self.0 {
-            let _ = writeln!(f, "[{}] {text}", self.1);
+            let _ = writeln!(f, "[{}] {text}", unix_now());
         }
     }
 }
@@ -1707,6 +1710,24 @@ pub fn fmt_dur(secs: f64) -> String {
 #[cfg(test)]
 mod resume_tests {
     use super::*;
+
+    #[test]
+    fn log_says_where_it_ran_and_stamps_each_line() {
+        let image = std::env::temp_dir().join(format!("ir-log-test-{}.cimg", std::process::id()));
+        let path = PathBuf::from(format!("{}.restore.log", image.display()));
+        let _ = std::fs::remove_file(&path);
+        let mut log = Log::open(&image);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        log.line("later");
+        drop(log);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let stamp = |l: &str| l[1..l.find(']').unwrap()].parse::<u64>().unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("running in Windows"), "{text}");
+        assert!(stamp(lines[1]) > stamp(lines[0]), "{text}");
+    }
 
     #[test]
     fn unfinished_restore_is_found_per_disk() {

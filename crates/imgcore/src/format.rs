@@ -416,6 +416,8 @@ pub struct RecordReader<R: Read> {
     hasher: blake3::Hasher,
     /// Set when the FOOTER record header is reached: hash of every byte before it.
     pub hash_before_footer: Option<[u8; 32]>,
+    /// Bytes from the start of `inner` to its end: no record can be longer than that.
+    limit: u64,
 }
 
 impl<R: Read> RecordReader<R> {
@@ -425,7 +427,14 @@ impl<R: Read> RecordReader<R> {
             pos: 0,
             hasher: blake3::Hasher::new(),
             hash_before_footer: None,
+            limit: 1 << 40,
         }
+    }
+
+    /// Total length of the input: a damaged record length beyond it is an error instead of a
+    /// huge allocation.
+    pub fn set_limit(&mut self, len: u64) {
+        self.limit = len;
     }
 
     pub fn read_header_block(&mut self) -> Result<Vec<u8>> {
@@ -465,8 +474,8 @@ impl<R: Read> RecordReader<R> {
         if kind == KIND_FOOTER {
             self.hash_before_footer = Some(*self.hasher.finalize().as_bytes());
         }
-        if len > (1u64 << 40) {
-            return Err(Error::Corrupt(format!("absurd record length at offset {offset}")));
+        if len > self.limit.saturating_sub(offset) {
+            return Err(Error::Corrupt(format!("the record at offset {offset} does not fit in the file")));
         }
         let mut payload = vec![0u8; len as usize];
         self.inner

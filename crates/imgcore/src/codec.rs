@@ -36,6 +36,21 @@ impl Compression {
             long_distance: true,
         }
     }
+    /// Memory one compression worker needs for packs of `pack` bytes: the encoder's tables plus
+    /// the packs queued for, held by and coming out of the worker.
+    pub fn worker_bytes(&self, pack: usize) -> u64 {
+        let pack = pack as u64;
+        let tables = if self.level >= 13 { (2 * pack).clamp(16 << 20, 160 << 20) } else { pack.clamp(8 << 20, 48 << 20) };
+        4 * pack + tables
+    }
+    /// The "fast" preset (benchmark #1: level 3).
+    pub fn quick() -> Self {
+        Compression {
+            level: 3,
+            window_log: 25,
+            long_distance: true,
+        }
+    }
     /// For tests and tiny inputs.
     pub fn fast() -> Self {
         Compression {

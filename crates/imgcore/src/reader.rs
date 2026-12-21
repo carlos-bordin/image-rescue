@@ -3,17 +3,22 @@
 use crate::codec;
 use crate::error::{Error, Result};
 use crate::format::*;
+use crate::random::{ImageReader, Maps};
 use crate::source::validate_extents;
 use crate::uncached;
 use std::fs::File;
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
+#[derive(Clone)]
 pub struct Image {
     path: PathBuf,
     pub header: Header,
     pub footer: Footer,
     pub file_len: u64,
+    maps: Arc<OnceLock<Arc<Maps>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,18 +75,15 @@ impl Image {
                 return Err(Error::Corrupt("footer record offset is out of range".into()));
             }
         }
-        Ok(Image {
-            path: path.to_path_buf(),
-            header,
-            footer,
-            file_len,
-        })
+        Ok(Image::from_parts(path, header, footer, file_len))
     }
 
-    fn record_at(&self, offset: u64, kind: u8) -> Result<Record> {
+    pub(crate) fn record_at(&self, offset: u64, kind: u8) -> Result<Record> {
         let mut f = File::open(&self.path)?;
         f.seek(SeekFrom::Start(offset))?;
-        let rec = RecordReader::new(f)
+        let mut rr = RecordReader::new(f);
+        rr.set_limit(self.file_len.saturating_sub(offset));
+        let rec = rr
             .next_record()?
             .ok_or_else(|| Error::Format("record offset is at the end of the file".into()))?;
         if rec.kind != kind {
@@ -116,56 +118,35 @@ impl Image {
     /// Random-access read of source-disk bytes `[offset, offset+len)` from the image.
     /// Zero and Unallocated ranges read as zeros. Decodes only the packs it needs.
     pub fn read_disk_range(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
-        let end = offset
-            .checked_add(len as u64)
-            .filter(|&e| e <= self.footer.disk_size)
-            .ok_or_else(|| Error::Format("read past the end of the imaged disk".into()))?;
-        let diskmap = self.diskmap()?;
-        let refs = self.stream_refs()?;
-        let index = self.index()?;
-        let placements = build_placements(&diskmap, &refs, &index.chunk_lens, self.footer.used_bytes)?;
-        let mut out = vec![0u8; len];
-        let wanted: Vec<&Placement> = placements
-            .iter()
-            .filter(|p| p.disk_offset < end && p.disk_offset + p.len as u64 > offset)
-            .collect();
-        let mut i = 0;
-        while i < wanted.len() {
-            let chunk = wanted[i].chunk_id;
-            let pi = index.packs.partition_point(|pk| pk.first_chunk_id <= chunk);
-            let pack = pi
-                .checked_sub(1)
-                .and_then(|k| index.packs.get(k))
-                .filter(|pk| chunk < pk.first_chunk_id + pk.chunk_count as u64)
-                .ok_or_else(|| Error::Corrupt(format!("chunk {chunk} is in no pack")))?;
-            let rec = self.record_at(pack.file_offset, KIND_PACK)?;
-            let pv = decode_pack(&rec.payload)?;
-            let data = codec::decompress(pv.head.codec, pv.compressed, pv.head.uncompressed_len as usize)?;
-            let mut starts = Vec::with_capacity(pv.table.len());
-            let mut at = 0usize;
-            for (_, l) in pv.table.iter() {
-                starts.push(at);
-                at += *l as usize;
-            }
-            let last = pack.first_chunk_id + pack.chunk_count as u64;
-            while i < wanted.len() && wanted[i].chunk_id < last {
-                let p = wanted[i];
-                let k = (p.chunk_id - pack.first_chunk_id) as usize;
-                let (h, clen) = &pv.table[k];
-                let c = &data[starts[k]..starts[k] + *clen as usize];
-                if blake3::hash(c).as_bytes() != h {
-                    return Err(Error::Corrupt(format!("chunk {} has the wrong BLAKE3", p.chunk_id)));
-                }
-                let piece = &c[p.inner as usize..(p.inner + p.len) as usize];
-                let s = p.disk_offset.max(offset);
-                let e = (p.disk_offset + p.len as u64).min(end);
-                let src = (s - p.disk_offset) as usize;
-                out[(s - offset) as usize..(e - offset) as usize]
-                    .copy_from_slice(&piece[src..src + (e - s) as usize]);
-                i += 1;
-            }
+        // The size is checked before allocating.
+        if offset.checked_add(len as u64).is_none_or(|e| e > self.footer.disk_size) {
+            return Err(Error::Format("read past the end of the imaged disk".into()));
         }
+        let mut out = vec![0u8; len];
+        ImageReader::new(self, 0)?.read(offset, &mut out)?;
         Ok(out)
+    }
+
+    /// The lookup tables for random access (loaded once per opened image).
+    pub fn maps(&self) -> Result<Arc<Maps>> {
+        if let Some(m) = self.maps.get() {
+            return Ok(m.clone());
+        }
+        let m = Arc::new(Maps::new(self.diskmap()?, self.stream_refs()?, self.index_or_rebuild()?.0, self.footer.disk_size, self.footer.used_bytes)?);
+        Ok(self.maps.get_or_init(|| m).clone())
+    }
+
+    /// The index, rebuilt from the pack tables when its record is damaged (then `true`).
+    pub(crate) fn index_or_rebuild(&self) -> Result<(IndexData, bool)> {
+        match self.index() {
+            Ok(i) => Ok((i, false)),
+            Err(Error::Corrupt(_) | Error::Format(_)) => Ok((crate::recover::rebuild_index(&self.path, Some(self.footer.unique_chunks))?, true)),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(crate) fn from_parts(path: &Path, header: Header, footer: Footer, file_len: u64) -> Image {
+        Image { path: path.to_path_buf(), header, footer, file_len, maps: Default::default() }
     }
 
     /// Reads the whole file sequentially and checks it. `uncached` bypasses the OS cache.
@@ -175,8 +156,84 @@ impl Image {
         uncached: bool,
         progress: &mut dyn FnMut(u64, u64),
     ) -> Result<VerifyReport> {
+        self.verify_until(level, uncached, &|| false, progress)
+    }
+
+    /// `verify` that stops with an error soon after `stop()` returns true. Packs are decoded
+    /// by worker threads while this thread reads on.
+    pub fn verify_until(
+        &self,
+        level: VerifyLevel,
+        uncached: bool,
+        stop: &dyn Fn() -> bool,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<VerifyReport> {
+        let workers = self.decode_workers();
+        // First damaged pack (lowest position) found by a worker.
+        let bad: Mutex<Option<(u32, Error)>> = Mutex::new(None);
+        let failed = AtomicBool::new(false);
+        let hashed = AtomicU64::new(0);
+        let r = std::thread::scope(|sc| {
+            let (tx, rx) = mpsc::sync_channel::<(u32, Vec<u8>)>(workers);
+            let rx = Arc::new(Mutex::new(rx));
+            if level == VerifyLevel::Full {
+                for _ in 0..workers {
+                    let rx = rx.clone();
+                    let (bad, failed, hashed) = (&bad, &failed, &hashed);
+                    sc.spawn(move || loop {
+                        let job = rx.lock().unwrap().recv();
+                        let Ok((id, payload)) = job else { return };
+                        if failed.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        match decode_checked(&payload) {
+                            Ok(d) => {
+                                hashed.fetch_add(d.lens.len() as u64, Ordering::Relaxed);
+                            }
+                            Err(e) => {
+                                let mut g = bad.lock().unwrap();
+                                if g.as_ref().is_none_or(|b| id < b.0) {
+                                    *g = Some((id, e));
+                                }
+                                failed.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    });
+                }
+            }
+            self.verify_scan(level, uncached, stop, &failed, tx, progress)
+        });
+        if let Some((id, e)) = bad.into_inner().unwrap() {
+            return Err(match e {
+                Error::Corrupt(m) => Error::Corrupt(format!("pack {id}: {m}")),
+                e => e,
+            });
+        }
+        let mut report = r?;
+        report.chunks_hashed = hashed.into_inner();
+        Ok(report)
+    }
+
+    /// Threads that decode packs: up to 8, fewer when memory is short (each may hold a packed
+    /// and an unpacked pack, plus one waiting).
+    fn decode_workers(&self) -> usize {
+        let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).min(8);
+        crate::mem::cap_workers(cpus, 3 * ((self.header.pack_kib as u64) << 10) + (8 << 20), crate::mem::available())
+    }
+
+    /// The reading side of `verify`: every record in order, structure, CRCs and file hash.
+    fn verify_scan(
+        &self,
+        level: VerifyLevel,
+        uncached: bool,
+        stop: &dyn Fn() -> bool,
+        failed: &AtomicBool,
+        packs: mpsc::SyncSender<(u32, Vec<u8>)>,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<VerifyReport> {
         let reader = uncached::open_reader(&self.path, uncached)?;
         let mut rr = RecordReader::new(reader);
+        rr.set_limit(self.file_len);
         let hb = rr.read_header_block()?;
         if Header::decode(&hb)? != self.header {
             return Err(Error::Corrupt("header changed while verifying".into()));
@@ -191,6 +248,12 @@ impl Image {
         let mut saw_footer = false;
 
         while let Some(rec) = rr.next_record()? {
+            if stop() {
+                return Err(Error::Invalid("cancelled".into()));
+            }
+            if failed.load(Ordering::Relaxed) {
+                break; // the worker's error is reported
+            }
             if saw_footer {
                 return Err(Error::Corrupt("data after the footer".into()));
             }
@@ -215,26 +278,6 @@ impl Image {
                             pv.head.pack_id
                         )));
                     }
-                    if level == VerifyLevel::Full {
-                        let data = codec::decompress(
-                            pv.head.codec,
-                            pv.compressed,
-                            pv.head.uncompressed_len as usize,
-                        )?;
-                        let mut at = 0usize;
-                        for (i, (hash, len)) in pv.table.iter().enumerate() {
-                            let end = at + *len as usize;
-                            if blake3::hash(&data[at..end]).as_bytes() != hash {
-                                return Err(Error::Corrupt(format!(
-                                    "chunk {} (pack {}) has the wrong BLAKE3",
-                                    pv.head.first_chunk_id + i as u64,
-                                    pv.head.pack_id
-                                )));
-                            }
-                            at = end;
-                            report.chunks_hashed += 1;
-                        }
-                    }
                     pack_dir.push(PackDirEntry {
                         pack_id: pv.head.pack_id,
                         file_offset: rec.offset,
@@ -243,7 +286,12 @@ impl Image {
                         uncompressed_len: pv.head.uncompressed_len,
                     });
                     chunks_total += pv.head.chunk_count as u64;
+                    let id = report.packs;
                     report.packs += 1;
+                    if level == VerifyLevel::Full {
+                        // Blocks while the workers are busy; fails only if they are gone.
+                        let _ = packs.send((id, rec.payload));
+                    }
                     progress(rr.pos, self.file_len);
                 }
                 KIND_DISKMAP => {
@@ -354,7 +402,7 @@ impl Image {
         let diskmap = self.diskmap()?;
         validate_extents(&diskmap, self.footer.disk_size)?;
         let refs = self.stream_refs()?;
-        let index = self.index()?;
+        let index = self.index_or_rebuild()?.0;
         let placements = build_placements(&diskmap, &refs, &index.chunk_lens, self.footer.used_bytes)?;
         drop(refs);
         let mut report = RestoreReport::default();
@@ -373,10 +421,11 @@ impl Image {
             }
         }
 
-        let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 4);
+        let workers = self.decode_workers();
         let gate = Gate::new(workers + 2);
         let reader = uncached::open_reader(&self.path, false)?;
         let total = self.footer.used_bytes;
+        let file_len = self.file_len;
         let mut cursor = 0usize;
         let mut next_chunk = 0u64;
 
@@ -390,6 +439,7 @@ impl Image {
                 let gate = &gate;
                 sc.spawn(move || {
                     let mut rr = RecordReader::new(reader);
+                    rr.set_limit(file_len);
                     if let Err(e) = rr.read_header_block() {
                         let _ = done_tx.send((0, Err(e)));
                         return;
@@ -673,72 +723,4 @@ pub struct RestoreReport {
     pub data_bytes: u64,
     pub zero_bytes: u64,
     pub unallocated_zeroed_bytes: u64,
-}
-
-// ---------------------------------------------------------------- salvage
-
-#[derive(Clone, Debug)]
-pub struct SalvageReport {
-    pub header: Header,
-    /// Packs whose records are complete and CRC-valid, in order.
-    pub packs: Vec<PackDirEntry>,
-    pub unique_chunks: u64,
-    pub uncompressed_bytes: u64,
-    /// File offset just past the last valid record.
-    pub valid_end: u64,
-    pub footer_found: bool,
-    /// Why scanning stopped, if it stopped on damage.
-    pub stopped_because: Option<String>,
-}
-
-/// Scans a (possibly unfinished or damaged) image from the start, keeping what is valid.
-pub fn salvage(path: &Path) -> Result<SalvageReport> {
-    let reader = uncached::open_reader(path, false)?;
-    let mut rr = RecordReader::new(reader);
-    let hb = rr.read_header_block()?;
-    let header = Header::decode(&hb)?;
-    let mut rep = SalvageReport {
-        header,
-        packs: Vec::new(),
-        unique_chunks: 0,
-        uncompressed_bytes: 0,
-        valid_end: HEADER_LEN as u64,
-        footer_found: false,
-        stopped_because: None,
-    };
-    loop {
-        match rr.next_record() {
-            Ok(None) => break,
-            Ok(Some(rec)) => {
-                if rec.kind == KIND_PACK {
-                    match decode_pack(&rec.payload) {
-                        Ok(pv) => {
-                            rep.packs.push(PackDirEntry {
-                                pack_id: pv.head.pack_id,
-                                file_offset: rec.offset,
-                                first_chunk_id: pv.head.first_chunk_id,
-                                chunk_count: pv.head.chunk_count,
-                                uncompressed_len: pv.head.uncompressed_len,
-                            });
-                            rep.unique_chunks += pv.head.chunk_count as u64;
-                            rep.uncompressed_bytes += pv.head.uncompressed_len;
-                        }
-                        Err(e) => {
-                            rep.stopped_because = Some(e.to_string());
-                            break;
-                        }
-                    }
-                }
-                if rec.kind == KIND_FOOTER {
-                    rep.footer_found = true;
-                }
-                rep.valid_end = rr.pos;
-            }
-            Err(e) => {
-                rep.stopped_because = Some(e.to_string());
-                break;
-            }
-        }
-    }
-    Ok(rep)
 }

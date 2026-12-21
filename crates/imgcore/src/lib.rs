@@ -3,12 +3,16 @@
 
 pub mod codec;
 pub mod error;
+pub mod fatmap;
 pub mod format;
 pub mod json;
 pub mod layout;
+pub mod mem;
 pub mod mrimg;
 pub mod mrimg_write;
+pub mod random;
 pub mod reader;
+pub mod recover;
 pub mod retry;
 pub mod sector;
 pub mod source;
@@ -19,9 +23,10 @@ pub use codec::Compression;
 pub use error::{Error, Result};
 pub use format::{Extent, ExtentKind};
 pub use reader::{
-    salvage, BlockSink, FileSink, Image, RestoreOptions, RestoreReport, SalvageReport, VerifyLevel,
-    VerifyReport,
+    BlockSink, FileSink, Image, RestoreOptions, RestoreReport, VerifyLevel, VerifyReport,
 };
-pub use sector::{verify_written, AlignedBuf, AlignedSink, CompareSink, DeltaDevice, HashLog, RangeSet, ReadBackStats, SectorDevice, WriteRec, DELTA_GRANULE};
-pub use source::{BlockSource, FileSource, MemSource};
+pub use random::ImageReader;
+pub use recover::{salvage, SalvageReport};
+pub use sector::{verify_written, AlignedBuf, AlignedSink, CompareSink, DeltaDevice, HashLog, RangeSet, ReadBackStats, SectorDevice, TableLast, WriteRec, DELTA_GRANULE};
+pub use source::{is_bad_sector, BadRanges, BadSector, BadSectorSource, BlockSource, FileSource, MemSource};
 pub use writer::{create_image, CreateOptions, CreateSummary};

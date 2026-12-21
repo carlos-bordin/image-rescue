@@ -149,6 +149,63 @@ impl<D: SectorDevice> BlockSink for AlignedSink<D> {
     }
 }
 
+/// Holds back everything written to the first MiB of the target (partition table) until all
+/// other data is written and flushed. The first two sectors (MBR, GPT header) are cleared at
+/// the start, so an interrupted job leaves a disk that shows no partitions, never one that
+/// looks complete.
+pub struct TableLast<'a> {
+    inner: &'a mut dyn BlockSink,
+    head: Vec<u8>,
+    set: RangeSet,
+    clear: usize,
+    started: bool,
+}
+
+pub const TABLE_AREA: usize = 1 << 20;
+
+impl<'a> TableLast<'a> {
+    pub fn new(inner: &'a mut dyn BlockSink, sector: usize, target_size: u64) -> TableLast<'a> {
+        let head = vec![0u8; (TABLE_AREA as u64).min(target_size) as usize];
+        TableLast { inner, clear: (2 * sector).min(head.len()), head, set: RangeSet::default(), started: false }
+    }
+}
+
+impl BlockSink for TableLast<'_> {
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        if !self.started {
+            self.started = true;
+            self.inner.write_at(0, &vec![0u8; self.clear])?;
+        }
+        let held = (self.head.len() as u64).saturating_sub(offset).min(data.len() as u64) as usize;
+        if held > 0 {
+            let at = offset as usize;
+            self.head[at..at + held].copy_from_slice(&data[..held]);
+            self.set.add(offset, offset + held as u64);
+        }
+        if held < data.len() {
+            self.inner.write_at(offset + held as u64, &data[held..])?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        self.inner.finish()?;
+        self.set.normalize();
+        // The two sectors that make the disk valid go last of all.
+        let clear = self.clear as u64;
+        for first in [false, true] {
+            for &(a, b) in &self.set.v {
+                let (a, b) = if first { (a, b.min(clear)) } else { (a.max(clear), b) };
+                if a < b {
+                    self.inner.write_at(a, &self.head[a as usize..b as usize])?;
+                }
+            }
+            self.inner.finish()?;
+        }
+        Ok(())
+    }
+}
+
 /// Read-back check: a `BlockSink` that, instead of writing, reads the same bytes from the
 /// device and compares them. Feeding it the exact write stream of a restore (same remap)
 /// proves the disk holds what was written. Contiguous writes are combined into runs of up to

@@ -502,7 +502,7 @@ pub enum CloneChoice {
 /// Shows the restore summary for `image` -> disk `disk`. Returns the confirmed plan and
 /// whether to verify first, or None if the user cancelled / the target was refused.
 pub fn confirm_restore(owner: HWND, image: &Path, disk: u32) -> Option<(RestorePrep, bool, bool)> {
-    let parts = match imgcore::Image::open(image).map_err(|e| e.to_string()).and_then(|i| wincore::jobs::image_partitions(&i)) {
+    let parts = match wincore::jobs::open_image(image).and_then(|(i, _)| wincore::jobs::image_partitions(&i)) {
         Ok(p) => p,
         Err(e) => {
             error(owner, &format!("Cannot read the image:\n{e}"));

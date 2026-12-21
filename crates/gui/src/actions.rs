@@ -91,25 +91,35 @@ pub fn act_backup(hwnd: HWND) {
     }
     let msg = format!(
         "{} {}, {}\n\nSave to: {}\nFormat: {}. Compression: {}.\n\nIn use on the disk: {}. Free at the destination: {}.\n\n\
-         The disk is only read{}. The image is verified afterwards.",
+         The disk is only read{}. The image is verified afterwards.{}",
         d.vendor, d.model, fmt_bytes(d.size), out.display(),
         if mr { "Macrium Reflect image (.mrimg)" } else { "Image Rescue image (.cimg)" },
         if mr { if mr_compression == 1 { "Medium" } else { "High" } } else { names[preset.min(3)] },
         fmt_bytes(check.used),
         check.free.map(fmt_bytes).unwrap_or_else(|| "unknown".into()),
-        if pe { "" } else { " (a VSS snapshot is used for NTFS volumes)" }
+        if pe { "" } else { " (a VSS snapshot is used for NTFS volumes)" },
+        if out.exists() { " The older image of this name is replaced only after that; until then both need space." } else { "" }
     );
     let warnings: Vec<String> = check.warnings.iter().map(|w| format!("WARNING: {w}")).collect();
     if !ask(hwnd, &Ask { title: &format!("Back up disk {}?", d.number), body: msg.trim(), warnings: &warnings, yes: "Back up", no: "Cancel", danger: false }) {
         return;
     }
-    let p = presets[preset.min(3)];
-    let n = d.number;
+    start_backup(d.number, out, presets[preset.min(3)], mr_compression, false);
+}
+
+/// Starts a backup job. `skip_bad`: go on over unreadable sectors (they are listed in the result).
+pub fn start_backup(n: u32, out: PathBuf, p: wincore::jobs::Preset, mr_compression: u8, skip_bad: bool) {
+    let pe = wincore::pe::is_winpe();
     start_job(
         JobKind::Backup,
         &format!("Back up disk {n} to {}", out.display()),
         Box::new(move |ui| {
-            let r = wincore::jobs::backup(n, &out, &wincore::jobs::BackupOptions { preset: p, snapshot: !pe, verify: true, mr_compression }, ui)?;
+            let o = wincore::jobs::BackupOptions { preset: p, snapshot: !pe, verify: true, mr_compression, skip_bad };
+            let r = wincore::jobs::backup(n, &out, &o, ui).inspect_err(|e| {
+                if e.contains(wincore::jobs::BAD_SECTOR_HINT) {
+                    *BAD_OFFER.lock().unwrap() = Some((n, out.clone(), p, mr_compression));
+                }
+            })?;
             let mut s = format!(
                 "Backup finished and verified: {} of data stored in {} ({:.2}x) in {}.\n{}",
                 fmt_bytes(r.data_bytes),
@@ -118,6 +128,9 @@ pub fn act_backup(hwnd: HWND) {
                 fmt_dur(r.seconds),
                 out.display()
             );
+            if let Some(l) = wincore::jobs::unreadable_line(&r.unreadable) {
+                s.push_str(&format!("\n\nWARNING: {l}."));
+            }
             // Warnings that change what the image is (e.g. BitLocker stored decrypted) belong in the result box.
             for w in r.plan_lines.iter().filter(|l| l.contains("BitLocker") && l.starts_with("warning:")) {
                 s.push_str("\n\n");

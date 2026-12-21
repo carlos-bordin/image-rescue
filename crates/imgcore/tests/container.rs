@@ -254,7 +254,7 @@ fn truncated_file_is_refused_but_salvage_reports_the_valid_packs() {
     assert!(Image::open(&part).is_err(), "no footer, must be refused");
     let rep = salvage(&part).unwrap();
     assert!(!rep.footer_found);
-    assert!(rep.stopped_because.is_some());
+    assert!(!rep.damage.is_empty());
     assert!(!rep.packs.is_empty() && (rep.packs.len() as u32) < s.packs);
     assert!(rep.valid_end > HEADER_LEN as u64 && rep.valid_end <= cut as u64);
     // Pack ids are consecutive from 0 and chunk ids continue across packs.
@@ -268,7 +268,7 @@ fn truncated_file_is_refused_but_salvage_reports_the_valid_packs() {
 
     // The intact file salvages completely, footer included.
     let whole = salvage(&img).unwrap();
-    assert!(whole.footer_found && whole.stopped_because.is_none());
+    assert!(whole.footer_found && whole.damage.is_empty());
     assert_eq!(whole.packs.len() as u32, s.packs);
 }
 

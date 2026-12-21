@@ -371,6 +371,7 @@ fn on_progress(stage: Stage, done: u64, total: u64) {
 
 fn on_done(kind: JobKind, r: Result<String, String>) {
     let offer = HW_OFFER.lock().unwrap().take();
+    let bad = BAD_OFFER.lock().unwrap().take();
     let quiet = kind == JobKind::Drivers && r.is_ok();
     let ok = r.is_ok();
     let (hwnd, close) = with_app(|a| {
@@ -426,6 +427,16 @@ fn on_done(kind: JobKind, r: Result<String, String>) {
             FlashWindow(hwnd, 1);
         }
     }
+    if let Some((n, out, preset, mr)) = bad.filter(|_| !ok) {
+        let body = format!(
+            "Disk {n} has areas that cannot be read, so it may be failing. The backup can be made again without them: \
+             everything that can be read is saved, the unreadable places are stored as zeros and listed in the result."
+        );
+        if ask(hwnd, &Ask { title: "Go on without the unreadable sectors?", body: &body, warnings: &[], yes: "Back up again", no: "Not now", danger: false }) {
+            start_backup(n, out, preset, mr, true);
+        }
+        return;
+    }
     if let (true, Some(n), JobKind::Restore | JobKind::Clone) = (ok, offer, kind) {
         let body = format!(
             "The disk was written, but the Windows on disk {n} may not start on this PC (the warnings are on the Activity page).\n\n\
@@ -440,6 +451,9 @@ fn on_done(kind: JobKind, r: Result<String, String>) {
 
 /// Restore / clone ended with boot warnings for disk n: offer "New hardware" (set on the worker thread).
 static HW_OFFER: Mutex<Option<u32>> = Mutex::new(None);
+
+/// A backup stopped at an unreadable sector: offer to repeat it without those sectors.
+pub static BAD_OFFER: Mutex<Option<(u32, PathBuf, wincore::jobs::Preset, u8)>> = Mutex::new(None);
 
 // ---------------------------------------------------------------- disks
 

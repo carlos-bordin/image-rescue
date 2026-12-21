@@ -17,6 +17,8 @@ pub struct PlanOptions {
     pub gap_data_max: u64,
     /// hiberfil.sys resume-header bytes stored as Zero.
     pub hiber_zero_bytes: u64,
+    /// Store only the used clusters of FAT16, FAT32 and exFAT partitions.
+    pub fat_used: bool,
 }
 
 impl Default for PlanOptions {
@@ -25,6 +27,7 @@ impl Default for PlanOptions {
             snapshot: true,
             gap_data_max: 16 << 20,
             hiber_zero_bytes: 64 << 10,
+            fat_used: true,
         }
     }
 }
@@ -124,10 +127,13 @@ impl BlockSource for CompositeSource {
             let n = ((r.start + r.len - at) as usize).min(buf.len() - done);
             let (b, base) = (r.backend, r.base);
             self.backends[b].read_at(at - base, &mut buf[done..done + n]).map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!("read of {n} bytes at disk offset {at} (backend {b}, local {}): {e}", at - base),
-                )
+                let text = format!("read of {n} bytes at disk offset {at} (backend {b}, local {}): {e}", at - base);
+                // The error code is lost in the text; "bad sector" must stay recognizable.
+                if imgcore::is_bad_sector(&e) {
+                    io::Error::new(e.kind(), imgcore::BadSector(text))
+                } else {
+                    io::Error::new(e.kind(), text)
+                }
             })?;
             at += n as u64;
             done += n;
@@ -236,7 +242,45 @@ fn detect_fs(boot: &[u8]) -> &'static str {
     "unknown"
 }
 
+/// Why this disk cannot be imaged or cloned (DESIGN 3): its partitions are pieces of volumes
+/// that Windows puts together from several places.
+pub fn unsupported_layout(disk: &DiskInfo) -> Option<String> {
+    for p in &disk.partitions {
+        let what = match p.type_guid.to_ascii_uppercase().as_str() {
+            "5808C8AA-7E8F-42E0-85D2-E1E90434CFB3" | "AF9B60A0-1431-4F62-BC68-3311714A69AD" => "a dynamic disk",
+            "E75CAF8F-F680-4CEE-AFA3-B001E56EFC2D" => "part of a Storage Spaces pool",
+            _ if p.mbr_type == 0x42 => "a dynamic disk",
+            _ => continue,
+        };
+        return Some(format!(
+            "disk {} is {what} (partition {}): its volumes may span several disks, so a copy of this disk alone could not be used",
+            disk.number, p.number
+        ));
+    }
+    None
+}
+
+/// Splits the partition at `start` into raw-disk ranges and `frozen` tables kept in memory.
+fn frozen_ranges(start: u64, len: u64, frozen: Vec<(u64, Vec<u8>)>, ranges: &mut Vec<Range>, backends: &mut Vec<Backend>) {
+    let mut at = 0u64;
+    for (off, bytes) in frozen {
+        if off > at {
+            ranges.push(Range { start: start + at, len: off - at, backend: 0, base: 0 });
+        }
+        let n = bytes.len() as u64;
+        backends.push(Backend::Mem(vec![(0, bytes)]));
+        ranges.push(Range { start: start + off, len: n, backend: backends.len() - 1, base: start + off });
+        at = off + n;
+    }
+    if len > at {
+        ranges.push(Range { start: start + at, len: len - at, backend: 0, base: 0 });
+    }
+}
+
 pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions) -> io::Result<Plan> {
+    if let Some(why) = unsupported_layout(disk) {
+        return Err(io::Error::other(why));
+    }
     // Lets the planner list `System Volume Information` (VSS storage files are left out).
     ntfs::enable_backup_privilege();
     let mut warnings = Vec::new();
@@ -293,6 +337,12 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions) -> io::Result<Plan> {
             .collect();
         if !wanted.is_empty() {
             let (set, skipped) = SnapshotSet::create(&wanted)?;
+            if !set.failed_writers.is_empty() {
+                warnings.push(format!(
+                    "some programs did not prepare their files for the snapshot; their data is as it would be after a power cut: {}",
+                    set.failed_writers.join("; ")
+                ));
+            }
             for s in skipped {
                 warnings.push(format!("VSS could not snapshot {s}; it is read live"));
             }
@@ -433,6 +483,25 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions) -> io::Result<Plan> {
                     ranges.push(Range { start: p.offset, len: p.len, backend: 0, base: 0 });
                 }
             }
+        } else if opts.fat_used && matches!(fs[i], "FAT32" | "FAT" | "exFAT") {
+            let map = match &mut backends[0] {
+                Backend::Disk(raw) => imgcore::fatmap::used_extents(p.len, &mut |o, b| raw.read_at(p.offset + o, b)),
+                Backend::Mem(_) => None,
+            };
+            match map {
+                Some(Ok(m)) => {
+                    note.fs = m.fs.to_string();
+                    note.stored_bytes = m.extents.iter().filter(|e| e.kind == ExtentKind::Data).map(|e| e.len).sum();
+                    splice(&mut extents, p.offset, p.len, m.extents.iter().map(|e| Extent::new(p.offset + e.offset, e.len, e.kind)).collect());
+                    frozen_ranges(p.offset, p.len, m.frozen, &mut ranges, &mut backends);
+                }
+                other => {
+                    if let Some(Err(e)) = other {
+                        warnings.push(format!("partition {}: {} tables not used ({e}); stored whole", p.number, fs[i]));
+                    }
+                    ranges.push(Range { start: p.offset, len: p.len, backend: 0, base: 0 });
+                }
+            }
         } else {
             ranges.push(Range { start: p.offset, len: p.len, backend: 0, base: 0 });
         }
@@ -531,6 +600,49 @@ fn ntfs_extents(path: &str, part_len: u64, opts: &PlanOptions) -> io::Result<(Ve
     coalesce(&mut v);
     // The snapshot device is only readable up to the last whole cluster (verified on a real volume).
     Ok((v, excluded, cluster_area))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::{Partition, Style};
+
+    fn disk(guid: &str, mbr: u8) -> DiskInfo {
+        DiskInfo {
+            number: 7,
+            size: 1 << 30,
+            sector_size: 512,
+            style: if mbr == 0 { Style::Gpt } else { Style::Mbr },
+            vendor: String::new(),
+            model: String::new(),
+            serial: String::new(),
+            bus_type: 0,
+            removable: false,
+            partitions: vec![Partition { number: 1, offset: 1 << 20, len: 1 << 20, type_guid: guid.into(), mbr_type: mbr, name: String::new() }],
+        }
+    }
+
+    #[test]
+    fn dynamic_disks_and_pools_are_refused() {
+        assert!(unsupported_layout(&disk("AF9B60A0-1431-4F62-BC68-3311714A69AD", 0)).unwrap().contains("dynamic"));
+        assert!(unsupported_layout(&disk("E75CAF8F-F680-4CEE-AFA3-B001E56EFC2D", 0)).unwrap().contains("Storage Spaces"));
+        assert!(unsupported_layout(&disk("", 0x42)).is_some());
+        assert!(unsupported_layout(&disk("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7", 0)).is_none());
+        assert!(unsupported_layout(&disk("", 7)).is_none());
+    }
+
+    #[test]
+    fn frozen_tables_replace_the_disk_there() {
+        let (mut ranges, mut backends) = (Vec::new(), vec![Backend::Mem(vec![(0, vec![1u8; 1000])])]);
+        frozen_ranges(100, 500, vec![(50, vec![2u8; 20]), (200, vec![3u8; 10])], &mut ranges, &mut backends);
+        ranges.insert(0, Range { start: 0, len: 100, backend: 0, base: 0 });
+        let mut s = CompositeSource { size: 600, ranges, backends };
+        let mut b = vec![0u8; 600];
+        s.read_at(0, &mut b).unwrap();
+        for (i, v) in b.iter().enumerate() {
+            assert_eq!(*v, match i { 150..=169 => 2, 300..=309 => 3, _ => 1 }, "{i}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------- metadata

@@ -3,7 +3,7 @@
 use crate::codec::{self, Compression};
 use crate::error::{Error, Result};
 use crate::format::*;
-use crate::source::{validate_extents, BlockSource, ExtentStream};
+use crate::source::{validate_extents, BlockSource, ExtentStream, ReadAhead};
 use std::collections::{BTreeMap, HashMap};
 use crate::retry::RetryFile;
 use std::io::BufWriter;
@@ -12,7 +12,7 @@ use std::sync::mpsc::{channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CreateOptions {
     pub compression: Compression,
     pub pack_bytes: usize,
@@ -23,6 +23,9 @@ pub struct CreateOptions {
     pub threads: usize,
     pub sector_size: u32,
     pub meta_json: String,
+    /// When set, META is made and written after the data instead of before it (for facts known
+    /// only then, such as unreadable sectors); `meta_json` is not used.
+    pub meta_at_end: Option<Arc<dyn Fn() -> String + Send + Sync>>,
     pub tool: String,
     /// Set to true to stop: create_image returns an error and leaves an unfinished file.
     pub cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -39,6 +42,7 @@ impl Default for CreateOptions {
             threads: 0,
             sector_size: 512,
             meta_json: "{\"schema\":1}".to_string(),
+            meta_at_end: None,
             tool: format!("cimg {}", env!("CARGO_PKG_VERSION")),
             cancel: None,
         }
@@ -143,7 +147,9 @@ pub fn create_image(
         .sum();
 
     let threads = if opts.threads == 0 {
-        thread::available_parallelism().map(|n| n.get()).unwrap_or(2)
+        // Fewer workers (same compression) when memory is short: Windows PE has no page file.
+        let cpus = thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
+        crate::mem::cap_workers(cpus, opts.compression.worker_bytes(opts.pack_bytes), crate::mem::available())
     } else {
         opts.threads
     };
@@ -169,7 +175,10 @@ pub fn create_image(
         tool: opts.tool.clone(),
     };
     rw.write_raw(&header.encode())?;
-    let meta_off = rw.write_record(KIND_META, 0, &[opts.meta_json.as_bytes()])?;
+    let mut meta_off = 0;
+    if opts.meta_at_end.is_none() {
+        meta_off = rw.write_record(KIND_META, 0, &[opts.meta_json.as_bytes()])?;
+    }
 
     // Worker pool + ordered writer thread.
     let (job_tx, job_rx) = sync_channel::<Job>(threads * 2);
@@ -242,8 +251,9 @@ pub fn create_image(
 
     // Producer: chunk S, dedup, build packs.
     let (stream, shared_extents) = ExtentStream::new(source, extents);
+    // Reads the source ahead on its own thread, so reading and chunking overlap.
     let cdc = fastcdc::v2020::StreamCDC::new(
-        stream,
+        ReadAhead::new(stream, 4),
         opts.cdc_min as usize,
         opts.cdc_avg as usize,
         opts.cdc_max as usize,
@@ -355,6 +365,9 @@ pub fn create_image(
         return Err(Error::Invalid(format!(
             "internal: used stream is {processed} bytes but the diskmap says {used}"
         )));
+    }
+    if let Some(f) = &opts.meta_at_end {
+        meta_off = rw.write_record(KIND_META, 0, &[f().as_bytes()])?;
     }
     let diskmap_off = rw.write_record(KIND_DISKMAP, 0, &[&encode_diskmap(&final_extents)])?;
     let stream_off = rw.write_record(KIND_STREAM, 0, &[&encode_stream(&refs)])?;

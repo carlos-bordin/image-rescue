@@ -6,6 +6,7 @@ use crate::format::{Extent, ExtentKind};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::{Arc, Mutex};
 
 pub trait BlockSource: Send {
@@ -220,6 +221,152 @@ impl ExtentStream {
             }
             // Segment was all zero-run: keep going.
         }
+    }
+}
+
+/// Runs an `ExtentStream` on its own thread, up to `depth` blocks (1 MiB) ahead of the reader.
+/// Dropping it stops and joins the thread, so the source is closed afterwards.
+pub struct ReadAhead {
+    rx: Option<Receiver<io::Result<Vec<u8>>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    cur: Vec<u8>,
+    pos: usize,
+}
+
+impl ReadAhead {
+    pub fn new(mut stream: ExtentStream, depth: usize) -> ReadAhead {
+        let (tx, rx) = sync_channel(depth);
+        let thread = std::thread::spawn(move || loop {
+            let item = match stream.fill() {
+                Ok(true) => Ok(std::mem::replace(&mut stream.ready, Vec::with_capacity(SEGMENT))),
+                Ok(false) => return,
+                Err(e) => Err(e),
+            };
+            let failed = item.is_err();
+            if tx.send(item).is_err() || failed {
+                return;
+            }
+        });
+        ReadAhead { rx: Some(rx), thread: Some(thread), cur: Vec::new(), pos: 0 }
+    }
+}
+
+impl Read for ReadAhead {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while self.pos == self.cur.len() {
+            match self.rx.as_ref().and_then(|rx| rx.recv().ok()) {
+                Some(b) => {
+                    self.cur = b?;
+                    self.pos = 0;
+                }
+                None => return Ok(0),
+            }
+        }
+        let n = (self.cur.len() - self.pos).min(buf.len());
+        buf[..n].copy_from_slice(&self.cur[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+impl Drop for ReadAhead {
+    fn drop(&mut self) {
+        self.rx = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Unreadable ranges of the source `(offset, length)`, in the order found.
+pub type BadRanges = Arc<Mutex<Vec<(u64, u64)>>>;
+
+/// Wraps a source with bad sectors: a failed read is repeated in smaller and smaller pieces, so
+/// only the sectors that really cannot be read are lost. They read as zeros and are recorded.
+/// Only errors that mean "bad sector" are handled; a source that went away, or more than
+/// `limit` unreadable bytes, still fails.
+pub struct BadSectorSource<S: BlockSource> {
+    inner: S,
+    sector: usize,
+    limit: u64,
+    bad: BadRanges,
+    lost: u64,
+}
+
+/// Errors that mean the medium could not be read at that place: 23 CRC, 27 sector not found,
+/// 30 read fault, 483 device hardware error, 1117 I/O device error.
+pub fn is_bad_sector(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(23 | 27 | 30 | 483 | 1117)) || e.get_ref().is_some_and(|i| i.is::<BadSector>())
+}
+
+/// Marks a wrapped error as "bad sector" when the original code is lost in a longer message.
+#[derive(Debug)]
+pub struct BadSector(pub String);
+
+impl std::fmt::Display for BadSector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BadSector {}
+
+impl<S: BlockSource> BadSectorSource<S> {
+    pub fn new(inner: S, sector: u32, limit: u64) -> (BadSectorSource<S>, BadRanges) {
+        let bad = BadRanges::default();
+        (BadSectorSource { inner, sector: sector.max(512) as usize, limit, bad: bad.clone(), lost: 0 }, bad)
+    }
+
+    fn read_split(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let e = match self.inner.read_at(offset, buf) {
+            Ok(()) => return Ok(()),
+            Err(e) if is_bad_sector(&e) => e,
+            Err(e) => return Err(e),
+        };
+        let step = match buf.len() {
+            n if n > 64 << 10 => 64 << 10,
+            n if n > self.sector => self.sector,
+            n => {
+                // One sector: two more tries, then it is lost.
+                for _ in 0..2 {
+                    if self.inner.read_at(offset, buf).is_ok() {
+                        return Ok(());
+                    }
+                }
+                buf.fill(0);
+                self.lost += n as u64;
+                let mut g = self.bad.lock().unwrap();
+                match g.last_mut() {
+                    Some(l) if l.0 + l.1 == offset => l.1 += n as u64,
+                    _ => g.push((offset, n as u64)),
+                }
+                if self.lost > self.limit {
+                    return Err(io::Error::other(format!("too much of the disk is unreadable (more than {} bytes): {e}", self.limit)));
+                }
+                return Ok(());
+            }
+        };
+        // Pieces start on multiples of `step`.
+        let mut at = 0usize;
+        while at < buf.len() {
+            let to_edge = step - (offset + at as u64) as usize % step;
+            let n = to_edge.min(buf.len() - at);
+            self.read_split(offset + at as u64, &mut buf[at..at + n])?;
+            at += n;
+        }
+        Ok(())
+    }
+}
+
+impl<S: BlockSource> BlockSource for BadSectorSource<S> {
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.read_split(offset, buf)
     }
 }
 

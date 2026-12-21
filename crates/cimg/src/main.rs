@@ -180,7 +180,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 "ultra" => Compression::ultra(),
                 "max" => Compression::max(),
                 "balanced" => Compression::balanced(),
-                "fast" => Compression::fast(),
+                "fast" => Compression::quick(),
                 other => return Err(format!("unknown preset '{other}'").into()),
             };
             if let Some(t) = opt(rest, "--threads") {
@@ -409,7 +409,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
         "plan" | "backup" => {
             // cimg plan <disk#> [--no-vss]
-            // cimg backup <disk#> <out.cimg|out.mrimg> [--no-vss] [--preset ..] [--mr-compression none|medium|high] [--no-verify]
+            // cimg backup <disk#> <out.cimg|out.mrimg> [--no-vss] [--skip-bad-sectors] [--preset ..] [--mr-compression none|medium|high] [--no-verify]
             let want = if cmd == "plan" { 1 } else { 2 };
             if pos.len() != want {
                 return Err(USAGE.into());
@@ -433,6 +433,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                             "high" => 2,
                             _ => return Err("unknown --mr-compression (none|medium|high)".into()),
                         },
+                        skip_bad: flag(rest, "--skip-bad-sectors"),
                     },
                     &ui,
                 )?;
@@ -859,8 +860,21 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 r.valid_end,
                 if r.footer_found { "present" } else { "missing" }
             );
-            if let Some(why) = r.stopped_because {
-                println!("scan stopped: {why}");
+            for (a, b, why) in &r.damage {
+                println!("damaged: bytes {a}..{b} ({}): {why}", fmt_bytes(b - a));
+            }
+            for (found, what) in [(r.header.is_some(), "header"), (r.diskmap_found, "disk map"), (r.stream_found, "stream"), (r.index_found, "index")] {
+                if !found {
+                    println!("missing or damaged: {what}");
+                }
+            }
+            match Image::open_or_recover(&PathBuf::from(pos[0])) {
+                Ok((_, notes)) if notes.is_empty() && r.damage.is_empty() => println!("the image is structurally intact"),
+                Ok(_) if r.damage.iter().any(|d| r.packs.iter().any(|p| p.file_offset > d.0) && d.0 > 0) => {
+                    println!("part of the disk's data is damaged: a restore stops at the first damaged pack")
+                }
+                Ok(_) => println!("the image can still be restored (skip the verification before the restore)"),
+                Err(e) => println!("the image cannot be restored: {e}"),
             }
             Ok(())
         }

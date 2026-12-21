@@ -11,7 +11,7 @@ use imgcore::format::{Extent, ExtentKind};
 use imgcore::layout::{guid_bytes, LayoutPlan, Region, RemapSink, SourceLayout};
 use imgcore::{
     create_image, verify_written, AlignedSink, BlockSink, DeltaDevice, BlockSource, Compression, CreateOptions, HashLog, Image, ReadBackStats, RestoreOptions,
-    WriteRec,
+    TableLast, WriteRec,
     VerifyLevel,
 };
 use std::io;
@@ -87,7 +87,7 @@ impl Preset {
     }
     fn compression(self) -> Compression {
         match self {
-            Preset::Fast => Compression::fast(),
+            Preset::Fast => Compression::quick(),
             Preset::Balanced => Compression::balanced(),
             Preset::Max => Compression::max(),
             Preset::Ultra => Compression::ultra(),
@@ -101,6 +101,66 @@ pub struct BackupOptions {
     pub verify: bool,
     /// Macrium image (`out` ends in `.mrimg`): 0 none, 1 medium, 2 high (Reflect's levels).
     pub mr_compression: u8,
+    /// Go on when sectors cannot be read (they are stored as zeros and listed); else the
+    /// backup fails at the first one.
+    pub skip_bad: bool,
+}
+
+/// Unreadable bytes after which a backup with `skip_bad` gives up.
+const MAX_UNREADABLE: u64 = 64 << 20;
+
+/// Start of the hint in a backup error caused by a bad sector (the GUI offers to go on).
+pub const BAD_SECTOR_HINT: &str = "The disk has unreadable sectors";
+
+fn bad_sector_hint(e: &imgcore::Error, skipping: bool) -> String {
+    match e {
+        imgcore::Error::Io(e) if !skipping && imgcore::is_bad_sector(e) => {
+            format!(". {BAD_SECTOR_HINT} and may be failing. The backup can go on without them (--skip-bad-sectors)")
+        }
+        _ => String::new(),
+    }
+}
+
+/// An image being written: `<name>.partial` until it is complete and checked, so an existing
+/// image of that name survives until the new one can replace it.
+struct Partial {
+    tmp: PathBuf,
+    out: PathBuf,
+}
+
+fn partial_path(out: &Path) -> PathBuf {
+    let mut n = out.as_os_str().to_owned();
+    n.push(".partial");
+    PathBuf::from(n)
+}
+
+impl Partial {
+    fn new(out: &Path) -> Partial {
+        Partial { tmp: partial_path(out), out: out.to_path_buf() }
+    }
+    fn discard(&self) {
+        let _ = std::fs::remove_file(&self.tmp);
+    }
+    /// Puts the finished image in place (replacing an older one in one step).
+    fn finish(&self) -> JobResult<()> {
+        // Virus scanners like to hold a new file open for a moment.
+        for wait in [1, 2, 4, 8, 0] {
+            match std::fs::rename(&self.tmp, &self.out) {
+                Ok(()) => return Ok(()),
+                Err(_) if wait > 0 => std::thread::sleep(std::time::Duration::from_secs(wait)),
+                Err(e) => return Err(format!("the image is complete, but could not be renamed to {}: {e}. It is kept as {}", self.out.display(), self.tmp.display())),
+            }
+        }
+        unreachable!()
+    }
+    /// The new image did not pass (or finish) its check: it is kept under its temporary name.
+    fn unverified(&self, why: &str) -> String {
+        format!(
+            "{why}. The new image is not trusted and was left as {}{}",
+            self.tmp.display(),
+            if self.out.exists() { "; the older image is unchanged" } else { "" }
+        )
+    }
 }
 
 /// True when `out` asks for a Macrium Reflect image (`.mrimg`) instead of `.cimg`.
@@ -134,6 +194,23 @@ pub struct BackupReport {
     pub seconds: f64,
     pub verified: bool,
     pub plan_lines: Vec<String>,
+    /// Unreadable ranges of the source disk (offset, length), stored as zeros.
+    pub unreadable: Vec<(u64, u64)>,
+}
+
+/// "3 areas (12.00 KiB) of the disk could not be read ...", None when all was read.
+pub fn unreadable_line(bad: &[(u64, u64)]) -> Option<String> {
+    if bad.is_empty() {
+        return None;
+    }
+    let at: Vec<String> = bad.iter().take(5).map(|b| b.0.to_string()).collect();
+    Some(format!(
+        "{} area(s), {} in all, of the disk could not be read and are stored as zeros (at byte {}{}). Files there are damaged in the image",
+        bad.len(),
+        fmt_bytes(bad.iter().map(|b| b.1).sum()),
+        at.join(", "),
+        if bad.len() > 5 { ", ..." } else { "" }
+    ))
 }
 
 struct CancelSource<S: BlockSource> {
@@ -198,6 +275,7 @@ pub fn check_backup_for(disk: u32, out: &Path, mr_compression: u8) -> BackupChec
     }
     // Used space of the disk's volumes; partitions without a volume (MSR, unknown) count whole.
     if let Ok(info) = query_disk(disk) {
+        c.refusals.extend(crate::analyze::unsupported_layout(&info));
         if is_mrimg(out) {
             c.refusals.extend(crate::mrout::refusals(&info));
         }
@@ -220,7 +298,9 @@ pub fn check_backup_for(disk: u32, out: &Path, mr_compression: u8) -> BackupChec
             }
         }
     }
-    c.free = crate::shrink::free_bytes(&dir);
+    // The leftover of an earlier, interrupted backup of this name is overwritten.
+    let leftover = std::fs::metadata(partial_path(out)).map(|m| m.len()).unwrap_or(0);
+    c.free = crate::shrink::free_bytes(&dir).map(|f| f + leftover);
     if let Some(free) = c.free {
         let need = if is_mrimg(out) && mr_compression == 0 { c.used } else { c.used / EXPECTED_RATIO };
         if free < need {
@@ -278,7 +358,7 @@ pub fn backup(disk: u32, out: &Path, opts: &BackupOptions, ui: &dyn JobUi) -> Jo
         "planning disk {disk} ({})...",
         if opts.snapshot { "VSS snapshot" } else { "live read" }
     ));
-    let mut plan = plan_disk(&info, &PlanOptions { snapshot: opts.snapshot, ..Default::default() }).map_err(|e| {
+    let mut plan = plan_disk(&info, &PlanOptions { snapshot: opts.snapshot, fat_used: !is_mrimg(out), ..Default::default() }).map_err(|e| {
         log.line(&format!("FAILED: planning: {e}"));
         e.to_string()
     })?;
@@ -324,12 +404,23 @@ pub fn backup(disk: u32, out: &Path, opts: &BackupOptions, ui: &dyn JobUi) -> Jo
     });
     o.meta_json = meta_json(&info, &plan, &o.tool, unix_now(), boot_mode);
     let extents = std::mem::take(&mut plan.extents);
-    let source = std::mem::replace(&mut plan.source, CompositeSource::empty());
+    let source = CancelSource { inner: std::mem::replace(&mut plan.source, CompositeSource::empty()), cancel: ui.cancel_flag() };
+    let part = Partial::new(out);
+    let mut bad = imgcore::BadRanges::default();
+    let source: Box<dyn BlockSource> = if opts.skip_bad {
+        let (s, b) = imgcore::BadSectorSource::new(source, info.sector_size, MAX_UNREADABLE);
+        bad = b.clone();
+        let base = o.meta_json.clone();
+        o.meta_at_end = Some(Arc::new(move || meta_with_unreadable(&base, &b.lock().unwrap())));
+        Box::new(s)
+    } else {
+        Box::new(source)
+    };
     let t0 = std::time::Instant::now();
     let r = create_image(
-        Box::new(CancelSource { inner: source, cancel: ui.cancel_flag() }),
+        source,
         extents,
-        out,
+        &part.tmp,
         &o,
         &mut |d, t| ui.progress(Stage::Backup, d, t),
     );
@@ -337,9 +428,9 @@ pub fn backup(disk: u32, out: &Path, opts: &BackupOptions, ui: &dyn JobUi) -> Jo
     let summary = match r {
         Ok(v) => v,
         Err(e) => {
-            let _ = std::fs::remove_file(out);
-            let why = if ui.cancelled() { CANCELLED.into() } else { format!("backup failed: {e}") };
-            log.line(&format!("FAILED: {why} (the unfinished image was deleted)"));
+            part.discard();
+            let why = if ui.cancelled() { CANCELLED.into() } else { format!("backup failed: {e}{}", bad_sector_hint(&e, opts.skip_bad)) };
+            log.line(&format!("FAILED: {why} (the unfinished image was deleted{})", if out.exists() { "; the older image of that name is unchanged" } else { "" }));
             return Err(why);
         }
     };
@@ -354,20 +445,35 @@ pub fn backup(disk: u32, out: &Path, opts: &BackupOptions, ui: &dyn JobUi) -> Jo
     );
     ui.message(&line);
     log.line(&format!("OK: {line}"));
+    let unreadable = bad.lock().unwrap().clone();
+    if let Some(l) = unreadable_line(&unreadable) {
+        ui.message(&format!("WARNING: {l}"));
+        log.line(&format!("WARNING: {l}"));
+        log.line(&format!("unreadable ranges (offset, length): {unreadable:?}"));
+    }
     if opts.verify {
-        if let Err(e) = verify(out, ui) {
+        if let Err(e) = verify(&part.tmp, ui) {
+            let e = part.unverified(&e);
             log.line(&format!("FAILED: {e}"));
             return Err(e);
         }
         log.line("verify passed (full, read back uncached)");
     }
+    part.finish().inspect_err(|e| log.line(&format!("FAILED: {e}")))?;
     Ok(BackupReport {
         data_bytes: summary.data_bytes,
         file_bytes: summary.file_bytes,
         seconds,
         verified: opts.verify,
         plan_lines,
+        unreadable,
     })
+}
+
+/// `meta` (a JSON object) with the unreadable ranges added.
+fn meta_with_unreadable(meta: &str, bad: &[(u64, u64)]) -> String {
+    let list: Vec<String> = bad.iter().map(|(o, l)| format!("[{o},{l}]")).collect();
+    format!("{},\"unreadable\":[{}]}}", meta.trim_end().strip_suffix('}').unwrap_or(meta), list.join(","))
 }
 
 /// Second half of `backup` for a Macrium Reflect image: descriptors, write, check.
@@ -386,7 +492,9 @@ fn backup_mrimg(
         why
     };
     let extents = std::mem::take(&mut plan.extents);
-    let mut source = CancelSource { inner: std::mem::replace(&mut plan.source, CompositeSource::empty()), cancel: ui.cancel_flag() };
+    let source = CancelSource { inner: std::mem::replace(&mut plan.source, CompositeSource::empty()), cancel: ui.cancel_flag() };
+    let (mut source, bad) = imgcore::BadSectorSource::new(source, info.sector_size, if opts.skip_bad { MAX_UNREADABLE } else { 0 });
+    let part = Partial::new(out);
     let mut lead = vec![0u8; 1024];
     source.read_at(0, &mut lead).map_err(|e| fail(log, format!("cannot read the start of disk {}: {e}", info.number)))?;
     let disk = crate::mrout::mr_disk(info, &lead).map_err(|e| fail(log, format!("disk {}: {e}", info.number)))?;
@@ -411,15 +519,15 @@ fn backup_mrimg(
         cancel: Some(ui.cancel_flag()),
     };
     let t0 = std::time::Instant::now();
-    let r = write_mrimg(&mut source, &extents, &disk, &parts, out, &mo, &mut |d, t| ui.progress(Stage::Backup, d, t));
+    let r = write_mrimg(&mut source, &extents, &disk, &parts, &part.tmp, &mo, &mut |d, t| ui.progress(Stage::Backup, d, t));
     drop(source);
     drop(plan); // deletes the VSS snapshots
     let summary = match r {
         Ok(v) => v,
         Err(e) => {
-            let _ = std::fs::remove_file(out);
-            let why = if ui.cancelled() { CANCELLED.into() } else { format!("backup failed: {e}") };
-            log.line(&format!("FAILED: {why} (the unfinished image was deleted)"));
+            part.discard();
+            let why = if ui.cancelled() { CANCELLED.into() } else { format!("backup failed: {e}{}", bad_sector_hint(&e, opts.skip_bad)) };
+            log.line(&format!("FAILED: {why} (the unfinished image was deleted{})", if out.exists() { "; the older image of that name is unchanged" } else { "" }));
             return Err(why);
         }
     };
@@ -434,22 +542,31 @@ fn backup_mrimg(
     );
     ui.message(&line);
     log.line(&format!("OK: {line}"));
+    let unreadable = bad.lock().unwrap().clone();
+    if let Some(l) = unreadable_line(&unreadable) {
+        ui.message(&format!("WARNING: {l}"));
+        log.line(&format!("WARNING: {l}"));
+        log.line(&format!("unreadable ranges (offset, length): {unreadable:?}"));
+    }
     if opts.verify {
-        let checked = imgcore::mrimg::MrImage::open(out)
+        let checked = imgcore::mrimg::MrImage::open(&part.tmp)
             .map_err(|e| format!("VERIFY FAILED: the written image does not open: {e}"))
             .and_then(|img| verify_mrimg(&img, ui).map_err(|e| format!("VERIFY FAILED: {e}")));
         if let Err(e) = checked {
+            let e = part.unverified(&e);
             log.line(&format!("FAILED: {e}"));
             return Err(e);
         }
         log.line("verify passed (every block decoded and MD5-checked)");
     }
+    part.finish().inspect_err(|e| log.line(&format!("FAILED: {e}")))?;
     Ok(BackupReport {
         data_bytes: summary.data_bytes,
         file_bytes: summary.file_bytes,
         seconds,
         verified: opts.verify,
         plan_lines,
+        unreadable,
     })
 }
 
@@ -458,8 +575,8 @@ pub fn verify(image: &Path, ui: &dyn JobUi) -> JobResult<()> {
     let img = Image::open(image).map_err(|e| format!("cannot open image: {e}"))?;
     ui.message("verifying the image (full, read back uncached)...");
     let r = img
-        .verify(VerifyLevel::Full, true, &mut |d, t| ui.progress(Stage::Verify, d, t))
-        .map_err(|e| format!("VERIFY FAILED: {e}"))?;
+        .verify_until(VerifyLevel::Full, true, &|| ui.cancelled(), &mut |d, t| ui.progress(Stage::Verify, d, t))
+        .map_err(|e| if ui.cancelled() { "the verification was cancelled".to_string() } else { format!("VERIFY FAILED: {e}") })?;
     ui.message(&format!(
         "verify passed: {} packs, {} chunk hashes checked",
         r.packs, r.chunks_hashed
@@ -525,18 +642,19 @@ pub fn import_mrimg(input: &Path, out: &Path, preset: Preset, verify_after: bool
         crate::analyze::jstr(if img.gpt { "Gpt" } else { "Mbr" })
     );
     let source = img.source().map_err(s)?;
+    let part = Partial::new(out);
     let t0 = std::time::Instant::now();
     let r = create_image(
         Box::new(CancelSource { inner: source, cancel: ui.cancel_flag() }),
         img.extents(),
-        out,
+        &part.tmp,
         &o,
         &mut |d, t| ui.progress(Stage::Backup, d, t),
     );
     let summary = match r {
         Ok(v) => v,
         Err(e) => {
-            let _ = std::fs::remove_file(out);
+            part.discard();
             return Err(if ui.cancelled() { CANCELLED.into() } else { format!("import failed: {e}") });
         }
     };
@@ -550,9 +668,10 @@ pub fn import_mrimg(input: &Path, out: &Path, preset: Preset, verify_after: bool
         fmt_dur(seconds)
     ));
     if verify_after {
-        verify(out, ui)?;
+        verify(&part.tmp, ui).map_err(|e| part.unverified(&e))?;
     }
-    Ok(BackupReport { data_bytes: summary.data_bytes, file_bytes: summary.file_bytes, seconds, verified: verify_after, plan_lines })
+    part.finish()?;
+    Ok(BackupReport { data_bytes: summary.data_bytes, file_bytes: summary.file_bytes, seconds, verified: verify_after, plan_lines, unreadable: Vec::new() })
 }
 
 // ---------------------------------------------------------------- clone (disk to disk)
@@ -632,6 +751,7 @@ pub fn prepare_clone(src: u32, dst: u32, grow: Option<u32>, allow_physical: bool
     if src == dst {
         check.refusals.push("the source and the target are the same disk".into());
     }
+    check.refusals.extend(crate::analyze::unsupported_layout(&source));
     let compat = boot_compat(source.sector_size as u64, source.size, &mut |o, l| {
         let mut b = vec![0u8; l];
         raw.read_at(o, &mut b)?;
@@ -675,18 +795,34 @@ pub fn clone_disk(prep: &ClonePrep, snapshot: bool, zero_unallocated: bool, read
     let mut source = std::mem::replace(&mut sp.source, CompositeSource::empty());
     let d: &DiskInfo = &fresh.check.disk;
     let n = d.number;
-    if fresh.source.number != n {
-        keep_target_drivers(d, None, ui);
+    let mut log = Log::open_file(&clone_log_path());
+    log.line(&format!("clone {} -> {}, grow {:?}, {}, zero-unallocated {zero_unallocated}, read-back {readback}", target_key(&fresh.source), target_key(d), prep.grow, if snapshot { "VSS snapshot" } else { "live read" }));
+    for w in &sp.warnings {
+        log.line(&format!("warning: {w}"));
     }
+    keep_target_drivers(d, Some(&mut log), ui);
+    log.started(d);
     ui.message(&format!("writing to disk {n}..."));
     let t0 = std::time::Instant::now();
     // The read-back checks hashes recorded while writing: the source is read once.
     let r = stream_to_target(&fresh.check, a, &extents, &mut source, zero_unallocated, readback, prep.delta, ui);
     drop(sp); // deletes the VSS snapshots
-    let (data, zeros, rb, delta) = r.map_err(|e| format!("{e}. The target disk is now incomplete and must be cloned or restored again."))?;
+    let (data, zeros, rb, delta) = r.map_err(|e| {
+        log.line(&format!("FAILED: {e} (the target disk is now incomplete)"));
+        format!("{e}. The target disk is now incomplete and must be cloned or restored again.")
+    })?;
     let seconds = t0.elapsed().as_secs_f64();
-    ui.message(&format!("cloned {} data + {} zeros to disk {n} in {}", fmt_bytes(data), fmt_bytes(zeros), fmt_dur(seconds)));
-    let compared = readback_verdict(rb, n, ui)?;
+    let msg = format!("cloned {} data + {} zeros to disk {n} in {}", fmt_bytes(data), fmt_bytes(zeros), fmt_dur(seconds));
+    log.line(&format!("OK: {msg}"));
+    if let Some(d) = delta {
+        log.line(&delta_result(d));
+    }
+    ui.message(&msg);
+    let compared = readback_verdict(rb, n, ui).inspect_err(|e| log.line(&format!("FAILED: {e}")))?;
+    if let Some(c) = compared {
+        log.line(&format!("read-back OK: {c} bytes identical"));
+    }
+    log.finished(d);
     let mut grow_line = None;
     if let Some(g) = prep.grow {
         ui.progress(Stage::Grow, 0, 1);
@@ -695,6 +831,7 @@ pub fn clone_disk(prep: &ClonePrep, snapshot: bool, zero_unallocated: bool, read
             Ok(x) => x,
             Err(x) => format!("clone is complete, but grow was skipped: {x}"),
         };
+        log.line(&format!("grow: {line}"));
         ui.message(&line);
         ui.progress(Stage::Grow, 1, 1);
         grow_line = Some(line);
@@ -790,12 +927,13 @@ fn stream_to_target(
 ) -> JobResult<(u64, u64, ReadBack, Option<DeltaStats>)> {
     let total: u64 = extents.iter().filter(|e| e.kind != ExtentKind::Unallocated || zero_unallocated).map(|e| e.len).sum();
     let mut dev = DiskTarget::open(check).map_err(s)?;
-    if readback {
-        dev.defer_layout_update();
-    }
+    // Windows re-reads the layout once, when the target is closed (complete, or aborted).
+    dev.defer_layout_update();
+    let (sector, size) = (check.disk.sector_size as usize, check.disk.size);
     let mut aligned = AlignedSink::new(DeltaDevice::new(dev, delta), 8 << 20);
     let (data, zeros, recs) = {
-        let mut cancel = CancelSink { inner: &mut aligned, ui };
+        let mut last = TableLast::new(&mut aligned, sector, size);
+        let mut cancel = CancelSink { inner: &mut last, ui };
         let mut log = if readback { HashLog::new(&mut cancel) } else { HashLog::passthrough(&mut cancel) };
         let (data, zeros) = {
             // Read-back: every target byte written once (overrides not written twice), so
@@ -1355,7 +1493,7 @@ pub fn image_partitions(img: &Image) -> JobResult<Vec<(u32, u64, u64, bool)>> {
 
 /// Read-only: checks disk `disk` as a target and plans the layout. Nothing is written.
 pub fn prepare_restore(image: &Path, disk: u32, grow: Option<u32>, allow_physical: bool) -> JobResult<RestorePrep> {
-    let img = Image::open(image).map_err(|e| format!("cannot open image: {e}"))?;
+    let (img, damage) = open_image(image)?;
     let mut plan = None;
     let check = check_target(
         disk,
@@ -1371,8 +1509,31 @@ pub fn prepare_restore(image: &Path, disk: u32, grow: Option<u32>, allow_physica
     )
     .map_err(|e| format!("cannot check disk {disk}: {e}"))?;
     let compat = boot_compat(img.header.sector_size as u64, img.header.disk_size, &mut |o, l| img.read_disk_range(o, l));
-    let (delta, compat) = resume_check(image, &check.disk, delta_default(&check.disk, plan.as_ref()), compat);
+    let (delta, mut compat) = resume_check(image, &check.disk, delta_default(&check.disk, plan.as_ref()), compat);
+    if !damage.is_empty() {
+        compat.push(format!(
+            "WARNING: {}. The disk's data can still be restored, but the check before the restore fails on this image: switch it off to restore anyway (every piece of data is still checked while it is written).",
+            damage.join("; ")
+        ));
+    }
+    if let Some(l) = unreadable_line(&unreadable_of(&img)) {
+        compat.push(format!("WARNING: when this image was made, {l}."));
+    }
     Ok(RestorePrep { image_path: image.to_path_buf(), image: img, check, plan, grow, allow_physical, compat, delta })
+}
+
+/// Opens an image for a restore, also when its header, footer or index is damaged (then with
+/// notes saying what).
+pub fn open_image(image: &Path) -> JobResult<(Image, Vec<String>)> {
+    Image::open_or_recover(image).map_err(|e| format!("cannot open image: {e}"))
+}
+
+/// Ranges of the source disk that could not be read when the image was made.
+fn unreadable_of(img: &Image) -> Vec<(u64, u64)> {
+    use imgcore::json::Value;
+    let meta = img.meta_json().ok().and_then(|m| Value::parse(&m));
+    let list = meta.as_ref().and_then(|m| m.get("unreadable")).map(|l| l.arr()).unwrap_or(&[]);
+    list.iter().filter_map(|r| Some((r.arr().first()?.u64()?, r.arr().get(1)?.u64()?))).collect()
 }
 
 struct CancelSink<'a> {
@@ -1525,13 +1686,12 @@ fn restore_impl(prep: &RestorePrep, verify_first: bool, zero_unallocated: bool, 
     let ropts = RestoreOptions { zero_unallocated, target_is_zeroed };
     let r = (|| -> JobResult<(imgcore::RestoreReport, ReadBack, Option<DeltaStats>)> {
         let mut dev = DiskTarget::open(&fresh.check).map_err(s)?;
-        if readback {
-            dev.defer_layout_update();
-        }
+        dev.defer_layout_update();
         // A freshly created virtual disk holds only zeros: nothing to compare there.
         let mut aligned = AlignedSink::new(DeltaDevice::new(dev, prep.delta && !target_is_zeroed), 8 << 20);
         let (r, recs) = {
-            let mut cancel = CancelSink { inner: &mut aligned, ui };
+            let mut last = TableLast::new(&mut aligned, d.sector_size as usize, d.size);
+            let mut cancel = CancelSink { inner: &mut last, ui };
             let mut log = if readback { HashLog::new(&mut cancel) } else { HashLog::passthrough(&mut cancel) };
             let r = {
                 let mut sink = if readback { RemapSink::readback(&mut log, a) } else { RemapSink::new(&mut log, a) };
@@ -1590,12 +1750,24 @@ fn restore_impl(prep: &RestorePrep, verify_first: bool, zero_unallocated: bool, 
 /// `<image>.restore.log`, appended. Logging failures never stop a restore.
 struct Log(Option<std::fs::File>);
 
+/// `ImageRescue-clone.log` (a clone has no image file to keep its log beside): on the rescue
+/// stick in the rescue environment, else next to the program.
+fn clone_log_path() -> PathBuf {
+    let stick = if crate::pe::is_winpe() { crate::savedrivers::stick_roots().into_iter().next() } else { None };
+    stick
+        .or_else(|| std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)))
+        .unwrap_or_default()
+        .join("ImageRescue-clone.log")
+}
+
 impl Log {
     fn open(image: &Path) -> Log {
         Log::open_suffix(image, "restore")
     }
     fn open_suffix(image: &Path, what: &str) -> Log {
-        let p = PathBuf::from(format!("{}.{what}.log", image.display()));
+        Log::open_file(&PathBuf::from(format!("{}.{what}.log", image.display())))
+    }
+    fn open_file(p: &Path) -> Log {
         let mut log = Log(std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
         let place = if crate::pe::is_winpe() { "the rescue environment (WinPE)" } else { "Windows" };
         log.line(&format!("Image Rescue {} running in {place}", env!("CARGO_PKG_VERSION")));
@@ -1710,6 +1882,34 @@ pub fn fmt_dur(secs: f64) -> String {
 #[cfg(test)]
 mod resume_tests {
     use super::*;
+
+    #[test]
+    fn the_old_image_stays_until_the_new_one_is_finished() {
+        let dir = std::env::temp_dir().join(format!("ir-partial-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("a.cimg");
+        std::fs::write(&out, b"old").unwrap();
+        let p = Partial::new(&out);
+        std::fs::write(&p.tmp, b"new").unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"old");
+        p.discard();
+        assert!(!p.tmp.exists() && out.exists());
+        std::fs::write(&p.tmp, b"new").unwrap();
+        p.finish().unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"new");
+        assert!(!p.tmp.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unreadable_ranges_in_the_metadata() {
+        let m = meta_with_unreadable("{\"schema\":1,\"warnings\":[]}", &[(512, 1024), (9000, 512)]);
+        let v = imgcore::json::Value::parse(&m).expect("valid JSON");
+        assert_eq!(v.get("unreadable").unwrap().arr()[1].arr()[0].u64(), Some(9000));
+        let v = imgcore::json::Value::parse(&meta_with_unreadable("{\"a\":{\"b\":1}}", &[]));
+        assert!(v.is_some(), "nested object at the end");
+        assert!(unreadable_line(&[]).is_none());
+    }
 
     #[test]
     fn log_says_where_it_ran_and_stamps_each_line() {

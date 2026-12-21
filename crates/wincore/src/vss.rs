@@ -16,11 +16,21 @@ use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 type Hr = i32;
 
+#[link(name = "oleaut32")]
+extern "system" {
+    fn SysFreeString(s: *mut u16);
+}
+
 // Method indices after the 3 IUnknown slots.
 const M_INITIALIZE_FOR_BACKUP: usize = 2;
 const M_SET_BACKUP_STATE: usize = 3;
 const M_GATHER_WRITER_METADATA: usize = 6;
 const M_PREPARE_FOR_BACKUP: usize = 11;
+const M_GATHER_WRITER_STATUS: usize = 13;
+const M_GET_WRITER_STATUS_COUNT: usize = 14;
+const M_FREE_WRITER_STATUS: usize = 15;
+const M_GET_WRITER_STATUS: usize = 16;
+const M_BACKUP_COMPLETE: usize = 24;
 const M_SET_CONTEXT: usize = 32;
 const M_START_SNAPSHOT_SET: usize = 33;
 const M_ADD_TO_SNAPSHOT_SET: usize = 34;
@@ -68,9 +78,17 @@ fn hr_hint(hr: Hr) -> &'static str {
 }
 
 fn wait_async(pasync: *mut c_void, what: &str) -> io::Result<()> {
+    wait_async_for(pasync, what, u32::MAX)
+}
+
+/// Waits at most `ms`; an operation still running then is an error.
+fn wait_async_for(pasync: *mut c_void, what: &str, ms: u32) -> io::Result<()> {
+    if pasync.is_null() {
+        return Err(hr_err(what, 0x8000_4003u32 as i32));
+    }
     unsafe {
         let wait: unsafe extern "system" fn(*mut c_void, u32) -> Hr = vcall(pasync, A_WAIT);
-        let hr = wait(pasync, u32::MAX);
+        let hr = wait(pasync, ms);
         if hr < 0 {
             release(pasync);
             return Err(hr_err(what, hr));
@@ -102,6 +120,35 @@ fn wait_async(pasync: *mut c_void, what: &str) -> io::Result<()> {
 pub struct SnapshotSet {
     comp: *mut c_void,
     snaps: Vec<(String, GUID, String)>, // (volume path, snapshot id, device path)
+    /// Programs (VSS writers) that did not get their files into a consistent state.
+    pub failed_writers: Vec<String>,
+}
+
+/// A writer state after the snapshot that means "failed" (VSS_WS_FAILED_AT_*), in words.
+fn writer_failed_at(state: i32) -> Option<&'static str> {
+    Some(match state {
+        7 => "identify",
+        8 => "prepare backup",
+        9 => "prepare snapshot",
+        10 => "freeze",
+        11 => "thaw",
+        12 => "post snapshot",
+        13 => "backup complete",
+        14..=16 => "shutdown",
+        _ => return None,
+    })
+}
+
+/// Why a writer failed (VSS_E_WRITERERROR_*).
+fn writer_reason(hr: Hr) -> String {
+    match hr as u32 {
+        0x800423F0 => "the snapshot does not hold all its volumes".into(),
+        0x800423F1 => "it ran out of resources".into(),
+        0x800423F2 => "it timed out between freeze and thaw".into(),
+        0x800423F3 => "a temporary error; trying again may work".into(),
+        0x800423F4 => "an error that will happen again until it is fixed".into(),
+        x => format!("error {x:#010x}"),
+    }
 }
 
 unsafe impl Send for SnapshotSet {}
@@ -137,7 +184,7 @@ impl SnapshotSet {
             if hr < 0 || comp.is_null() {
                 return Err(hr_err("create components", hr));
             }
-            let mut set = SnapshotSet { comp, snaps: Vec::new() };
+            let mut set = SnapshotSet { comp, snaps: Vec::new(), failed_writers: Vec::new() };
 
             let init: unsafe extern "system" fn(*mut c_void, *const u16) -> Hr = vcall(comp, M_INITIALIZE_FOR_BACKUP);
             let hr = init(comp, std::ptr::null());
@@ -242,8 +289,55 @@ impl SnapshotSet {
                 }
                 set.snaps.push((vol, sid, path));
             }
+            if let Err(e) = set.read_writer_status() {
+                set.failed_writers.push(format!("unknown: the writers' state could not be read ({e})"));
+            }
             Ok((set, skipped))
         }
+    }
+
+    /// Asks every writer how it did. A failed writer's files are in the snapshot, but only as
+    /// they would be after a power cut.
+    fn read_writer_status(&mut self) -> io::Result<()> {
+        unsafe {
+            let gather: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hr = vcall(self.comp, M_GATHER_WRITER_STATUS);
+            let mut pa: *mut c_void = std::ptr::null_mut();
+            let hr = gather(self.comp, &mut pa);
+            if hr < 0 {
+                return Err(hr_err("gather writer status", hr));
+            }
+            wait_async_for(pa, "gather writer status", 120_000)?;
+            let count: unsafe extern "system" fn(*mut c_void, *mut u32) -> Hr = vcall(self.comp, M_GET_WRITER_STATUS_COUNT);
+            let mut n = 0u32;
+            let hr = count(self.comp, &mut n);
+            if hr < 0 {
+                return Err(hr_err("count writers", hr));
+            }
+            let get: unsafe extern "system" fn(*mut c_void, u32, *mut GUID, *mut GUID, *mut *mut u16, *mut i32, *mut Hr) -> Hr =
+                vcall(self.comp, M_GET_WRITER_STATUS);
+            for i in 0..n {
+                let (mut inst, mut id) = (GUID::zeroed(), GUID::zeroed());
+                let mut name: *mut u16 = std::ptr::null_mut();
+                let (mut state, mut why) = (0i32, 0i32);
+                if get(self.comp, i, &mut inst, &mut id, &mut name, &mut state, &mut why) < 0 {
+                    continue;
+                }
+                let text = if name.is_null() {
+                    "unnamed writer".to_string()
+                } else {
+                    let len = (0..).take_while(|&k| *name.add(k) != 0).count();
+                    let t = String::from_utf16_lossy(std::slice::from_raw_parts(name, len));
+                    SysFreeString(name);
+                    t
+                };
+                if let Some(at) = writer_failed_at(state) {
+                    self.failed_writers.push(format!("{text} (failed at {at}: {})", writer_reason(why)));
+                }
+            }
+            let free: unsafe extern "system" fn(*mut c_void) -> Hr = vcall(self.comp, M_FREE_WRITER_STATUS);
+            free(self.comp);
+        }
+        Ok(())
     }
 
     /// `(volume path, snapshot device path)` for every snapshot taken, e.g.
@@ -256,6 +350,14 @@ impl SnapshotSet {
 impl Drop for SnapshotSet {
     fn drop(&mut self) {
         unsafe {
+            if !self.snaps.is_empty() {
+                // Tells the writers the backup is over (they otherwise wait for a timeout).
+                let done: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hr = vcall(self.comp, M_BACKUP_COMPLETE);
+                let mut pa: *mut c_void = std::ptr::null_mut();
+                if done(self.comp, &mut pa) >= 0 && !pa.is_null() {
+                    let _ = wait_async_for(pa, "backup complete", 60_000);
+                }
+            }
             let del: unsafe extern "system" fn(*mut c_void, GUID, i32, i32, *mut i32, *mut GUID) -> Hr =
                 vcall(self.comp, M_DELETE_SNAPSHOTS);
             for (_, sid, _) in &self.snaps {

@@ -3,6 +3,7 @@
 //! read in order, as if this did not exist.
 
 use crate::source::{is_bad_sector, BlockSource};
+use crate::spare::{self, Known, Patch};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -65,6 +66,10 @@ pub struct Damage {
     /// Start of the read that runs now (ms since `t0`, plus 1), 0 = none.
     reading: AtomicU64,
     lost: Mutex<Vec<(u64, u64)>>,
+    /// What is known about the disk, to put spare copies of its tables in the place of bad ones.
+    pub known: Option<Known>,
+    patches: Mutex<Option<Arc<Vec<Patch>>>>,
+    mended: Mutex<Vec<String>>,
 }
 
 /// What to show while a damaged disk is read.
@@ -106,6 +111,9 @@ impl Damage {
             t0: Instant::now(),
             reading: AtomicU64::new(0),
             lost: Mutex::new(Vec::new()),
+            known: None,
+            patches: Mutex::new(None),
+            mended: Mutex::new(Vec::new()),
         }
     }
 
@@ -149,6 +157,67 @@ impl Damage {
         if b > a {
             self.lost.lock().unwrap().push((a, b - a));
         }
+    }
+
+    /// Tables that could not be read and were taken from their spare copies.
+    pub fn mended(&self) -> Vec<String> {
+        self.mended.lock().unwrap().clone()
+    }
+
+    /// The bad range [a, b): passes on what spare copies have of it; the rest is lost.
+    /// `bad` = all places known to be unreadable (not tried again).
+    fn mend(&self, src: &mut dyn BlockSource, (a, b): (u64, u64), bad: &Ranges, put: &mut dyn FnMut(u64, &[u8]) -> io::Result<()>) -> io::Result<()> {
+        let known = self.patches.lock().unwrap().clone();
+        let patches = match (known, &self.known) {
+            (Some(p), _) => p,
+            (None, None) => Arc::default(),
+            (None, Some(k)) => {
+                let size = src.size();
+                let mut end = None;
+                let p = spare::find(k, size, &mut |o, buf| {
+                    let e = o + buf.len() as u64;
+                    if end.is_some() || bad.iter().any(|r| r.0 < e && r.1 > o) {
+                        return Err(io::ErrorKind::Other.into());
+                    }
+                    match self.read(src, o, buf, true) {
+                        Ok(Got::Data(_)) => return Ok(()),
+                        Ok(Got::Bad) => {}
+                        // The disk is away and stays away.
+                        Ok(Got::GaveUp) => end = Some(Ok(())),
+                        Err(e) => end = Some(Err(e)),
+                    }
+                    Err(io::ErrorKind::Other.into())
+                });
+                let away = end.is_some();
+                end.unwrap_or(Ok(()))?;
+                // Cut short: what was found is not checked. In disk order the next table may
+                // have better luck; otherwise the time is up.
+                let p = Arc::new(if away { Vec::new() } else { p });
+                if !(away && self.in_place.load(Relaxed)) {
+                    *self.patches.lock().unwrap() = Some(p.clone());
+                }
+                p
+            }
+        };
+        let mut at = a;
+        while at < b {
+            // The patch that covers `at`, or else the next one.
+            let hit = patches.iter().find(|p| p.at <= at && at < p.at + p.bytes.len() as u64);
+            let Some(p) = hit else {
+                let to = patches.iter().map(|p| p.at).filter(|&x| x > at).min().map_or(b, |x| x.min(b));
+                self.lose(at, to);
+                at = to;
+                continue;
+            };
+            let to = (p.at + p.bytes.len() as u64).min(b);
+            put(at, &p.bytes[(at - p.at) as usize..(to - p.at) as usize])?;
+            let mut m = self.mended.lock().unwrap();
+            if !m.contains(&p.what) {
+                m.push(p.what.clone());
+            }
+            at = to;
+        }
+        Ok(())
     }
 
     /// No more tries on damaged places.
@@ -418,8 +487,14 @@ impl Reader<'_> {
                 self.each(&mut units, self.d.physical.min(UNIT), &mut bad)?;
                 units.extend(bad);
             }
-            for &(a, b) in failed.iter().chain(&untried).chain(&inner).chain(&units) {
-                self.d.lose(a, b);
+            self.flush()?;
+            let bad = merged(failed.iter().chain(&untried).chain(&inner).chain(&units).copied().collect());
+            for &r in &bad {
+                let (d, emit) = (self.d, &mut *self.emit);
+                d.mend(self.src, r, &bad, &mut |at, b| {
+                    d.saved.fetch_add(b.len() as u64, Relaxed);
+                    emit(at, b)
+                })?;
             }
         }
         self.flush()?;
@@ -638,7 +713,11 @@ impl<S: BlockSource> BlockSource for BadSectorSource<S> {
                     b -= n;
                 }
                 if !ok {
-                    d.lose(off + at as u64, off + (at + n) as u64);
+                    let r = (off + at as u64, off + (at + n) as u64);
+                    d.mend(&mut self.inner, r, &vec![r], &mut |o, b| {
+                        buf[(o - off) as usize..(o - off) as usize + b.len()].copy_from_slice(b);
+                        Ok(())
+                    })?;
                     if !middle {
                         break;
                     }
@@ -647,7 +726,11 @@ impl<S: BlockSource> BlockSource for BadSectorSource<S> {
         }
         if !time || a < b {
             buf[a..b].fill(0);
-            d.lose(off + a as u64, off + b as u64);
+            let r = (off + a as u64, off + b as u64);
+            d.mend(&mut self.inner, r, &vec![r], &mut |o, b| {
+                buf[(o - off) as usize..(o - off) as usize + b.len()].copy_from_slice(b);
+                Ok(())
+            })?;
         }
         d.phase.store(if before == Phase::Healthy as u8 { Phase::Good as u8 } else { before }, Relaxed);
         Ok(())

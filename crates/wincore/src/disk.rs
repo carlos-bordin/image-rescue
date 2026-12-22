@@ -89,6 +89,24 @@ pub fn query_disk(n: u32) -> io::Result<DiskInfo> {
     query_handle(&h, n)
 }
 
+/// The disk as the source of a copy. Without sector 0 Windows sees no partitions, even when the GPT
+/// itself is fine: then they come from there. This reads the disk, which can take long on a
+/// failing one.
+pub fn query_source(n: u32) -> io::Result<DiskInfo> {
+    let mut d = query_disk(n)?;
+    let s = d.sector_size as usize;
+    if d.partitions.is_empty() && d.size > 0 && s >= 512 {
+        let mut r = TableReader(RawDisk::open_disk(n)?);
+        if r.read_at(0, &mut vec![0u8; s]).is_err_and(|e| imgcore::is_bad_sector(&e)) {
+            if let Some(found) = imgcore::spare::gpt_parts(s as u64, d.size, &mut |o, b| r.read_at(o, b)) {
+                d.style = Style::Gpt;
+                d.partitions = found.into_iter().map(|(number, offset, len, ty, name)| Partition { number, offset, len, type_guid: guid_text(&ty), mbr_type: 0, name }).collect();
+            }
+        }
+    }
+    Ok(d)
+}
+
 /// Queries an already open disk handle (used to re-check identity on the write handle).
 pub fn query_handle(h: &Handle, n: u32) -> io::Result<DiskInfo> {
     let mut len = [0u8; 8];
@@ -183,6 +201,67 @@ pub fn query_handle(h: &Handle, n: u32) -> io::Result<DiskInfo> {
         removable,
         partitions,
     })
+}
+
+/// GUID bytes as on disk -> text.
+fn guid_text(b: &[u8; 16]) -> String {
+    let h = |i: &[usize]| i.iter().map(|&i| format!("{:02X}", b[i])).collect::<String>();
+    format!("{}-{}-{}-{}-{}", h(&[3, 2, 1, 0]), h(&[5, 4]), h(&[7, 6]), h(&[8, 9]), h(&[10, 11, 12, 13, 14, 15]))
+}
+
+/// Sector 0 of an MBR disk as Windows knows it, without the startup code; None when there are
+/// logical partitions (their chain of tables is not known) or no table at all.
+fn known_mbr(d: &DiskInfo) -> Option<Vec<u8>> {
+    let h = open(&disk_path(d.number), GENERIC_READ, 0).ok()?;
+    let mut buf = vec![0u8; 64 * 1024];
+    ioctl(&h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut buf).ok()?;
+    let li = unsafe { &*(buf.as_ptr() as *const DRIVE_LAYOUT_INFORMATION_EX) };
+    if li.PartitionStyle as i32 != PARTITION_STYLE_MBR as i32 {
+        return None;
+    }
+    let mut v = Vec::new();
+    for i in 0..li.PartitionCount as usize {
+        let p = unsafe { &*li.PartitionEntry.as_ptr().add(i) };
+        let m = unsafe { &p.Anonymous.Mbr };
+        if m.PartitionType == 0 || p.PartitionLength == 0 {
+            continue;
+        }
+        // At sector 0: a stick without partitions, whose file system starts right there.
+        if i > 3 || p.StartingOffset == 0 || matches!(m.PartitionType, 0x05 | 0x0F | 0x85) {
+            return None;
+        }
+        let s = d.sector_size as u64;
+        v.push((i, m.BootIndicator != 0, m.PartitionType, u32::try_from(p.StartingOffset as u64 / s).ok()?, u32::try_from(p.PartitionLength as u64 / s).ok()?));
+    }
+    let signature = unsafe { li.Anonymous.Mbr.Signature };
+    (!v.is_empty()).then(|| imgcore::spare::mbr_sector(d.sector_size as u64, signature, &v))
+}
+
+/// What is known about the disk without its first sectors.
+pub fn known(d: &DiskInfo) -> imgcore::spare::Known {
+    imgcore::spare::Known {
+        sector: d.sector_size as u64,
+        parts: d.partitions.iter().map(|p| (p.number, p.offset, p.len)).collect(),
+        mbr: if d.style == Style::Mbr { known_mbr(d) } else { None },
+        is_mbr: d.style == Style::Mbr,
+    }
+}
+
+/// Reads the tables of a disk; those in bad sectors come from their spare copies.
+pub fn open_tables(d: &DiskInfo) -> io::Result<imgcore::spare::SpareSource<TableReader>> {
+    Ok(imgcore::spare::SpareSource::new(TableReader(RawDisk::open_disk(d.number)?), known(d)))
+}
+
+pub struct TableReader(RawDisk);
+
+impl BlockSource for TableReader {
+    fn size(&self) -> u64 {
+        self.0.size
+    }
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        crate::analyze::test_bad(offset, buf.len())?;
+        self.0.read_at(offset, buf)
+    }
 }
 
 /// Is `new` the disk that `old` was? Its number may differ after it was connected again.

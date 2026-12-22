@@ -72,7 +72,7 @@ NOT done / NOT verified (in rough priority order):
 
 4f0. **Safety batch** (2026-12-21, from `docs/future-improvements/`; what it does: DESIGN 10b). `docs/SAFETY-BATCH-TEST.md` part A passed (elevated, virtual disks made with `tools/vdisk.ps1`); part B is for the owner. New: `imgcore::{fatmap, recover, random, mem}`, `ReadAhead`/`BadSectorSource` (`source.rs`), `TableLast` (`sector.rs`), `Partial` (`jobs.rs`), `Plan::finish` (`analyze.rs`).
    VSS retries, writer-less snapshots and snapshots of FAT/exFAT/ReFS (S2, S4, S5) landed 2026-12-22, see DESIGN 10b. `vss::TEST_FAIL` forces a writer failure in tests. FAT and exFAT snapshots cannot be tested on virtual disks.
-   Failing disks (D3-D9) landed 2026-12-22, DESIGN 10b; `imgcore/tests/damaged.rs` checks against known truth, `analyze::TEST_BAD` makes disk ranges unreadable in tests, `IR_DEMO=damaged` shows the window. Not tested on a really failing disk. Known gap: a lost boot sector or partition table is not rebuilt from its backup copy.
+   Failing disks (D3-D9) landed 2026-12-22, DESIGN 10b; `imgcore/tests/damaged.rs` checks against known truth, `analyze::TEST_BAD` makes disk ranges unreadable in tests, `IR_DEMO=damaged` shows the window. Not tested on a really failing disk. Unreadable partition tables and boot sectors are repaired in the copy from their spares (`imgcore::spare`, `tests/spare.rs`; `disk::open_tables` and `query_source` for planning). Known gap: the startup code in sector 0 is not rebuilt.
    Not done yet: ext2/3/4 and FAT12 (U1, U3), format v2 with parity, resume and encryption (`format-v2-research.md`), 4 MiB packs (waits for the size test).
 
 ## 3. Build and test

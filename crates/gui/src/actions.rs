@@ -129,6 +129,8 @@ fn start_backup(n: u32, out: PathBuf, p: wincore::jobs::Preset, mr_compression: 
             );
             if let Some(l) = wincore::jobs::unreadable_line(&r.unreadable) {
                 s.push_str(&format!("\n\nWARNING: {l}.\n{}\nThe whole list is in {}.backup.log.", r.damage.join("\n"), out.display()));
+            } else if !r.damage.is_empty() {
+                s.push_str(&format!("\n\nWARNING: {}", r.damage.join("\n")));
             }
             // Warnings that change what the image is (e.g. BitLocker stored decrypted) belong in the result box.
             for w in r.plan_lines.iter().filter(|l| l.starts_with("warning:") && (l.contains("BitLocker") || l.contains("power cut") || wincore::jobs::spoils_files(l))) {

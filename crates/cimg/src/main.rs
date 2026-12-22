@@ -441,7 +441,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 )?;
                 return Ok(());
             }
-            let disk = wincore::disk::query_disk(n)?;
+            let disk = wincore::disk::query_source(n)?;
             let popts = wincore::analyze::PlanOptions {
                 snapshot: !flag(rest, "--no-vss"),
                 ..Default::default()

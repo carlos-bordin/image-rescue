@@ -164,7 +164,7 @@ pub static TEST_BAD: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(V
 #[doc(hidden)]
 pub static TEST_BAD_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn test_bad(at: u64, n: usize) -> io::Result<()> {
+pub(crate) fn test_bad(at: u64, n: usize) -> io::Result<()> {
     if TEST_BAD_ON.load(std::sync::atomic::Ordering::Relaxed) && TEST_BAD.lock().unwrap().iter().any(|r| r.0 < at + n as u64 && r.1 > at) {
         std::thread::sleep(std::time::Duration::from_millis(5));
         return Err(io::Error::from_raw_os_error(23));
@@ -458,22 +458,46 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions, ui: &dyn JobUi) -> io::Res
 
     // Detect filesystems from boot sectors.
     let mut fs: Vec<&'static str> = Vec::new();
+    let mut boot_tables = crate::disk::open_tables(disk)?;
+    let mut no_boot = Vec::new();
     for p in &disk.partitions {
         let mut b = vec![0u8; 512.max(sector as usize)];
         let n = b.len().min(p.len as usize);
-        let name = match physical.read_at(p.offset, &mut b[..n]) {
+        let name = match boot_tables.read_at(p.offset, &mut b[..n]) {
             Ok(()) => detect_fs(&b),
             Err(_) => "unknown",
         };
+        no_boot.push(name != "unknown" && physical.read_at(p.offset, &mut b[..n]).and_then(|_| test_bad(p.offset, n)).is_err());
         fs.push(name);
+    }
+    let table_lost = disk.partitions.is_empty() && {
+        let mut b = vec![0u8; sector as usize];
+        boot_tables.read_at(0, &mut b).is_err()
+    };
+    if table_lost {
+        warnings.push("the partition table cannot be read, so it is not known what is where: the whole disk is copied".into());
     }
 
     // Map partitions to volumes and snapshot them.
     let volumes: Vec<_> = list_volumes().into_iter().filter(|v| v.disk == disk.number).collect();
     let vol_of = |p: &crate::disk::Partition| volumes.iter().find(|v| v.offset == p.offset && v.len == p.len);
+    // Windows may not have opened a volume whose boot sector is bad: then it is copied whole.
+    for (i, p) in disk.partitions.iter().enumerate() {
+        let open = |v: &crate::volume::Volume| handle::open(v.guid_path.trim_end_matches('\\'), GENERIC_READ, 0).and_then(|h| ntfs::volume_data(&h)).is_ok();
+        if no_boot[i] && !(fs[i] == "NTFS" && vol_of(p).is_some_and(open)) {
+            warnings.push(format!("partition {} ({}): its boot sector cannot be read; stored whole", p.number, fs[i]));
+            fs[i] = "unknown";
+        }
+    }
     // A BitLocker volume must be unlocked: then its volume device shows plain NTFS.
-    for (p, f) in disk.partitions.iter().zip(&fs) {
+    let unseen = !disk.partitions.is_empty() && crate::disk::query_disk(disk.number).is_ok_and(|d| d.partitions.is_empty());
+    for (p, f) in disk.partitions.iter().zip(&mut fs) {
         if *f != "BitLocker" {
+            continue;
+        }
+        if unseen {
+            warnings.push(format!("partition {} is BitLocker-encrypted, and Windows cannot open it because the start of the disk cannot be read: it is copied encrypted, as it is. Keep its recovery key", p.number));
+            *f = "unknown";
             continue;
         }
         let unlocked = vol_of(p).is_some_and(|v| {
@@ -556,7 +580,7 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions, ui: &dyn JobUi) -> io::Res
     edges.push((disk.size, disk.size));
     for w in edges.windows(2) {
         let (a, b) = (w[0].1, w[1].0);
-        if b > a && b - a > opts.gap_data_max {
+        if b > a && b - a > opts.gap_data_max && !table_lost {
             paint(&mut extents, a + (1 << 20), b - a - (2 << 20), ExtentKind::Unallocated);
         }
     }

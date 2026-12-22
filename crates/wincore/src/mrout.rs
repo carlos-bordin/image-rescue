@@ -47,7 +47,7 @@ pub fn refusals(info: &DiskInfo) -> Vec<String> {
     if info.style == Style::Mbr {
         let mut s0 = vec![0u8; 512];
         let primary = |s0: &[u8], off: u64| (0..4).any(|i| s0[446 + 16 * i + 4] != 0 && u32le(s0, 446 + 16 * i + 8) * 512 == off);
-        match crate::disk::RawDisk::open_disk(info.number).and_then(|mut d| d.read_at(0, &mut s0)) {
+        match crate::disk::open_tables(info).and_then(|mut d| d.read_at(0, &mut s0)) {
             Ok(()) if info.partitions.iter().all(|p| primary(&s0, p.offset)) => {}
             Ok(()) => v.push(format!(
                 "disk {} has logical partitions (MBR extended partition); Macrium images are written for primary partitions only: save it as .cimg",

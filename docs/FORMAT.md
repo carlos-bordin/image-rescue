@@ -83,7 +83,7 @@ skips unreadable sectors writes it at the end, with `"unreadable": [[disk_offset
 those ranges are stored as zeros. `"damage"` (2026-12-22, optional) says what they held, per partition:
 `{"partition", "fs", "lost", "lost_records", "elsewhere", "more", "files": [[kind, path, lost_bytes], ...]}`
 with kind `table`, `windows`, `file`, `folder` or `gone`; partition 0 = outside the partitions; no `files`
-= not known. PACKs may then hold the disk's data out of disk order; STREAM is in disk order as always.
+= not known. `"repaired": [text, ...]` (optional): tables taken from the disk's spare copies. PACKs may then hold the disk's data out of disk order; STREAM is in disk order as always.
 
 ## 5. Restore
 

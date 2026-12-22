@@ -166,6 +166,17 @@ pub fn to_json(lost: &[(u64, u64)], d: &[PartDamage]) -> String {
     format!(",\"unreadable\":[{}],\"damage\":[{}]", ranges.join(","), parts.join(","))
 }
 
+/// `,"repaired":[...]` for an image's metadata: tables taken from their spare copies.
+pub fn mended_json(d: &Damage) -> String {
+    let m: Vec<String> = d.mended().iter().map(|w| jstr(w)).collect();
+    if m.is_empty() { String::new() } else { format!(",\"repaired\":[{}]", m.join(",")) }
+}
+
+pub fn mended_from(meta: &Value) -> Option<String> {
+    let l: Vec<&str> = meta.get("repaired")?.arr().iter().filter_map(|v| v.str()).collect();
+    (!l.is_empty()).then(|| l.join(", "))
+}
+
 pub fn from_meta(meta: &Value) -> Vec<PartDamage> {
     let list = meta.get("damage").map(|d| d.arr()).unwrap_or(&[]);
     list.iter()
@@ -261,6 +272,12 @@ pub fn watched<R>(d: &Arc<Damage>, ui: &dyn JobUi, job: impl FnOnce() -> R) -> (
         };
         (r, watcher.join().unwrap_or_default())
     })
+}
+
+/// What the copy got from spare copies because the original could not be read.
+pub fn mended_line(d: &Damage) -> Option<String> {
+    let m = d.mended();
+    (!m.is_empty()).then(|| format!("Unreadable on the disk, but repaired in the copy from a spare: {}. The disk may be failing: stop using it", m.join(", ")))
 }
 
 pub fn percent(saved: u64, total: u64) -> f64 {

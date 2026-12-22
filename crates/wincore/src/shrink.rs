@@ -216,8 +216,8 @@ fn facts(src: &ShrinkSource) -> JobResult<Facts> {
             Ok(Facts { size, sector: 512, layout, ntfs, data: Some(data), used })
         }
         ShrinkSource::Disk(n) => {
-            let d = query_disk(*n).map_err(|e| format!("cannot open source disk {n}: {e}"))?;
-            let mut raw = crate::disk::RawDisk::open_disk(*n).map_err(|e| format!("cannot read source disk {n}: {e}"))?;
+            let d = crate::disk::query_source(*n).map_err(|e| format!("cannot open source disk {n}: {e}"))?;
+            let mut raw = crate::disk::open_tables(&d).map_err(|e| format!("cannot read source disk {n}: {e}"))?;
             let (layout, ntfs) = facts_from(d.size, d.sector_size, &mut |o, l| {
                 let mut b = vec![0u8; l];
                 raw.read_at(o, &mut b)?;

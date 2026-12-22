@@ -18,6 +18,7 @@ pub mod recover;
 pub mod retry;
 pub mod sector;
 pub mod source;
+pub mod spare;
 pub mod uncached;
 pub mod writer;
 

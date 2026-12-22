@@ -91,6 +91,8 @@ fn sick(data: Vec<u8>, bad: Vec<(u64, u64)>) -> Sick {
 fn damage(limit_ms: u64, physical: u32) -> Damage {
     let mut d = Damage::new(physical, Duration::from_millis(limit_ms));
     d.poll = Duration::from_millis(1);
+    // Noise has no spare tables; looking for them must not disturb anything.
+    d.known = Some(spare::Known { sector: 512, parts: vec![(1, 0, 4 * MIB as u64)], ..Default::default() });
     d
 }
 

@@ -244,6 +244,7 @@ fn damage_settings(info: &DiskInfo, plan: &mut crate::analyze::Plan, limit: std:
             }
         }
     }
+    d.known = Some(crate::disk::known(info));
     let n = info.number;
     d.on_damage = Some(Box::new(move |e| {
         if same_disk {
@@ -259,8 +260,13 @@ fn part_list(info: &DiskInfo) -> Vec<(u32, u64, u64)> {
 }
 
 /// Logs what could not be read and which files that damages; returns the lines for the result.
-fn report_damage(lost: &[(u64, u64)], found: &[PartDamage], ui: &dyn JobUi, log: &mut Log) -> Vec<String> {
-    let Some(l) = unreadable_line(lost) else { return Vec::new() };
+fn report_damage(damage: &Damage, lost: &[(u64, u64)], found: &[PartDamage], ui: &dyn JobUi, log: &mut Log) -> Vec<String> {
+    let mended = crate::damage::mended_line(damage);
+    if let Some(l) = &mended {
+        ui.message(l);
+        log.line(l);
+    }
+    let Some(l) = unreadable_line(lost) else { return mended.into_iter().collect() };
     ui.message(&format!("WARNING: {l}"));
     log.line(&format!("WARNING: {l}"));
     log.line(&format!("unreadable ranges (offset, length): {lost:?}"));
@@ -271,7 +277,7 @@ fn report_damage(lost: &[(u64, u64)], found: &[PartDamage], ui: &dyn JobUi, log:
     for l in &v {
         ui.message(l);
     }
-    v
+    mended.into_iter().chain(v).collect()
 }
 
 /// Destination checks before a backup reads a byte (also shown on the confirmation screen).
@@ -407,7 +413,7 @@ fn backup_log(out: &Path) -> Log {
 
 /// Images physical disk `disk` into `out` (through VSS snapshots), then verifies it.
 pub fn backup(disk: u32, out: &Path, opts: &BackupOptions, ui: &dyn JobUi) -> JobResult<BackupReport> {
-    let info = query_disk(disk).map_err(|e| format!("cannot open disk {disk}: {e}"))?;
+    let info = crate::disk::query_source(disk).map_err(|e| format!("cannot open disk {disk}: {e}"))?;
     let mut check = check_backup_for(disk, out, opts.mr_compression, opts.snapshot);
     if is_mrimg(out) {
         if opts.mr_compression > 2 {
@@ -483,7 +489,7 @@ pub fn backup(disk: u32, out: &Path, opts: &BackupOptions, ui: &dyn JobUi) -> Jo
         cancel: Some(ui.cancel_flag()),
         ..CreateOptions::default()
     };
-    let boot_mode = crate::disk::RawDisk::open_disk(disk).ok().and_then(|mut raw| {
+    let boot_mode = crate::disk::open_tables(&info).ok().and_then(|mut raw| {
         SourceLayout::parse(info.sector_size as u64, info.size, &mut |o, l| {
             let mut b = vec![0u8; l];
             raw.read_at(o, &mut b)?;
@@ -501,11 +507,12 @@ pub fn backup(disk: u32, out: &Path, opts: &BackupOptions, ui: &dyn JobUi) -> Jo
     let found: Arc<Mutex<Vec<PartDamage>>> = Arc::default();
     let (d, f, base, parts, cancel) = (damage.clone(), found.clone(), o.meta_json.clone(), part_list(&info), ui.cancel_flag());
     o.meta_at_end = Some(Arc::new(move |image| {
-        let Some(image) = image else { return base.clone() };
+        let with = |more: String| format!("{}{}{more}}}", base.trim_end().strip_suffix('}').unwrap_or(&base), crate::damage::mended_json(&d));
+        let Some(image) = image else { return with(String::new()) };
         let lost = d.lost();
         let at = |n: u32| parts.iter().find(|p| p.0 == n).map_or(0, |p| p.1);
         let v = crate::damage::find(&parts, &lost, &mut |n, o, b| image.read(at(n) + o, b), &|| cancel.load(Ordering::Relaxed));
-        let meta = format!("{}{}}}", base.trim_end().strip_suffix('}').unwrap_or(&base), crate::damage::to_json(&lost, &v));
+        let meta = with(crate::damage::to_json(&lost, &v));
         *f.lock().unwrap() = v;
         meta
     }));
@@ -545,7 +552,7 @@ pub fn backup(disk: u32, out: &Path, opts: &BackupOptions, ui: &dyn JobUi) -> Jo
     ui.message(&line);
     log.line(&format!("OK: {line}"));
     let unreadable = damage.lost();
-    let damage = report_damage(&unreadable, &found.lock().unwrap(), ui, &mut log);
+    let damage = report_damage(&damage, &unreadable, &found.lock().unwrap(), ui, &mut log);
     if opts.verify {
         if let Err(e) = verify(&part.tmp, ui) {
             let e = part.unverified(&e);
@@ -665,7 +672,7 @@ fn backup_mrimg(
             Err(e) => log.line(&format!("which files are damaged could not be looked up: {e}")),
         }
     }
-    let damage = report_damage(&unreadable, &found, ui, log);
+    let damage = report_damage(&damage, &unreadable, &found, ui, log);
     if opts.verify {
         let checked = imgcore::mrimg::MrImage::open(&part.tmp)
             .map_err(|e| format!("VERIFY FAILED: the written image does not open: {e}"))
@@ -839,8 +846,8 @@ impl ClonePrep {
 /// restore (protected disks, desktop = virtual disks only, layout must fit), plus: the source
 /// can never be the target. The source layout is read from the live disk.
 pub fn prepare_clone(src: u32, dst: u32, grow: Option<u32>, allow_physical: bool) -> JobResult<ClonePrep> {
-    let source = query_disk(src).map_err(|e| format!("cannot open source disk {src}: {e}"))?;
-    let mut raw = crate::disk::RawDisk::open_disk(src).map_err(|e| format!("cannot read source disk {src}: {e}"))?;
+    let source = crate::disk::query_source(src).map_err(|e| format!("cannot open source disk {src}: {e}"))?;
+    let mut raw = crate::disk::open_tables(&source).map_err(|e| format!("cannot read source disk {src}: {e}"))?;
     // The program's own location is protected like an image file would be.
     let exe = std::env::current_exe().map_err(s)?;
     let mut plan = None;
@@ -958,7 +965,9 @@ pub fn clone_disk(prep: &ClonePrep, snapshot: bool, zero_unallocated: bool, read
     }
     log.finished(d);
     let lost = damage.lost();
-    if !lost.is_empty() {
+    if lost.is_empty() {
+        copy_warnings.extend(report_damage(&damage, &lost, &[], ui, &mut log));
+    } else {
         ui.message("finding out which files are damaged...");
         let mut found = Vec::new();
         match crate::disk::RawDisk::open_disk(n) {
@@ -968,7 +977,7 @@ pub fn clone_disk(prep: &ClonePrep, snapshot: bool, zero_unallocated: bool, read
             }
             Err(e) => log.line(&format!("which files are damaged could not be looked up: {e}")),
         }
-        let names = report_damage(&lost, &found, ui, &mut log);
+        let names = report_damage(&damage, &lost, &found, ui, &mut log);
         copy_warnings.extend(unreadable_line(&lost).map(|l| format!("{l}.\n{}", names.join("\n"))));
     }
     let mut grow_line = None;
@@ -1679,6 +1688,9 @@ pub fn prepare_restore(image: &Path, disk: u32, grow: Option<u32>, allow_physica
     if let Some(l) = unreadable_line(&lost) {
         compat.push(format!("WARNING: when this image was made, {l}."));
         compat.extend(crate::damage::lines(&found, 5));
+    }
+    if let Some(l) = img.meta_json().ok().and_then(|m| imgcore::json::Value::parse(&m)).and_then(|m| crate::damage::mended_from(&m)) {
+        compat.push(format!("When this image was made, tables that could not be read were repaired from a spare: {l}."));
     }
     Ok(RestorePrep { image_path: image.to_path_buf(), image: img, check, plan, grow, allow_physical, compat, delta })
 }

@@ -165,7 +165,7 @@ UI overhaul (2026-12-21, owner: "overhaul the UI/UX"): sidebar with a page per t
 
 Next: restore layout engine (target larger/smaller, backup GPT relocation, GPT/MBR, boot repair, driver injection); boot test of a restored system image in a Hyper-V VM; ISO builder; GUI. Macrium runtime pass in VM before GUI.
 
-Safety batch (2026-12-21, from `docs/future-improvements/`; tested on ordinary files only, the disk and VSS tests in `docs/SAFETY-BATCH-TEST.md` are still open):
+Safety batch (2026-12-21, from `docs/future-improvements/`; disk and VSS tests on virtual disks passed, results in `docs/SAFETY-BATCH-TEST.md`; its part B on real hardware is open):
 - An image is written as `<name>.partial`, verified, then renamed: an older image of that name survives a failed, cancelled or bad backup.
 - Unreadable sectors: the backup stops and offers to go on without them (`--skip-bad-sectors`); they are stored as zeros and listed in the image, log, result and before a restore. A vanished disk or deleted snapshot always stops the job.
 - VSS: programs (writers) that failed are named in the result; the writers are told when the backup is complete.

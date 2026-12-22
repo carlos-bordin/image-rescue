@@ -28,6 +28,7 @@ Copy-Item (Join-Path $repo 'docs\BATCH1-TEST.md') $kit
 Copy-Item (Join-Path $repo 'docs\BATCH2-TEST.md') $kit
 Copy-Item (Join-Path $repo 'docs\MRIMG-WRITE-TEST.md') $kit
 Copy-Item (Join-Path $repo 'docs\UI-TEST.md') $kit
+Copy-Item (Join-Path $repo 'docs\SAFETY-BATCH-TEST.md') $kit
 if ($IsoDir) {
     Get-ChildItem $IsoDir -Filter 'ImageRescue-*.iso' | Copy-Item -Destination $kit
 }
@@ -40,7 +41,7 @@ sha256 ImageRescue.exe: $((Get-FileHash $exe.FullName).Hash)
 
 Start: double-click ImageRescue.exe (accept the administrator prompt).
 Rescue USB: in ImageRescue.exe click "Create rescue USB..." (it picks ImageRescue-rescue.iso from this folder; the -2023 one is for PCs that only trust the 2023 CA). Rufus also still works.
-Test steps: UI-TEST.md (new interface: where each button is now), MRIMG-WRITE-TEST.md ("Back up disk..." to a Macrium Reflect .mrimg, then Reflect verify/browse/restore/boot), BATCH2-TEST.md (new: stick update, WinRE-based stick, shrink for clone, MBR WinRE, Secure Boot check, BitLocker unlock), BATCH1-TEST.md (backup checks, image list, faster restore, resume, network drops, drivers on the stick), NEW-HARDWARE-TEST.md, CLONE-BROWSE-TEST.md (clone, browse, repair boot, rescue USB), MACRIUM-IMPORT.md (A0: restore .mrimg directly), BOOT-TEST.md, WIM-TEST.md
+Test steps: SAFETY-BATCH-TEST.md part B (new: safer backups, bad sectors), UI-TEST.md (new interface: where each button is now), MRIMG-WRITE-TEST.md ("Back up disk..." to a Macrium Reflect .mrimg, then Reflect verify/browse/restore/boot), BATCH2-TEST.md (new: stick update, WinRE-based stick, shrink for clone, MBR WinRE, Secure Boot check, BitLocker unlock), BATCH1-TEST.md (backup checks, image list, faster restore, resume, network drops, drivers on the stick), NEW-HARDWARE-TEST.md, CLONE-BROWSE-TEST.md (clone, browse, repair boot, rescue USB), MACRIUM-IMPORT.md (A0: restore .mrimg directly), BOOT-TEST.md, WIM-TEST.md
 "@ | Set-Content -Encoding utf8 (Join-Path $kit 'VERSION.txt')
 
 $files = Get-ChildItem $kit

@@ -258,7 +258,7 @@ pub fn remap_mbr_refs(n: u32, sig: u32, moves: &[(u64, u64)], parts: &[(u32, u64
     let now = u32::from_le_bytes(mbr[440..444].try_into().unwrap());
     if now != sig {
         return Err(format!(
-            "disk {n} now has the disk signature {now:08x} instead of {sig:08x} (Windows changes it when another attached disk has the same one), so its boot entries do not match it. Detach the other disk and use \"Repair boot\""
+            "disk {n} now has the disk signature {now:08x} instead of {sig:08x} (Windows changes it when another attached disk has the same one), so its boot entries do not match it. Detach the other disk and use \"Rebuild boot files\""
         ));
     }
     ui.message("updating the boot entries for the moved partitions (MBR disk)...");

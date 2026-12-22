@@ -104,7 +104,7 @@ impl HwPrep {
             "Registry of that Windows: start at boot (Start=0, StartOverride removed): {}",
             self.services.join(", ")
         ));
-        v.push("Nothing else is changed; the disk layout and boot files stay as they are (use Repair boot if the PC does not find it).".into());
+        v.push("Nothing else is changed; the disk layout and boot files stay as they are (use \"Rebuild boot files\" if the PC does not find it).".into());
         for w in &self.warnings {
             v.push(format!("note: {w}"));
         }
@@ -510,7 +510,7 @@ pub fn boot_check(n: u32, allow_physical: bool) -> Vec<String> {
         return issues;
     }
     issues.push(format!(
-        "Windows on disk {n} may stop with INACCESSIBLE_BOOT_DEVICE on this PC. Run \"New hardware...\" for disk {n} (cimg prepare-hw {n}) before restarting"
+        "Windows on disk {n} may stop with INACCESSIBLE_BOOT_DEVICE on this PC. Run \"Add drivers for this PC...\" for disk {n} (cimg prepare-hw {n}) before restarting"
     ));
     issues
 }

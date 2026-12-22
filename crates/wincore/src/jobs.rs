@@ -1411,7 +1411,7 @@ fn target_summary(check: &TargetCheck, plan: Option<&LayoutPlan>, source_line: S
             if !w.is_empty() {
                 v.push(format!(
                     "Drivers: before writing, the drivers the Windows now on this disk ({}) has for this PC's storage and network \
-                     controllers are saved to the rescue stick (drivers\\saved), so \"New hardware\" can add them afterwards",
+                     controllers are saved to the rescue stick (drivers\\saved), so \"Add drivers for this PC\" can add them afterwards",
                     w.join(", ")
                 ));
             }
@@ -1593,7 +1593,7 @@ pub(crate) fn remap_boot_refs(n: u32, plan: &LayoutPlan, ui: &dyn JobUi) -> Opti
 
 /// Rescue environment: is the boot manager just written to disk `n` trusted by this PC's
 /// Secure Boot (warn only)? Returns the warnings; OK lines are only logged. Kept apart from
-/// `boot` (drivers): "New hardware" cannot fix these.
+/// `boot` (drivers): "Add drivers for this PC" cannot fix these.
 fn post_secure_boot(n: u32, ui: &dyn JobUi) -> Vec<String> {
     if !crate::pe::is_winpe() {
         return Vec::new();
@@ -1636,7 +1636,7 @@ pub struct RestoreOutcome {
     /// (starts with "WARNING" when they could not be updated).
     pub bootrefs: Option<String>,
     /// Rescue environment: reasons the restored Windows may not start on this PC (drivers;
-    /// "New hardware" fixes these).
+    /// "Add drivers for this PC" fixes these).
     pub boot: Vec<String>,
     /// Rescue environment: Secure Boot warnings about the written boot manager.
     pub secure_boot: Vec<String>,
@@ -1811,7 +1811,7 @@ impl Log {
 
 /// Rescue environment: before disk `d` is overwritten, the drivers its Windows has for this PC's
 /// storage and network controllers are saved to the rescue stick (`drivers\saved\<computer>`):
-/// an image taken on other hardware may lack them, and "New hardware" adds them from there.
+/// an image taken on other hardware may lack them, and "Add drivers for this PC" adds them from there.
 /// Never stops the job.
 fn keep_target_drivers(d: &DiskInfo, mut log: Option<&mut Log>, ui: &dyn JobUi) {
     if !crate::pe::is_winpe() || crate::savedrivers::stick_roots().is_empty() {

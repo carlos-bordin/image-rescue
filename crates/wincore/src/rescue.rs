@@ -514,7 +514,7 @@ pub fn build_media(opts: &RescueOptions, total: u64, ui: &dyn JobUi) -> Result<B
         for d in [media.join("EFI\\Boot\\bootx64.efi"), media.join("EFI\\Microsoft\\Boot\\bootmgfw.efi"), media.join("bootmgr.efi")] {
             std::fs::copy(&bootmgr, &d).map_err(|e| format!("copying the boot manager to {}: {e}", d.display()))?;
         }
-        // For "Create rescue USB...": writes the BIOS boot code into the stick's MBR.
+        // For "Create or update rescue USB...": writes the BIOS boot code into the stick's MBR.
         let bs = adk.as_ref().and_then(|a| a.oscdimg.parent().map(|d| d.join("BCDBoot\\bootsect.exe")));
         if let Some(bs) = bs.filter(|p| p.is_file()) {
             std::fs::copy(&bs, media.join("boot\\bootsect.exe")).map_err(|e| format!("copying bootsect.exe: {e}"))?;
@@ -574,6 +574,6 @@ pub fn build_iso(opts: &RescueOptions, ui: &dyn JobUi) -> Result<RescueReport, S
     let iso_bytes = std::fs::metadata(&opts.out).map(|m| m.len()).unwrap_or(0);
     ui.progress(Stage::Rescue, total, total);
     let mut summary = built.summary.clone();
-    summary.insert(2.min(summary.len()),"boots on UEFI and legacy BIOS; write it to a USB stick with \"Create rescue USB...\"".into());
+    summary.insert(2.min(summary.len()),"boots on UEFI and legacy BIOS; write it to a USB stick with \"Create or update rescue USB...\"".into());
     Ok(RescueReport { iso_bytes, seconds: t0.elapsed().as_secs_f64(), summary })
 }

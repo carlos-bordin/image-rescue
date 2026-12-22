@@ -265,7 +265,7 @@ impl ConfirmRestore {
     fn recompute(&mut self) {
         if self.disk == NO_TARGET {
             self.prep = None;
-            set_text(self.summary, "Choose the target disk in the list above. Everything on it will be overwritten.");
+            set_text(self.summary, "Choose the disk to copy onto in the list above. Everything on it will be erased.");
             set_text(self.typed, "");
             enable(self.typed, false);
             unsafe { ShowWindow(self.typed, SW_HIDE) };
@@ -528,7 +528,7 @@ pub fn confirm_clone(owner: HWND, source: u32, targets: Vec<(u32, String)>) -> O
     if targets.is_empty() {
         return None;
     }
-    let mut list = vec![(NO_TARGET, "Choose the target disk...".to_string())];
+    let mut list = vec![(NO_TARGET, "Choose the disk to copy onto...".to_string())];
     list.extend(targets);
     let (r, shrink) = run_confirm(owner, "Confirm clone", Src::Disk(source), NO_TARGET, list, parts)?;
     if let Some(t) = shrink {
@@ -566,7 +566,7 @@ impl Dialog for NewDisk {
         self.browse = button(h, "Browse...", ID_BROWSE);
         self.l_size = label(h, "Size in GiB:");
         self.size = edit(h, "64", 0, false);
-        self.matchb = button(h, "Same size as an image...", ID_MATCH);
+        self.matchb = button(h, "Same size as a backup...", ID_MATCH);
         self.l_sector = label(h, "Sector size:");
         self.sector = combo(h, 0);
         combo_set(self.sector, &["512 bytes (normal)".into(), "4096 bytes (4Kn)".into()], 0);
@@ -689,7 +689,7 @@ pub fn new_test_disk(owner: HWND) -> Option<u32> {
         ok: n,
         cancel: n,
     };
-    let any = run_modal(owner, "New test virtual disk", 760.0, 330.0, Box::new(d));
+    let any = run_modal(owner, "Create a virtual disk", 760.0, 330.0, Box::new(d));
     any.downcast::<NewDisk>().ok().and_then(|c| c.result)
 }
 
@@ -726,7 +726,7 @@ impl Dialog for RescueIso {
         self.note = label(
             h,
             "The ISO holds Windows PE (from the Windows ADK installed on this computer) with Image Rescue, which starts \
-             automatically. Write it to a USB stick with \"Create rescue USB...\" (or Rufus). It boots on UEFI (Secure Boot on or off) \
+             automatically. Write it to a USB stick with \"Create or update rescue USB...\" (or Rufus). It boots on UEFI (Secure Boot on or off) \
              and legacy BIOS PCs.\n\nExtra drivers: a folder with .inf drivers (for example storage or USB drivers a PC \
              needs) is built into the image. Drivers can also be copied later into the drivers folder on the USB stick.\n\n\
              Building takes about a minute.",
@@ -826,7 +826,7 @@ pub fn rescue_iso(owner: HWND) -> Option<wincore::rescue::RescueOptions> {
         ok: n,
         cancel: n,
     };
-    let any = run_modal(owner, "Create rescue ISO", 760.0, 410.0, Box::new(d));
+    let any = run_modal(owner, "Create rescue ISO file", 760.0, 410.0, Box::new(d));
     any.downcast::<RescueIso>().ok().and_then(|c| c.result)
 }
 
@@ -918,7 +918,7 @@ impl Dialog for ApplyWim {
     }
 
     fn create(&mut self, h: HWND) {
-        self.l_file = label(h, "Windows image (.wim / .esd):");
+        self.l_file = label(h, "Windows file (.wim / .esd):");
         self.file = edit(h, "", 0, false);
         self.browse = button(h, "Choose...", ID_BROWSE);
         self.l_edition = label(h, "Edition / image:");
@@ -928,7 +928,7 @@ impl Dialog for ApplyWim {
         self.typed = edit(h, "", ID_TYPED, false);
         self.warn = label(h, "");
         theme::set_role(self.warn, Role::Warning);
-        self.ok = button(h, &format!("Erase disk {} and apply", self.disk), ID_OK);
+        self.ok = button(h, &format!("Erase disk {} and install Windows", self.disk), ID_OK);
         self.cancel = button(h, "Cancel", ID_CANCEL);
         self.recompute();
     }
@@ -957,7 +957,7 @@ impl Dialog for ApplyWim {
         match id {
             ID_BROWSE => {
                 let f = [("Windows images (*.wim; *.esd)", "*.wim;*.esd"), ("All files", "*.*")];
-                if let Some(p) = file_dialog(h, false, "Choose a Windows image", &f, "wim", "") {
+                if let Some(p) = file_dialog(h, false, "Choose a Windows file (.wim or .esd)", &f, "wim", "") {
                     self.load(h, p);
                 }
                 false
@@ -1017,7 +1017,7 @@ pub fn apply_wim(owner: HWND, disk: u32) -> Option<wincore::wim::ApplyPrep> {
         ok: n,
         cancel: n,
     };
-    let any = run_modal(owner, "Apply a Windows image to a disk", 900.0, 560.0, Box::new(d));
+    let any = run_modal(owner, "Install Windows", 900.0, 560.0, Box::new(d));
     any.downcast::<ApplyWim>().ok().and_then(|c| c.result)
 }
 
@@ -1112,7 +1112,7 @@ impl Dialog for RepairBoot {
 pub fn repair_boot(owner: HWND, disk: u32) -> Option<wincore::wim::BootRepairPrep> {
     let n = null_hwnd();
     let d = RepairBoot { disk, prep: None, result: None, need_typed: false, summary: n, typed_label: n, typed: n, ok: n, cancel: n };
-    let any = run_modal(owner, "Repair Windows boot", 820.0, 340.0, Box::new(d));
+    let any = run_modal(owner, "Rebuild boot files", 820.0, 340.0, Box::new(d));
     any.downcast::<RepairBoot>().ok().and_then(|c| c.result)
 }
 
@@ -1473,7 +1473,7 @@ impl Dialog for UsbWriter {
     }
 
     fn create(&mut self, h: HWND) {
-        self.l_source = label(h, "Rescue media:");
+        self.l_source = label(h, "Rescue system:");
         self.source = combo(h, ID_SOURCE);
         let build = if self.winre_base {
             "Build it now from this PC's Windows Recovery Environment (the Windows ADK is not installed)"
@@ -1732,7 +1732,7 @@ impl Dialog for NewHardware {
         self.summary = edit(h, "", 0, true);
         self.typed_label = label(h, "");
         self.typed = edit(h, "", ID_TYPED, false);
-        self.ok = button(h, &format!("Prepare Windows on disk {}", self.disk), ID_OK);
+        self.ok = button(h, &format!("Add drivers to disk {}", self.disk), ID_OK);
         self.cancel = button(h, "Cancel", ID_CANCEL);
         self.recompute();
     }
@@ -1812,7 +1812,7 @@ pub fn new_hardware(owner: HWND, disk: u32) -> Option<wincore::redeploy::HwPrep>
         ok: n,
         cancel: n,
     };
-    let any = run_modal(owner, "Prepare Windows for this PC's hardware", 900.0, 560.0, Box::new(d));
+    let any = run_modal(owner, "Add drivers for this PC", 900.0, 560.0, Box::new(d));
     any.downcast::<NewHardware>().ok().and_then(|c| c.result)
 }
 
@@ -1998,7 +1998,7 @@ pub fn network_folder(owner: HWND) {
         close: n,
         log: Vec::new(),
     };
-    run_modal(owner, "Network folder", 820.0, 520.0, Box::new(d));
+    run_modal(owner, "Connect network folder", 820.0, 520.0, Box::new(d));
 }
 
 // ---------------------------------------------------------------- image picker
@@ -2008,7 +2008,7 @@ const ID_PICK_RESCAN: i32 = 331;
 
 /// Lists the images found on the drives (DESIGN 4: the tool discovers image drives itself),
 /// newest first, with when they were taken, the source disk and its Windows.
-pub const IMAGE_COLUMNS: [(&str, f32); 6] = [("Taken", 120.0), ("Image", 200.0), ("Source disk", 220.0), ("Windows", 330.0), ("Size", 80.0), ("Folder", 260.0)];
+pub const IMAGE_COLUMNS: [(&str, f32); 6] = [("Made on", 120.0), ("File name", 200.0), ("Backup of disk", 220.0), ("Windows", 330.0), ("Size", 80.0), ("Folder", 260.0)];
 
 /// One image as a row of the image lists.
 pub fn image_cells(e: &wincore::images::ImageEntry) -> [String; 6] {
@@ -2034,7 +2034,7 @@ struct ImagePicker {
 impl ImagePicker {
     fn fill(&mut self) {
         let old = unsafe { SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_WAIT)) };
-        set_text(self.intro, "Searching the drives for images...");
+        set_text(self.intro, "Searching the drives for backups...");
         self.entries = wincore::images::find_images().into_iter().filter(|e| self.mrimg || !e.mrimg).collect();
         lv_clear(self.list);
         for e in &self.entries {
@@ -2049,9 +2049,9 @@ impl ImagePicker {
         set_text(
             self.intro,
             &if self.entries.is_empty() {
-                "No images were found on the drives (searched 3 folder levels deep). Plug in the drive holding your images and click Search again, connect a network folder, or choose a file.".to_string()
+                "No backups were found on the drives (searched 3 folder levels deep). Plug in the drive with your backups and click Search again, connect a network folder, or choose a file.".to_string()
             } else {
-                format!("{} image(s) found on the drives, newest first. Choose one, or choose a file elsewhere.", self.entries.len())
+                format!("{} backup(s) found on the drives, newest first. Choose one, or choose a file elsewhere.", self.entries.len())
             },
         );
         unsafe { SetCursor(old) };
@@ -2067,7 +2067,7 @@ impl Dialog for ImagePicker {
         lv_columns(self.list, &IMAGE_COLUMNS.map(|(n, w)| (n, px(w))));
         self.other = button(h, "Choose a file...", ID_PICK_OTHER);
         self.rescan = button(h, "Search again", ID_PICK_RESCAN);
-        self.ok = button(h, "OK", ID_OK);
+        self.ok = button(h, "Use this backup", ID_OK);
         self.cancel = button(h, "Cancel", ID_CANCEL);
         self.fill();
     }
@@ -2080,7 +2080,7 @@ impl Dialog for ImagePicker {
         place(self.list, m, m + px(40.0), w - 2 * m, bottom - px(10.0) - m - px(40.0));
         place(self.other, m, bottom, px(150.0), px(30.0));
         place(self.rescan, m + px(160.0), bottom, px(130.0), px(30.0));
-        place(self.ok, w - m - px(210.0), bottom, px(100.0), px(30.0));
+        place(self.ok, w - m - px(250.0), bottom, px(140.0), px(30.0));
         place(self.cancel, w - m - px(100.0), bottom, px(100.0), px(30.0));
     }
 
@@ -2096,13 +2096,13 @@ impl Dialog for ImagePicker {
                     false
                 }
                 None => {
-                    info(h, "Choose an image in the list first, or click \"Choose a file...\".");
+                    info(h, "Choose a backup in the list first, or click \"Choose a file...\".");
                     false
                 }
             },
             ID_PICK_OTHER => {
                 let filter: &[(&str, &str)] = if self.mrimg {
-                    &[("Disk images (*.cimg; *.mrimg)", "*.cimg;*.mrimg"), ("Image Rescue images (*.cimg)", "*.cimg"), ("Macrium Reflect images (*.mrimg)", "*.mrimg"), ("All files", "*.*")]
+                    &[("Backups (*.cimg; *.mrimg)", "*.cimg;*.mrimg"), ("Image Rescue backups (*.cimg)", "*.cimg"), ("Macrium Reflect backups (*.mrimg)", "*.mrimg"), ("All files", "*.*")]
                 } else {
                     &[("Disk images (*.cimg)", "*.cimg"), ("All files", "*.*")]
                 };

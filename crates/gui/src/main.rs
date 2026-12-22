@@ -1,5 +1,4 @@
-//! Image Rescue GUI: a sidebar of tasks (back up, restore, images, repair, rescue media, tools)
-//! and an activity page for the running job. All disk work goes through `wincore::jobs` (same
+//! Image Rescue GUI: a sidebar of tasks (see `PAGES`) and a "Progress and log" page for the running job. All disk work goes through `wincore::jobs` (same
 //! safety sequence as the CLI).
 #![windows_subsystem = "windows"]
 
@@ -46,7 +45,7 @@ const ID_NEWVHD: i32 = 105;
 const ID_DETACH: i32 = 106;
 const ID_CANCEL: i32 = 107;
 const ID_PRESET: i32 = 108;
-/// "Create rescue ISO..." on Windows, "Command prompt" in WinPE.
+/// "Create rescue ISO file..." on Windows, "Command prompt" in WinPE.
 const ID_TOOL: i32 = 109;
 const ID_APPLY: i32 = 110;
 const ID_IMPORT: i32 = 111;
@@ -77,41 +76,128 @@ pub enum Page {
     Backup,
     Restore,
     Images,
+    Clone,
     Repair,
+    Install,
     Media,
     Tools,
     Activity,
 }
 
-const PAGES: [(Page, &str); 7] = [
-    (Page::Backup, "Back up"),
-    (Page::Restore, "Restore"),
-    (Page::Images, "Images"),
-    (Page::Repair, "Repair"),
-    (Page::Media, "Rescue media"),
-    (Page::Tools, "Tools"),
-    (Page::Activity, "Activity"),
+/// Sidebar, top to bottom (same order as `Page`).
+const PAGES: [(Page, &str); 9] = [
+    (Page::Backup, "Back up a disk"),
+    (Page::Restore, "Restore a backup"),
+    (Page::Images, "Backup files"),
+    (Page::Clone, "Clone a disk"),
+    (Page::Repair, "Fix Windows startup"),
+    (Page::Install, "Install Windows"),
+    (Page::Media, "Rescue USB stick"),
+    (Page::Tools, "Other tools"),
+    (Page::Activity, ACTIVITY),
 ];
+const ACTIVITY: &str = "Progress and log";
+
+/// Sidebar headings, and the page each one stands above.
+const GROUPS: [(Page, &str); 3] = [(Page::Backup, "BACKUPS"), (Page::Clone, "DISKS"), (Page::Media, "TOOLS")];
 
 /// Title and one or two explaining lines.
 fn page_text(p: Page, pe: bool) -> (&'static str, &'static str) {
     match p {
-        Page::Backup => ("Back up a disk", "Choose a disk. It is saved into one compressed image file (only the space in use), and the image is checked afterwards. The disk is only read."),
-        Page::Restore if pe => ("Restore an image", "Choose an image and the disk to put it on. Everything on that disk is overwritten; you see a full summary before anything is written."),
+        Page::Backup => ("Back up a disk", "Saves everything on a disk into one compressed file. The disk is only read, and the file is checked for damage afterwards."),
+        Page::Restore if pe => ("Restore a backup", "Puts a disk back as it was when the backup was made. Everything now on the chosen disk is erased."),
         Page::Restore => (
-            "Restore an image",
-            "On a running Windows only virtual disks can be restored onto. To restore a real disk, start the PC from a rescue USB (see Rescue media).",
+            "Restore a backup",
+            "While Windows is running, you can only restore onto a virtual disk. To restore onto a real disk, start the PC from the rescue USB stick.",
         ),
-        Page::Images => ("Images", "Backup images found on this PC's drives and connected network folders, newest first."),
-        Page::Repair if pe => ("Repair a disk that does not start", "Choose the disk with the Windows to repair. You see what will change before anything is written."),
+        Page::Images => ("Backup files", "The backups found on this PC's drives and connected network folders, newest first. Choose one, then what to do with it."),
+        Page::Clone if pe => ("Clone a disk", "Copies everything from one disk straight onto another, without a backup file. The disk you copy onto is erased."),
+        Page::Clone => (
+            "Clone a disk",
+            "Copies everything from one disk straight onto another, which is erased. While Windows is running, you can only copy onto a virtual disk; for a real one, start the PC from the rescue USB stick.",
+        ),
+        Page::Repair if pe => ("Fix Windows startup", "For a Windows that does not start any more. You see what will change before anything is written."),
         Page::Repair => (
-            "Repair a disk that does not start",
-            "On a running Windows only virtual disks can be repaired. To repair a real disk, start the PC from a rescue USB (see Rescue media).",
+            "Fix Windows startup",
+            "For a Windows that does not start any more. While Windows is running, only virtual disks can be fixed; for a real disk, start the PC from the rescue USB stick.",
         ),
-        Page::Media => ("Rescue media", "A USB stick that starts the PC without its Windows, to restore or repair its disks. Make one before you need it."),
-        Page::Tools => ("Tools", "Network folders and virtual disks."),
-        Page::Activity => ("Activity", ""),
+        Page::Install if pe => ("Install Windows", "Puts a fresh Windows from a .wim or .esd file onto a disk and makes it start. Everything now on that disk is erased."),
+        Page::Install => (
+            "Install Windows",
+            "Puts a fresh Windows from a .wim or .esd file onto a disk, which is erased. While Windows is running, only a virtual disk can be used; for a real one, start the PC from the rescue USB stick.",
+        ),
+        Page::Media => ("Rescue USB stick", "Starts the PC when its own Windows does not, to restore or fix its disks. Make one before you need it."),
+        Page::Tools if pe => ("Other tools", "Network folders, the command prompt and virtual disks."),
+        Page::Tools => ("Other tools", "Network folders and virtual disks."),
+        Page::Activity => (ACTIVITY, ""),
     }
+}
+
+/// Heading above the disk list.
+fn disk_step(p: Page) -> &'static str {
+    match p {
+        Page::Backup => "1.  Choose the disk to back up",
+        Page::Restore => "2.  Choose the disk to restore onto (it will be erased)",
+        Page::Clone => "Choose the disk to copy from",
+        Page::Repair => "Choose the disk with the Windows to fix",
+        Page::Install => "Choose the disk to install onto (it will be erased)",
+        _ => "",
+    }
+}
+
+/// Pages that only read the chosen disk: every disk can be used there.
+fn only_reads(p: Page) -> bool {
+    matches!(p, Page::Backup | Page::Clone)
+}
+
+/// Which set of pages to show. The demo build can show the rescue environment's.
+fn rescue_view() -> bool {
+    #[cfg(feature = "demo")]
+    if std::env::var_os("IR_PE").is_some() {
+        return true;
+    }
+    wincore::pe::is_winpe()
+}
+
+/// The line beside a page's main button: what happens next, or why the button is grey.
+fn hint(a: &App, page: Page, rows: &[DiskRow], sel: Option<&DiskRow>) -> String {
+    if a.job.is_some() {
+        return format!("Another task is running (see \"{ACTIVITY}\").");
+    }
+    if page == Page::Images {
+        let e = lv_selected(a.c.images).and_then(|i| a.images.get(i));
+        return match e {
+            None => String::new(),
+            Some(e) if !e.problem.is_empty() => "This file cannot be read, so nothing can be done with it.".into(),
+            Some(e) if e.mrimg => "Macrium Reflect backup. To view the files inside, convert it to .cimg first.".into(),
+            Some(_) => String::new(),
+        };
+    }
+    if page == Page::Restore && a.image.is_none() {
+        return "First choose a backup (step 1).".into();
+    }
+    let Some(r) = sel else { return "First choose a disk in the list.".into() };
+    let n = r.info.number;
+    if page == Page::Repair && !r.restorable && rescue_view() {
+        return format!("Disk {n} cannot be changed (its card says why). Only \"Copy drivers to rescue USB\" works with it.");
+    }
+    if !only_reads(page) && !r.restorable {
+        return format!("Disk {n} cannot be used here. The last line on its card says why.");
+    }
+    match page {
+        Page::Backup => "Next: choose where to save the file. Nothing starts before you confirm.".into(),
+        Page::Clone if clone_target(rows, n) => "Next: choose the disk to copy onto. Nothing is written before you confirm.".into(),
+        Page::Clone if rescue_view() => "There is no other disk to copy onto. Connect one, then click \"Reload disks\".".into(),
+        Page::Clone => "There is no virtual disk to copy onto. Create one under \"Other tools\", or start the PC from the rescue USB stick.".into(),
+        Page::Install => "Next: choose the Windows file (.wim or .esd). Nothing is written before you confirm.".into(),
+        Page::Restore => "Next: a summary of what will be erased. Nothing is written before you confirm.".into(),
+        _ => String::new(),
+    }
+}
+
+/// Is there a disk that disk `n` could be cloned onto?
+fn clone_target(rows: &[DiskRow], n: u32) -> bool {
+    rows.iter().any(|r| r.restorable && r.info.number != n)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -159,12 +245,15 @@ pub fn disks() -> Rc<Vec<DiskRow>> {
 struct Ctl {
     brand: HWND,
     place: HWND,
+    groups: Vec<HWND>,
     nav: Vec<HWND>,
     title: HWND,
     subtitle: HWND,
     list: HWND,
     refresh: HWND,
+    hint: HWND,
     // Back up
+    options_label: HWND,
     format_label: HWND,
     format: HWND,
     preset_label: HWND,
@@ -255,7 +344,7 @@ fn update_text(h: HWND, s: &str) {
 }
 
 fn nav_note(a: &App, note: &str) {
-    update_text(a.c.nav[Page::Activity as usize], &if note.is_empty() { "Activity".to_string() } else { format!("Activity\t{note}") });
+    update_text(a.c.nav[Page::Activity as usize], &if note.is_empty() { ACTIVITY.to_string() } else { format!("{ACTIVITY}\t{note}") });
 }
 
 // ---------------------------------------------------------------- job bridge
@@ -330,17 +419,17 @@ fn start_job(kind: JobKind, what: &str, f: JobFn) {
 fn progress_text(stage: Stage, done: u64, total: u64, el: f64) -> (String, Option<f64>) {
     let pct = done as f64 * 100.0 / total.max(1) as f64;
     match stage {
-        Stage::Plan => ("Planning: taking a snapshot and reading which parts of the disk are in use...".into(), None),
-        Stage::Grow => ("Extending the partition...".into(), None),
-        Stage::Apply => (format!("Applying the Windows image: {:.1}%\nElapsed {}", done as f64 / 10.0, fmt_dur(el)), Some(done as f64 / 10.0)),
-        Stage::Rescue => (format!("Building the rescue media: step {} of {}...", (done + 1).min(total), total), Some(pct)),
+        Stage::Plan => ("Preparing: finding out which parts of the disk are in use...".into(), None),
+        Stage::Grow => ("Making the partition larger...".into(), None),
+        Stage::Apply => (format!("Installing Windows: {:.1}%\nElapsed {}", done as f64 / 10.0, fmt_dur(el)), Some(done as f64 / 10.0)),
+        Stage::Rescue => (format!("Building the rescue system: step {} of {}...", (done + 1).min(total), total), Some(pct)),
         _ => {
             let rate = done as f64 / el.max(0.001);
             let eta = if done > 0 && total > done { fmt_dur((total - done) as f64 / rate) } else { "calculating...".into() };
             let what = match stage {
                 Stage::Backup => "Backing up",
-                Stage::Verify => "Verifying",
-                Stage::Usb => "Writing the rescue USB",
+                Stage::Verify => "Checking",
+                Stage::Usb => "Writing the rescue USB stick",
                 _ => "Restoring",
             };
             (
@@ -432,24 +521,24 @@ fn on_done(kind: JobKind, r: Result<String, String>) {
             "Disk {n} has areas that cannot be read, so it may be failing. The backup can be made again without them: \
              everything that can be read is saved, the unreadable places are stored as zeros and listed in the result."
         );
-        if ask(hwnd, &Ask { title: "Go on without the unreadable sectors?", body: &body, warnings: &[], yes: "Back up again", no: "Not now", danger: false }) {
+        if ask(hwnd, &Ask { title: "Back up without the unreadable parts?", body: &body, warnings: &[], yes: "Back up again", no: "Not now", danger: false }) {
             start_backup(n, out, preset, mr, true);
         }
         return;
     }
     if let (true, Some(n), JobKind::Restore | JobKind::Clone) = (ok, offer, kind) {
         let body = format!(
-            "The disk was written, but the Windows on disk {n} may not start on this PC (the warnings are on the Activity page).\n\n\
-             \"New hardware\" makes it start on this PC's storage controllers and adds the drivers from the rescue stick's drivers folder, \
+            "The disk was written, but the Windows on disk {n} may not start on this PC (the warnings are on the \"{ACTIVITY}\" page).\n\n\
+             \"Add drivers for this PC\" makes it start on this PC's storage controllers and adds the drivers from the rescue stick's drivers folder, \
              including those saved from the disk before it was overwritten. You see what will change before anything is written."
         );
-        if ask(hwnd, &Ask { title: "Prepare this Windows for the PC?", body: &body, warnings: &[], yes: "Open New hardware", no: "Not now", danger: false }) {
+        if ask(hwnd, &Ask { title: "Add drivers for this PC?", body: &body, warnings: &[], yes: "Add drivers...", no: "Not now", danger: false }) {
             open_hw(hwnd, n);
         }
     }
 }
 
-/// Restore / clone ended with boot warnings for disk n: offer "New hardware" (set on the worker thread).
+/// Restore / clone ended with boot warnings for disk n: offer "Add drivers for this PC" (set on the worker thread).
 static HW_OFFER: Mutex<Option<u32>> = Mutex::new(None);
 
 /// A backup stopped at an unreadable sector: offer to repeat it without those sectors.
@@ -462,14 +551,14 @@ pub static BAD_OFFER: Mutex<Option<(u32, PathBuf, wincore::jobs::Preset, u8)>> =
 /// in the rescue environment (WinPE); on a running Windows only virtual disks.
 fn disk_status(d: &DiskInfo, protected: &std::collections::BTreeMap<u32, Vec<String>>) -> (String, bool) {
     if let Some(why) = protected.get(&d.number) {
-        return (format!("Protected: holds the {}", why.join(", ")), false);
+        return (format!("Cannot be changed now: it holds the {}", why.join(", ")), false);
     }
     if d.bus_type == wincore::target::BUS_FILE_BACKED_VIRTUAL {
-        ("Virtual disk (VHD/VHDX): can be a restore target".into(), true)
+        ("Virtual disk: can be overwritten".into(), true)
     } else if wincore::pe::is_winpe() {
-        ("Can be a restore target (everything on it would be overwritten)".into(), true)
+        ("Can be chosen; everything on it would be erased".into(), true)
     } else {
-        ("Physical disk: backup only here (restore it from the rescue USB)".into(), false)
+        ("Real disk: can only be changed after starting the PC from the rescue USB stick".into(), false)
     }
 }
 
@@ -517,7 +606,7 @@ fn card_note(r: &DiskRow, page: Page) -> String {
         let win: Vec<&str> = r.parts.iter().map(|p| p.windows.as_str()).filter(|w| !w.is_empty()).collect();
         return if win.is_empty() { "No Windows found on this disk".into() } else { win.join("; ") };
     }
-    if page != Page::Backup {
+    if !only_reads(page) {
         return r.status.clone();
     }
     let win: Vec<&str> = r.parts.iter().map(|p| p.windows.as_str()).filter(|w| !w.is_empty()).collect();
@@ -590,7 +679,7 @@ fn draw_disk(d: &DRAWITEMSTRUCT) {
             note: &card_note(r, page),
             parts: &r.parts,
             size: r.info.size,
-            locked: page != Page::Backup && !r.restorable,
+            locked: !only_reads(page) && !r.restorable,
         },
     );
 }
@@ -604,7 +693,7 @@ fn load_images(force: bool) {
             return None;
         }
         a.images_loading = true;
-        set_text(a.c.images_note, "Searching the drives for images...");
+        set_text(a.c.images_note, "Searching the drives for backups...");
         Some(a.hwnd as isize)
     })
     .flatten();
@@ -639,14 +728,17 @@ fn fill_images(a: &App, select: usize) {
         lv_add(a.c.images, &dialogs::image_cells(e));
     }
     lv_select(a.c.images, select);
+    if PAGE.get() == Page::Images {
+        update_text(a.c.subtitle, subtitle(a, Page::Images));
+    }
     set_text(
         a.c.images_note,
         &if a.images.is_empty() {
-            "No images found (searched 3 folder levels deep). Plug in the drive with your images and search again, connect a network folder, or add a file.".to_string()
+            "No backups found.".to_string()
         } else {
             match a.images.len() {
-                1 => "1 image found".to_string(),
-                n => format!("{n} images found"),
+                1 => "1 backup found".to_string(),
+                n => format!("{n} backups found"),
             }
         },
     );
@@ -656,12 +748,20 @@ fn selected_image() -> Option<ImageEntry> {
     with_app(|a| lv_selected(a.c.images).and_then(|i| a.images.get(i).cloned())).flatten()
 }
 
+/// The explaining lines of a page.
+fn subtitle(a: &App, p: Page) -> &'static str {
+    if p == Page::Images && a.images_loaded && a.images.is_empty() {
+        return "No backups were found (drives are searched 3 folder levels deep). Plug in the drive with your backups and search again, connect a network folder, or add a file.";
+    }
+    page_text(p, rescue_view()).1
+}
+
 const ANY_IMAGE: &[(&str, &str)] =
-    &[("Disk images (*.cimg; *.mrimg)", "*.cimg;*.mrimg"), ("Image Rescue images (*.cimg)", "*.cimg"), ("Macrium Reflect images (*.mrimg)", "*.mrimg"), ("All files", "*.*")];
+    &[("Backups (*.cimg; *.mrimg)", "*.cimg;*.mrimg"), ("Image Rescue backups (*.cimg)", "*.cimg"), ("Macrium Reflect backups (*.mrimg)", "*.mrimg"), ("All files", "*.*")];
 
 /// "Add a file...": puts an image from anywhere into the list and selects it.
 fn add_image_file(hwnd: HWND) {
-    let Some(p) = file_dialog(hwnd, false, "Choose an image", ANY_IMAGE, "cimg", "") else { return };
+    let Some(p) = file_dialog(hwnd, false, "Choose a backup file", ANY_IMAGE, "cimg", "") else { return };
     let e = wincore::images::describe(&p);
     if !e.problem.is_empty() {
         error(hwnd, &format!("{} cannot be read:\n{}", p.display(), e.problem));
@@ -678,7 +778,7 @@ fn add_image_file(hwnd: HWND) {
 /// Image for the Restore page.
 fn set_image(e: ImageEntry) {
     with_app(|a| {
-        let mut facts = vec![format!("Taken {}", wincore::images::fmt_time(e.taken_unix)), e.source.clone(), e.windows.clone(), fmt_bytes(e.file_bytes)];
+        let mut facts = vec![format!("Made on {}", wincore::images::fmt_time(e.taken_unix)), e.source.clone(), e.windows.clone(), fmt_bytes(e.file_bytes)];
         facts.retain(|f| !f.is_empty());
         set_text(a.c.image, &format!("{}\n{}", e.path.display(), facts.join("   |   ")));
         set_role(a.c.image, Role::Plain);
@@ -688,7 +788,7 @@ fn set_image(e: ImageEntry) {
 }
 
 fn choose_image(hwnd: HWND) -> Option<PathBuf> {
-    let p = dialogs::pick_image(hwnd, "Choose the image to restore", true)?;
+    let p = dialogs::pick_image(hwnd, "Choose the backup to restore", true)?;
     set_image(wincore::images::describe(&p));
     Some(p)
 }
@@ -701,9 +801,9 @@ fn set_page(p: Page) {
         for (i, h) in a.c.nav.iter().enumerate() {
             set_role(*h, if PAGES[i].0 == p { Role::NavSelected } else { Role::Nav });
         }
-        let (t, s) = page_text(p, wincore::pe::is_winpe());
-        set_text(a.c.title, t);
-        set_text(a.c.subtitle, s);
+        set_text(a.c.title, page_text(p, rescue_view()).0);
+        set_text(a.c.subtitle, subtitle(a, p));
+        set_text(a.c.disk_label, disk_step(p));
         if p == Page::Activity && a.job.is_none() {
             nav_note(a, "");
         }
@@ -730,14 +830,21 @@ fn update_buttons() {
         };
         update_text(c.backup, &n(sel, "Back up disk #...", "Back up disk..."));
         update_text(c.clone, &n(sel, "Clone disk #...", "Clone disk..."));
-        update_text(c.restore, &n(target, "Restore image to disk #...", "Restore image to disk..."));
+        update_text(c.restore, &n(target, "Restore onto disk #...", "Restore onto disk..."));
+        update_text(c.apply, &n(target, "Install Windows on disk #...", "Install Windows..."));
+        let t = hint(a, PAGE.get(), &rows, sel);
+        if get_text(c.hint) != t {
+            set_text(c.hint, &t);
+            layout(a); // its height may have changed
+        }
         enable(c.refresh, !busy);
         enable(c.backup, !busy && sel.is_some());
-        enable(c.clone, !busy && sel.is_some());
+        enable(c.clone, !busy && sel.is_some_and(|r| clone_target(&rows, r.info.number)));
         enable(c.format, !busy);
         enable(c.preset, !busy);
         enable(c.choose, !busy);
-        for h in [c.restore, c.apply, c.repair, c.hw] {
+        enable(c.restore, !busy && target.is_some() && a.image.is_some());
+        for h in [c.apply, c.repair, c.hw] {
             enable(h, !busy && target.is_some());
         }
         let img = lv_selected(c.images).and_then(|i| a.images.get(i)).filter(|e| e.problem.is_empty());
@@ -767,10 +874,10 @@ fn update_preset_note() {
             match (mr, p) {
                 (true, 0) => "Opens in Macrium Reflect 8. Saved with Macrium's Medium compression.",
                 (true, _) => "Opens in Macrium Reflect 8. Saved with Macrium's High compression.",
-                (false, 0) => "Fast: quickest backup, larger file.",
-                (false, 1) => "Balanced: smaller file, somewhat slower.",
-                (false, 2) => "Maximum: small file, slower. Recommended.",
-                (false, _) => "Ultra: smallest file, much slower.",
+                (false, 0) => "Quickest, but the largest file.",
+                (false, 1) => "Smaller file, somewhat slower.",
+                (false, 2) => "Small file, slower.",
+                (false, _) => "Smallest file, much slower.",
             },
         );
     });
@@ -778,7 +885,7 @@ fn update_preset_note() {
 
 // ---------------------------------------------------------------- window
 
-const SIDEBAR: f32 = 184.0;
+const SIDEBAR: f32 = 200.0;
 
 /// Places the controls of the current page and hides the others.
 fn layout(a: &App) {
@@ -794,8 +901,17 @@ fn layout(a: &App) {
     let mut put = |h: HWND, x: i32, y: i32, w: i32, hh: i32| shown.push((h, x, y, w, hh));
 
     put(c.brand, px(20.0), px(18.0), side - px(24.0), px(30.0));
+    let mut y = px(56.0);
     for (i, n) in c.nav.iter().enumerate() {
-        put(*n, 0, px(66.0) + i as i32 * px(38.0), side, px(38.0));
+        if let Some(g) = GROUPS.iter().position(|g| g.0 == PAGES[i].0) {
+            put(c.groups[g], px(20.0), y + px(9.0), side - px(24.0), px(17.0));
+            y += px(28.0);
+        }
+        if PAGES[i].0 == Page::Activity {
+            y += px(12.0);
+        }
+        put(*n, 0, y, side, px(33.0));
+        y += px(33.0);
     }
     put(c.place, px(20.0), h - px(54.0), side - px(28.0), px(40.0));
 
@@ -812,66 +928,88 @@ fn layout(a: &App) {
     }
     let top = px(94.0);
     let foot = h - px(20.0) - bh;
+    // Heading of the disk list with "Reload disks" at its right end, then the list down to `end`.
+    let disk_list = |put: &mut dyn FnMut(HWND, i32, i32, i32, i32), y: i32, end: i32| {
+        let rw = width(c.refresh);
+        put(c.disk_label, x, y + px(5.0), cw - rw - gap, px(20.0));
+        put(c.refresh, x + cw - rw, y, rw, px(28.0));
+        put(c.list, x, y + px(36.0), cw, end - y - px(36.0));
+    };
+    // An explanation, centered on the button to its left (at `y`, `bh` high).
+    let beside = |put: &mut dyn FnMut(HWND, i32, i32, i32, i32), n: HWND, nx: i32, y: i32, bh: i32| {
+        let nw = (x + cw - nx).min(px(560.0));
+        let nh = theme::text_size(n, &get_text(n), f.body, nw).1.max(px(16.0));
+        put(n, nx, y + (bh - nh) / 2, nw, nh);
+    };
+    // Main button and the line beside it.
+    let main_button = |put: &mut dyn FnMut(HWND, i32, i32, i32, i32), b: HWND, bw: i32| {
+        put(b, x, foot, bw, bh);
+        beside(put, c.hint, x + bw + px(16.0), foot, bh);
+    };
     match page {
         Page::Backup => {
-            let opt = foot - px(72.0);
-            put(c.list, x, top, cw, opt - px(12.0) - top);
-            put(c.format_label, x, opt + px(4.0), px(56.0), px(20.0));
-            put(c.format, x + px(56.0), opt, px(220.0), px(200.0));
-            put(c.preset_label, x + px(296.0), opt + px(4.0), px(84.0), px(20.0));
-            put(c.preset, x + px(380.0), opt, px(120.0), px(200.0));
-            put(c.preset_note, x, opt + px(34.0), cw, px(20.0));
-            // Room for a two-digit disk number, so the buttons do not move with the selection.
-            let (bw, kw) = (px(170.0), px(140.0));
-            put(c.backup, x, foot, bw, bh);
-            put(c.clone, x + bw + gap, foot, kw, bh);
-            put(c.refresh, x + cw - width(c.refresh), foot, width(c.refresh), bh);
+            let opt = foot - px(104.0);
+            disk_list(&mut put, top, opt - px(10.0));
+            let nw = width(c.net);
+            put(c.options_label, x, opt + px(5.0), cw - nw - gap, px(20.0));
+            put(c.net, x + cw - nw, opt, nw, px(28.0));
+            let y = opt + px(36.0);
+            put(c.format_label, x, y + px(4.0), px(60.0), px(20.0));
+            put(c.format, x + px(60.0), y, px(200.0), px(200.0));
+            put(c.preset_label, x + px(274.0), y + px(4.0), px(82.0), px(20.0));
+            put(c.preset, x + px(356.0), y, px(170.0), px(200.0));
+            put(c.preset_note, x, y + px(32.0), cw, px(20.0));
+            // Fixed widths: room for a two-digit disk number, so nothing moves with the selection.
+            main_button(&mut put, c.backup, px(150.0));
         }
         Page::Restore => {
-            put(c.image_label, x, top, cw, px(20.0));
+            put(c.image_label, x, top + px(5.0), cw, px(20.0));
             let kw = width(c.choose);
-            put(c.image, x, top + px(24.0), cw - kw - px(16.0), px(48.0));
-            put(c.choose, x + cw - kw, top + px(24.0), kw, bh);
-            let y = top + px(82.0);
-            put(c.disk_label, x, y, cw, px(20.0));
-            put(c.list, x, y + px(24.0), cw, foot - px(14.0) - y - px(24.0));
-            let (bw, kw) = (px(210.0), width(c.apply));
-            put(c.restore, x, foot, bw, bh);
-            put(c.apply, x + bw + gap, foot, kw, bh);
-            put(c.refresh, x + cw - width(c.refresh), foot, width(c.refresh), bh);
+            put(c.image, x, top + px(30.0), cw - kw - px(16.0), px(48.0));
+            put(c.choose, x + cw - kw, top + px(30.0), kw, bh);
+            disk_list(&mut put, top + px(86.0), foot - px(14.0));
+            main_button(&mut put, c.restore, px(180.0));
+        }
+        Page::Clone => {
+            disk_list(&mut put, top, foot - px(14.0));
+            main_button(&mut put, c.clone, px(150.0));
+        }
+        Page::Install => {
+            disk_list(&mut put, top, foot - px(14.0));
+            main_button(&mut put, c.apply, px(210.0));
         }
         Page::Images => {
-            let row2 = foot;
-            put(c.images_note, x, px(76.0), cw, px(20.0));
-            put(c.images, x, top + px(8.0), cw, row2 - px(14.0) - top - px(8.0));
+            // On top: how to find more files. Below the list: what to do with the chosen one.
+            let mut bx = x + cw;
+            for b in [c.net, c.add_file, c.rescan] {
+                bx -= width(b);
+                put(b, bx, top, width(b), px(28.0));
+                bx -= gap;
+            }
+            put(c.images_note, x, top + px(5.0), bx - x, px(20.0));
+            put(c.images, x, top + px(36.0), cw, foot - px(34.0) - top - px(36.0));
+            put(c.hint, x, foot - px(26.0), cw, px(20.0));
             let mut bx = x;
             for b in [c.img_restore, c.browse, c.verify, c.import] {
-                put(b, bx, row2, width(b), bh);
+                put(b, bx, foot, width(b), bh);
                 bx += width(b) + gap;
-            }
-            let mut bx = x + cw;
-            for b in [c.rescan, c.add_file] {
-                bx -= width(b);
-                put(b, bx, row2, width(b), bh);
-                bx -= gap;
             }
         }
         Page::Repair => {
-            let pe = wincore::pe::is_winpe();
+            let pe = rescue_view();
             let rows: Vec<(HWND, HWND)> =
                 if pe { vec![(c.repair, c.repair_note), (c.hw, c.hw_note), (c.savedrv, c.savedrv_note)] } else { vec![(c.repair, c.repair_note), (c.hw, c.hw_note)] };
             let first = h - px(8.0) - rows.len() as i32 * px(44.0);
-            let rw = width(c.refresh);
-            put(c.refresh, x + cw - rw, first, rw, bh);
-            put(c.list, x, top, cw, first - px(14.0) - top);
+            disk_list(&mut put, top, first - px(36.0));
+            put(c.hint, x, first - px(28.0), cw, px(20.0));
             for (i, (b, n)) in rows.into_iter().enumerate() {
                 let y = first + i as i32 * px(44.0);
-                put(b, x, y, px(170.0), bh);
-                put(n, x + px(186.0), y, cw - px(202.0) - rw, px(34.0));
+                put(b, x, y, px(190.0), bh);
+                beside(&mut put, n, x + px(206.0), y, bh);
             }
         }
         Page::Media | Page::Tools => {
-            let pe = wincore::pe::is_winpe();
+            let pe = rescue_view();
             let rows: Vec<(HWND, HWND)> = match (page, pe) {
                 (Page::Media, false) => vec![(c.usb, c.usb_note), (c.savedrv, c.savedrv_note), (c.tool, c.tool_note)],
                 (Page::Media, true) => vec![(c.usb, c.usb_note)],
@@ -879,9 +1017,9 @@ fn layout(a: &App) {
                 (_, true) => vec![(c.net, c.net_note), (c.tool, c.tool_note), (c.newvhd, c.newvhd_note), (c.detach, c.detach_note)],
             };
             for (i, (b, n)) in rows.into_iter().enumerate() {
-                let y = top + i as i32 * px(76.0);
-                put(b, x, y, px(190.0), px(36.0));
-                put(n, x + px(210.0), y, (cw - px(210.0)).min(px(560.0)), px(64.0));
+                let y = top + i as i32 * px(60.0);
+                put(b, x, y, px(220.0), px(36.0));
+                beside(&mut put, n, x + px(240.0), y, px(36.0));
             }
         }
         Page::Activity => {
@@ -922,8 +1060,9 @@ fn layout(a: &App) {
 impl Ctl {
     fn all(&self) -> Vec<HWND> {
         let mut v = self.nav.clone();
+        v.extend(&self.groups);
         v.extend([
-            self.brand, self.place, self.title, self.subtitle, self.list, self.refresh, self.format_label, self.format, self.preset_label, self.preset,
+            self.brand, self.place, self.title, self.subtitle, self.list, self.refresh, self.hint, self.options_label, self.format_label, self.format, self.preset_label, self.preset,
             self.preset_note, self.backup, self.clone, self.image_label, self.image, self.choose, self.disk_label, self.restore, self.apply, self.images_note,
             self.images, self.img_restore, self.browse, self.verify, self.import, self.add_file, self.rescan, self.repair, self.repair_note, self.hw, self.hw_note,
             self.usb, self.usb_note, self.tool, self.tool_note, self.savedrv, self.savedrv_note, self.net, self.net_note, self.newvhd, self.newvhd_note,
@@ -935,7 +1074,7 @@ impl Ctl {
     fn set_fonts(&self, hwnd: HWND, scale: f32) {
         let f = theme::fonts(scale);
         set_font_all(hwnd, f.body);
-        for h in [self.brand, self.headline, self.image_label, self.disk_label, self.log_label] {
+        for h in [self.brand, self.headline, self.image_label, self.disk_label, self.options_label, self.log_label] {
             send(h, WM_SETFONT, f.bold as usize, 1);
         }
         send(self.title, WM_SETFONT, f.title as usize, 1);
@@ -946,18 +1085,20 @@ impl Ctl {
 
 fn create_controls(hwnd: HWND) {
     let scale = dpi_scale(hwnd);
-    let pe = wincore::pe::is_winpe();
+    let pe = rescue_view();
     // Created in tab order: sidebar, then each page from top to bottom.
     let c = Ctl {
         brand: label(hwnd, APP_TITLE),
+        groups: GROUPS.iter().map(|g| label(hwnd, g.1)).collect(),
         nav: PAGES.iter().enumerate().map(|(i, p)| button(hwnd, p.1, ID_NAV + i as i32)).collect(),
-        place: label(hwnd, if pe { "Rescue environment\nClosing restarts the PC" } else { "Running in Windows" }),
+        place: label(hwnd, if pe { "Started from rescue USB\nClosing restarts the PC" } else { "Running in Windows" }),
         title: label(hwnd, ""),
         subtitle: label(hwnd, ""),
-        image_label: label(hwnd, "1.  Image"),
-        image: label(hwnd, "No image chosen yet."),
-        choose: button(hwnd, "Choose image...", ID_CHOOSE),
-        disk_label: label(hwnd, "2.  Disk to overwrite"),
+        image_label: label(hwnd, "1.  Choose the backup to restore"),
+        image: label(hwnd, "No backup chosen yet."),
+        choose: button(hwnd, "Choose backup...", ID_CHOOSE),
+        disk_label: label(hwnd, ""),
+        refresh: button(hwnd, "Reload disks", ID_REFRESH),
         list: child(
             hwnd,
             "LISTBOX",
@@ -966,47 +1107,48 @@ fn create_controls(hwnd: HWND) {
             0,
             ID_LIST,
         ),
-        format_label: label(hwnd, "Format:"),
+        options_label: label(hwnd, "2.  Choose how to save it"),
+        format_label: label(hwnd, "File type:"),
         format: combo(hwnd, ID_FORMAT),
         preset_label: label(hwnd, "Compression:"),
         preset: combo(hwnd, ID_PRESET),
         preset_note: label(hwnd, ""),
         backup: button(hwnd, "Back up disk...", ID_BACKUP),
+        hint: label(hwnd, ""),
         clone: button(hwnd, "Clone disk...", ID_CLONE),
-        restore: button(hwnd, "Restore image to disk...", ID_RESTORE),
-        apply: button(hwnd, "Apply Windows image...", ID_APPLY),
+        restore: button(hwnd, "Restore onto disk...", ID_RESTORE),
+        apply: button(hwnd, "Install Windows...", ID_APPLY),
         images_note: label(hwnd, ""),
         images: lv_create(hwnd, ID_IMAGES),
         img_restore: button(hwnd, "Restore...", ID_IMG_RESTORE),
-        browse: button(hwnd, "Browse files...", ID_BROWSE),
-        verify: button(hwnd, "Verify", ID_VERIFY),
+        browse: button(hwnd, "View files inside...", ID_BROWSE),
+        verify: button(hwnd, "Check for damage", ID_VERIFY),
         import: button(hwnd, "Convert to .cimg...", ID_IMPORT),
         add_file: button(hwnd, "Add a file...", ID_ADDFILE),
         rescan: button(hwnd, "Search again", ID_RESCAN),
-        refresh: button(hwnd, "Refresh", ID_REFRESH),
-        repair: button(hwnd, "Repair boot...", ID_REPAIR),
-        repair_note: label(hwnd, "Rebuilds the boot files, for a Windows that no longer starts after a restore, clone or disk change."),
-        hw: button(hwnd, "New hardware...", ID_HW),
-        hw_note: label(hwnd, "Makes a Windows that came from another PC start on this one: storage controllers and drivers."),
-        usb: button(hwnd, "Create rescue USB...", ID_USB),
-        usb_note: label(hwnd, "Writes a USB stick that starts this PC or another one. The rest of the stick can hold your images. An existing rescue stick can be updated and keeps its images."),
-        savedrv: button(hwnd, "Save drivers to stick", ID_SAVEDRV),
+        repair: button(hwnd, "Rebuild boot files...", ID_REPAIR),
+        repair_note: label(hwnd, "Try this first: when Windows no longer starts after a restore, a clone or a disk change."),
+        hw: button(hwnd, "Add drivers for this PC...", ID_HW),
+        hw_note: label(hwnd, "When the Windows came from another PC: lets it start with this PC's storage controller and other hardware."),
+        usb: button(hwnd, "Create or update rescue USB...", ID_USB),
+        usb_note: label(hwnd, "Makes a USB stick that starts this PC or another one. There is room for your backups on it, too. Updating an existing rescue stick keeps the backups on it."),
+        savedrv: button(hwnd, "Copy drivers to rescue USB...", ID_SAVEDRV),
         savedrv_note: label(
             hwnd,
             if pe {
-                "Copies the storage and network drivers of the chosen disk's Windows to the rescue stick."
+                "Copies the storage and network drivers of the chosen disk's Windows to the rescue stick, for \"Add drivers for this PC\"."
             } else {
-                "Copies this PC's storage and network drivers to the rescue stick, so the rescue environment sees its disks and network."
+                "Copies this PC's storage and network drivers to the rescue stick, so its disks and network work after starting from the stick."
             },
         ),
-        net: button(hwnd, "Network folder...", ID_NET),
-        net_note: label(hwnd, "Connects a shared folder on another computer or a NAS, to save images there or restore from it."),
-        tool: button(hwnd, if pe { "Command prompt" } else { "Create rescue ISO..." }, ID_TOOL),
-        tool_note: label(hwnd, if pe { "Opens a command window (diskpart, notepad and other tools)." } else { "The same rescue environment as a file, for a virtual machine or to write to a stick later." }),
-        newvhd: button(hwnd, "New test virtual disk...", ID_NEWVHD),
-        newvhd_note: label(hwnd, "Creates an empty virtual disk (.vhdx) and attaches it, to try a restore without touching a real disk."),
-        detach: button(hwnd, "Detach test virtual disk...", ID_DETACH),
-        detach_note: label(hwnd, "Detaches a virtual disk, also one opened with \"Browse files\". The file can then be deleted or used in Hyper-V."),
+        net: button(hwnd, "Connect network folder...", ID_NET),
+        net_note: label(hwnd, "Connects a shared folder on another computer or a NAS, to save backups there or restore from it."),
+        tool: button(hwnd, if pe { "Command prompt" } else { "Create rescue ISO file..." }, ID_TOOL),
+        tool_note: label(hwnd, if pe { "Opens a command window (diskpart, notepad and other tools)." } else { "The same rescue system as a file, for a virtual machine or to write to a stick later." }),
+        newvhd: button(hwnd, "Create a virtual disk...", ID_NEWVHD),
+        newvhd_note: label(hwnd, "Makes an empty disk inside a file (.vhdx). Use it to try a restore or a clone without touching a real disk."),
+        detach: button(hwnd, "Detach a virtual disk...", ID_DETACH),
+        detach_note: label(hwnd, "Closes a virtual disk, also one opened with \"View files inside\". Its file can then be deleted or used in Hyper-V."),
         headline: label(hwnd, "No task is running."),
         bar: progress_bar(hwnd),
         cancel: button(hwnd, "Stop...", ID_CANCEL),
@@ -1018,14 +1160,17 @@ fn create_controls(hwnd: HWND) {
     let px = |v: f32| (v * scale) as i32;
     lv_columns(c.images, &dialogs::IMAGE_COLUMNS.map(|(n, w)| (n, px(w))));
     combo_set(c.format, &["Image Rescue (.cimg)".into(), "Macrium Reflect (.mrimg)".into()], 0);
-    combo_set(c.preset, &["Fast".into(), "Balanced".into(), "Maximum".into(), "Ultra".into()], 2);
+    combo_set(c.preset, &["Fast".into(), "Balanced".into(), "Maximum (recommended)".into(), "Ultra".into()], 2);
     set_role(c.brand, Role::SideTitle);
     set_role(c.place, Role::SideMuted);
+    for g in &c.groups {
+        set_role(*g, Role::SideMuted);
+    }
     set_role(c.title, Role::Title);
-    for h in [c.subtitle, c.preset_note, c.images_note, c.repair_note, c.hw_note, c.usb_note, c.savedrv_note, c.net_note, c.tool_note, c.newvhd_note, c.detach_note, c.image] {
+    for h in [c.subtitle, c.hint, c.preset_note, c.images_note, c.repair_note, c.hw_note, c.usb_note, c.savedrv_note, c.net_note, c.tool_note, c.newvhd_note, c.detach_note, c.image] {
         set_role(h, Role::Muted);
     }
-    for h in [c.backup, c.restore, c.img_restore, c.usb] {
+    for h in [c.backup, c.restore, c.clone, c.apply, c.img_restore, c.usb] {
         set_role(h, Role::Primary);
     }
     c.set_fonts(hwnd, scale);
@@ -1127,7 +1272,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_GETMINMAXINFO => {
             let mm = &mut *(lp as *mut MINMAXINFO);
             let s = dpi_scale(hwnd);
-            mm.ptMinTrackSize = POINT { x: (800.0 * s) as i32, y: (580.0 * s) as i32 };
+            mm.ptMinTrackSize = POINT { x: (840.0 * s) as i32, y: (600.0 * s) as i32 };
             0
         }
         WM_DPICHANGED => {

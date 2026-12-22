@@ -1,6 +1,7 @@
 //! Made-up disks, images and job states, to look at the screens without administrator rights
 //! or real disks (`cargo build -p gui --features demo`). Never part of a normal build.
-//! `IR_DEMO=<page>`: backup, restore, images, repair, media, tools, running, done, failed, ask.
+//! `IR_DEMO=<page>`: backup, restore, images, clone, repair, install, media, tools, running,
+//! done, failed, ask. `IR_PE=1` shows the pages of the rescue environment.
 
 use super::*;
 use wincore::disk::{Partition, Style};
@@ -40,15 +41,15 @@ pub fn disks() -> Vec<DiskRow> {
         17,
         &[(200 * M, System, None, "", 32 * M, ""), (16 * M, Reserved, None, "", 0, ""), (700 * G, Data, Some('C'), "Windows", 412 * G, ""), (200 * G, Data, Some('D'), "Data", 90 * G, ""), (900 * M, Recovery, None, "", 700 * M, "")],
     );
-    a.status = "Protected: holds the running Windows, running program, system (boot) partition".into();
+    a.status = "Cannot be changed now: it holds the running Windows, running program, system (boot) partition".into();
     a.system = true;
     let mut b = disk(1, 477 * G, "ADATA SM2P41C3Q", "0000_707C", 17, &[(512 * M, System, None, "", 30 * M, ""), (163 * G, Data, Some('E'), "", 92 * G, win), (948 * M, Recovery, None, "", 800 * M, "")]);
-    b.status = "Physical disk: backup only here (restore it from the rescue USB)".into();
+    b.status = "Real disk: can only be changed after starting the PC from the rescue USB stick".into();
     let mut c = disk(2, 64 * G, "Msft Virtual Disk", "", wincore::target::BUS_FILE_BACKED_VIRTUAL, &[]);
-    c.status = "Virtual disk (VHD/VHDX): can be a restore target".into();
+    c.status = "Virtual disk: can be overwritten".into();
     c.restorable = true;
     let mut d = disk(3, 58 * G, "SanDisk Ultra USB 3.0", "4C5300", 7, &[(2 * G, Data, Some('F'), "RESCUE", G, ""), (56 * G, Data, Some('G'), "Images", 40 * G, "")]);
-    d.status = "Protected: holds the rescue media".into();
+    d.status = "Cannot be changed now: it holds the rescue media".into();
     vec![a, b, c, d]
 }
 
@@ -65,6 +66,8 @@ pub fn show(hwnd: HWND) {
     let page = match what.as_str() {
         "restore" => Page::Restore,
         "images" => Page::Images,
+        "clone" => Page::Clone,
+        "install" => Page::Install,
         "repair" => Page::Repair,
         "media" => Page::Media,
         "tools" => Page::Tools,
@@ -79,7 +82,7 @@ pub fn show(hwnd: HWND) {
         let w = ["WARNING: the image is saved on the disk that is being backed up; if that disk fails, the image is lost too".to_string()];
         ask(hwnd, &Ask {
             title: "Back up disk 1?",
-            body: "ADATA SM2P41C3Q, 476.94 GiB\n\nSave to: G:\\Images\\disk1-20261214-2007.cimg\nFormat: Image Rescue image (.cimg). Compression: Maximum.\n\nIn use on the disk: 93.31 GiB. Free at the destination: 212.00 GiB.\n\nThe disk is only read (a VSS snapshot is used for NTFS volumes). The image is verified afterwards.",
+            body: "ADATA SM2P41C3Q, 476.94 GiB\n\nSave to: G:\\Images\\disk1-20261214-2007.cimg\nFile type: Image Rescue (.cimg). Compression: Maximum.\n\nIn use on the disk: 93.31 GiB. Free at the destination: 212.00 GiB.\n\nThe disk is only read (a VSS snapshot is used for NTFS volumes). The backup is checked for damage afterwards.",
             warnings: &w,
             yes: "Back up",
             no: "Cancel",
@@ -104,7 +107,7 @@ pub fn show(hwnd: HWND) {
                         Err("demo".into())
                     }
                     "failed" => Err("read error on disk 1 at 41875931136: the device is not ready (os error 21)".into()),
-                    _ => Ok("Backup finished and verified: 93.31 GiB of data stored in 58.20 GiB (1.60x) in 00:44:22.\nG:\\Images\\disk1-20261214-2007.cimg".into()),
+                    _ => Ok("Backup finished and checked: 93.31 GiB of data stored in 58.20 GiB (1.60x) in 00:44:22.\nG:\\Images\\disk1-20261214-2007.cimg".into()),
                 }
             }),
         );

@@ -332,7 +332,7 @@ pub fn describe(name: &str, file: &[u8], fw: &Firmware) -> String {
         ),
         Verdict::Revoked => format!(
             "WARNING: Secure Boot: {name} (signed by {ca}) is revoked in this PC's firmware (dbx): with Secure Boot on it will not start{off}. \
-             Newer boot files are needed (\"Repair boot\" from an updated Windows, or the 2023-signed boot manager)"
+             Newer boot files are needed (\"Rebuild boot files\" from an updated Windows, or the 2023-signed boot manager)"
         ),
         Verdict::Unsigned => format!("WARNING: Secure Boot: {name} has no signature: with Secure Boot on it will not start{off}"),
     };

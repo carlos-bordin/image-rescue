@@ -1,4 +1,4 @@
-# The only way Claude may erase, partition, format or restore onto a disk (see disk_guard.py).
+# Test helper: erases, partitions, formats and restores onto throwaway VHDX files.
 # Works on throwaway VHDX files in one fixed folder and on nothing else.
 #
 # Before every change it proves again that the target is ours:
@@ -34,7 +34,7 @@ function Assert-NoOtherDisks {
     $all = @(Get-CimInstance Win32_DiskDrive -OperationTimeoutSec 20)
     if (-not $all) { throw 'REFUSED: the attached disks could not be listed' }
     foreach ($d in $all) {
-        if ($internal -notcontains "$($d.Model)".Trim() -and $d.Model -notmatch 'Virtual Disk') {
+        if ($internal -notcontains "$($d.Model)".Trim() -and $d.PNPDeviceID -notlike 'SCSI\DISK&VEN_MSFT&PROD_VIRTUAL_DISK\*') {
             throw "REFUSED: '$($d.Model)' is connected. Unplug external drives first"
         }
     }

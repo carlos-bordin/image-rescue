@@ -63,7 +63,7 @@ fn s<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
 
-const CANCELLED: &str = "cancelled by the user";
+pub(crate) const CANCELLED: &str = "cancelled by the user";
 
 // ---------------------------------------------------------------- backup
 
@@ -250,12 +250,18 @@ const EXPECTED_RATIO: u64 = 2;
 /// folder exists, its file system takes files over 4 GiB (DESIGN 5: FAT32 refused up front),
 /// enough free space for the expected image, and whether it sits on the disk being backed up.
 pub fn check_backup(disk: u32, out: &Path) -> BackupCheck {
-    check_backup_for(disk, out, 2)
+    check_backup_for(disk, out, 2, false)
+}
+
+/// The plan warning `w` says that files in the copy may be worse than on the disk.
+pub fn spoils_files(w: &str) -> bool {
+    w.contains("may be damaged") || w.contains("crash-consistent")
 }
 
 /// `check_backup` with the Macrium compression level (used for `.mrimg` only: level 0 stores the
-/// data uncompressed, so the image needs as much space as the data in use).
-pub fn check_backup_for(disk: u32, out: &Path, mr_compression: u8) -> BackupCheck {
+/// data uncompressed, so the image needs as much space as the data in use). `snapshot`: also say
+/// why a snapshot may not work.
+pub fn check_backup_for(disk: u32, out: &Path, mr_compression: u8, snapshot: bool) -> BackupCheck {
     let mut c = BackupCheck { refusals: Vec::new(), warnings: Vec::new(), used: 0, free: None };
     let dir = match out.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
@@ -298,6 +304,9 @@ pub fn check_backup_for(disk: u32, out: &Path, mr_compression: u8) -> BackupChec
             }
         }
     }
+    if snapshot {
+        c.warnings.extend(snapshot_problems(disk));
+    }
     // The leftover of an earlier, interrupted backup of this name is overwritten.
     let leftover = std::fs::metadata(partial_path(out)).map(|m| m.len()).unwrap_or(0);
     c.free = crate::shrink::free_bytes(&dir).map(|f| f + leftover);
@@ -320,15 +329,28 @@ pub fn check_backup_for(disk: u32, out: &Path, mr_compression: u8) -> BackupChec
     c
 }
 
+/// Reasons a snapshot of disk `disk` will probably fail (`vss::preflight` for its NTFS volumes).
+fn snapshot_problems(disk: u32) -> Vec<String> {
+    let Ok(info) = query_disk(disk) else { return Vec::new() };
+    let mut volumes = Vec::new();
+    for v in crate::volume::list_volumes().into_iter().filter(|v| v.disk == disk) {
+        if crate::shrink::fs_of(Path::new(&v.guid_path)).as_deref() == Some("NTFS") {
+            let n = info.partitions.iter().find(|p| p.offset == v.offset).map(|p| p.number).unwrap_or(0);
+            volumes.push((v.guid_path, format!("partition {n}"), v.len));
+        }
+    }
+    if volumes.is_empty() { Vec::new() } else { crate::vss::preflight(volumes) }
+}
+
 /// `<image>.backup.log`, appended (kept even when the image is deleted after a failure).
 fn backup_log(out: &Path) -> Log {
     Log::open_suffix(out, "backup")
 }
 
-/// Images physical disk `disk` into `out` (VSS snapshot of NTFS volumes), then verifies it.
+/// Images physical disk `disk` into `out` (through VSS snapshots), then verifies it.
 pub fn backup(disk: u32, out: &Path, opts: &BackupOptions, ui: &dyn JobUi) -> JobResult<BackupReport> {
     let info = query_disk(disk).map_err(|e| format!("cannot open disk {disk}: {e}"))?;
-    let mut check = check_backup_for(disk, out, opts.mr_compression);
+    let mut check = check_backup_for(disk, out, opts.mr_compression, opts.snapshot);
     if is_mrimg(out) {
         if opts.mr_compression > 2 {
             check.refusals.push(format!("unknown Macrium compression level {}", opts.mr_compression));
@@ -361,10 +383,16 @@ pub fn backup(disk: u32, out: &Path, opts: &BackupOptions, ui: &dyn JobUi) -> Jo
         "planning disk {disk} ({})...",
         if opts.snapshot { "VSS snapshot" } else { "live read" }
     ));
-    let mut plan = plan_disk(&info, &PlanOptions { snapshot: opts.snapshot, fat_used: !is_mrimg(out), ..Default::default() }).map_err(|e| {
+    let mut plan = plan_disk(&info, &PlanOptions { snapshot: opts.snapshot, fat_used: !is_mrimg(out), ..Default::default() }, ui).map_err(|e| {
         log.line(&format!("FAILED: planning: {e}"));
         e.to_string()
     })?;
+    for l in &plan.snapshot_steps {
+        log.line(l);
+    }
+    if is_mrimg(out) && plan.consistency == "crash" {
+        plan.warnings.push("a Macrium image has no place to say this (files as after a power cut): keep the .backup.log file next to it".into());
+    }
     let mut plan_lines = Vec::new();
     for p in &plan.notes {
         plan_lines.push(format!(
@@ -777,7 +805,7 @@ pub fn prepare_clone(src: u32, dst: u32, grow: Option<u32>, allow_physical: bool
 }
 
 /// Clones a confirmed `prep`: re-checks right before writing, plans the source like a backup
-/// (VSS snapshot of NTFS volumes when `snapshot`, used clusters only) and streams it through
+/// (VSS snapshots when `snapshot`, used clusters only) and streams it through
 /// the layout remap onto the target. No image file is involved.
 pub fn clone_disk(prep: &ClonePrep, snapshot: bool, zero_unallocated: bool, readback: bool, ui: &dyn JobUi) -> JobResult<RestoreOutcome> {
     if prep.refused() {
@@ -802,10 +830,11 @@ pub fn clone_disk(prep: &ClonePrep, snapshot: bool, zero_unallocated: bool, read
         fresh.source.number,
         if snapshot { "VSS snapshot" } else { "live read" }
     ));
-    let mut sp = plan_disk(&fresh.source, &PlanOptions { snapshot, ..Default::default() }).map_err(s)?;
+    let mut sp = plan_disk(&fresh.source, &PlanOptions { snapshot, ..Default::default() }, ui).map_err(s)?;
     for w in &sp.warnings {
         ui.message(&format!("warning: {w}"));
     }
+    let mut copy_warnings: Vec<String> = sp.warnings.iter().filter(|w| w.contains("power cut") || spoils_files(w)).cloned().collect();
     let extents = std::mem::take(&mut sp.extents);
     let mut source = std::mem::replace(&mut sp.source, CompositeSource::empty());
     let d: &DiskInfo = &fresh.check.disk;
@@ -814,6 +843,9 @@ pub fn clone_disk(prep: &ClonePrep, snapshot: bool, zero_unallocated: bool, read
     log.line(&format!("clone {} -> {}, grow {:?}, {}, zero-unallocated {zero_unallocated}, read-back {readback}", target_key(&fresh.source), target_key(d), prep.grow, if snapshot { "VSS snapshot" } else { "live read" }));
     for w in &sp.warnings {
         log.line(&format!("warning: {w}"));
+    }
+    for l in &sp.snapshot_steps {
+        log.line(l);
     }
     keep_target_drivers(d, Some(&mut log), ui);
     log.started(d);
@@ -826,6 +858,7 @@ pub fn clone_disk(prep: &ClonePrep, snapshot: bool, zero_unallocated: bool, read
         let l = format!("WARNING: {w}");
         ui.message(&l);
         log.line(&l);
+        copy_warnings.push(w);
     }
     let (data, zeros, rb, delta) = r.map_err(|e| {
         log.line(&format!("FAILED: {e} (the target disk is now incomplete)"));
@@ -857,7 +890,7 @@ pub fn clone_disk(prep: &ClonePrep, snapshot: bool, zero_unallocated: bool, read
         grow_line = Some(line);
     }
     let bootrefs = remap_boot_refs(n, a, ui);
-    Ok(RestoreOutcome { data_bytes: data, zero_bytes: zeros, seconds, grow: grow_line, readback: compared, bootrefs, boot: post_boot_check(n, ui), secure_boot: post_secure_boot(n, ui), delta })
+    Ok(RestoreOutcome { data_bytes: data, zero_bytes: zeros, seconds, grow: grow_line, readback: compared, bootrefs, boot: post_boot_check(n, ui), secure_boot: post_secure_boot(n, ui), delta, copy_warnings })
 }
 
 /// Feeds `extents` read from `source` into `sink` (then `finish`): Data copied, Zero as zeros,
@@ -1184,7 +1217,7 @@ pub fn restore_mrimg(prep: &MrRestorePrep, verify_first: bool, zero_unallocated:
         grow_line = Some(line);
     }
     let bootrefs = remap_boot_refs(n, a, ui);
-    Ok(RestoreOutcome { data_bytes: data, zero_bytes: zeros, seconds, grow: grow_line, readback: compared, bootrefs, boot: post_boot_check(n, ui), secure_boot: post_secure_boot(n, ui), delta })
+    Ok(RestoreOutcome { data_bytes: data, zero_bytes: zeros, seconds, grow: grow_line, readback: compared, bootrefs, boot: post_boot_check(n, ui), secure_boot: post_secure_boot(n, ui), delta, copy_warnings: Vec::new() })
 }
 
 // ---------------------------------------------------------------- browse / export to VHDX
@@ -1290,6 +1323,9 @@ impl RestorePrep {
                 );
                 if !e.windows.is_empty() {
                     l.push_str(&format!(", holds {}", e.windows));
+                }
+                if !e.note.is_empty() {
+                    l.push_str(&format!(". {}", e.note));
                 }
                 l
             },
@@ -1642,6 +1678,8 @@ pub struct RestoreOutcome {
     pub secure_boot: Vec<String>,
     /// Delta write outcome; None = every block written.
     pub delta: Option<DeltaStats>,
+    /// Clone: what may be wrong with the files because the source was in use.
+    pub copy_warnings: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1764,7 +1802,7 @@ fn restore_impl(prep: &RestorePrep, verify_first: bool, zero_unallocated: bool, 
         grow_line = Some(line);
     }
     let bootrefs = remap_boot_refs(n, a, ui);
-    Ok(RestoreOutcome { data_bytes: r.data_bytes, zero_bytes: r.zero_bytes, seconds, grow: grow_line, readback: compared, bootrefs, boot: post_boot_check(n, ui), secure_boot: post_secure_boot(n, ui), delta })
+    Ok(RestoreOutcome { data_bytes: r.data_bytes, zero_bytes: r.zero_bytes, seconds, grow: grow_line, readback: compared, bootrefs, boot: post_boot_check(n, ui), secure_boot: post_secure_boot(n, ui), delta, copy_warnings: Vec::new() })
 }
 
 /// `<image>.restore.log`, appended. Logging failures never stop a restore.

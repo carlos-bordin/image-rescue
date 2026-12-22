@@ -84,7 +84,7 @@ pub fn act_backup(hwnd: HWND) {
     // Macrium has two levels: the Fast preset maps to Medium, the others to High.
     let mr_compression: u8 = if preset == 0 { 1 } else { 2 };
     let pe = wincore::pe::is_winpe();
-    let check = wincore::jobs::check_backup_for(d.number, &out, mr_compression);
+    let check = wincore::jobs::check_backup_for(d.number, &out, mr_compression, !pe);
     if !check.refusals.is_empty() {
         error(hwnd, &format!("The backup cannot be saved there:\n\n{}", check.refusals.join("\n\n")));
         return;
@@ -97,7 +97,7 @@ pub fn act_backup(hwnd: HWND) {
         if mr { if mr_compression == 1 { "Medium" } else { "High" } } else { names[preset.min(3)] },
         fmt_bytes(check.used),
         check.free.map(fmt_bytes).unwrap_or_else(|| "unknown".into()),
-        if pe { "" } else { " (a VSS snapshot is used for NTFS volumes)" },
+        if pe { "" } else { " (through a snapshot, so you can keep working)" },
         if out.exists() { " The older backup of this name is replaced only after that; until then both need space." } else { "" }
     );
     let warnings: Vec<String> = check.warnings.iter().map(|w| format!("WARNING: {w}")).collect();
@@ -132,9 +132,9 @@ pub fn start_backup(n: u32, out: PathBuf, p: wincore::jobs::Preset, mr_compressi
                 s.push_str(&format!("\n\nWARNING: {l}."));
             }
             // Warnings that change what the image is (e.g. BitLocker stored decrypted) belong in the result box.
-            for w in r.plan_lines.iter().filter(|l| l.starts_with("warning:") && ["BitLocker", "power cut", "was changed while"].iter().any(|k| l.contains(k))) {
+            for w in r.plan_lines.iter().filter(|l| l.starts_with("warning:") && (l.contains("BitLocker") || l.contains("power cut") || wincore::jobs::spoils_files(l))) {
                 // Files in the backup may be damaged: the headline must not be a plain "Done".
-                s.push_str(if w.contains("was changed while") { "\n\nWARNING: " } else { "\n\n" });
+                s.push_str(if wincore::jobs::spoils_files(w) { "\n\nWARNING: " } else { "\n\n" });
                 s.push_str(w.trim_start_matches("warning: "));
             }
             Ok(s)
@@ -583,6 +583,6 @@ pub fn readback_line(r: &wincore::jobs::RestoreOutcome) -> String {
         None => "\n(The disk was not read back.)".to_string(),
     })
     + &r.bootrefs.as_ref().map(|b| format!("\nBoot entries: {b}")).unwrap_or_default()
-    // Rescue environment: may the restored Windows fail to start on this PC?
-    + &r.boot.iter().chain(&r.secure_boot).map(|l| format!("\n\nWARNING: {l}")).collect::<String>()
+    // Files in use during a clone; rescue environment: may the restored Windows fail to start on this PC?
+    + &r.copy_warnings.iter().chain(&r.boot).chain(&r.secure_boot).map(|l| format!("\n\nWARNING: {l}")).collect::<String>()
 }

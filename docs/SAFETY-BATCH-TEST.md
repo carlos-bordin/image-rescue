@@ -41,6 +41,18 @@ with `(Get-VHD path).DiskNumber` right before every write. Never use
   first 63 sectors. Windows does that on data disks it initializes itself (reserved partition at
   sector 34). Known limit of the writer; `.cimg` works.
 
+## A2. Snapshot retries, on virtual disks (2026-12-22)
+
+- Forced timeout (`vss::TEST_FAIL`): countdown, then a snapshot without the running programs. Backup,
+  `.mrimg` and clone carry the crash-consistent warning; restored files identical, `chkdsk` clean.
+- Forced "not enough room", and a really full NTFS volume: stops and says why. The question before the
+  backup already warned.
+- Cancel at several moments, in the countdown too: back within about 1 second, nothing left behind, the next snapshot works.
+- FAT32 and exFAT on virtual disks and on a Storage Space: Windows refuses (0x8004231F), read live.
+  FAT32 EFI partition of the internal Windows disk (only read): snapshot taken, same bytes as the disk.
+- ReFS (55 GB Dev Drive) backed up while being written to, restored: 51 files identical.
+- Not tested: a program that really fails (only forced), exFAT from a snapshot, USB drives.
+
 ## B. Owner, on the test machine
 
 1. Back up a disk to an image name that already exists. The question says the old image is replaced
@@ -48,3 +60,6 @@ with `(Get-VHD path).DiskNumber` right before every write. Never use
 2. Restore onto the spare disk and start it.
 3. If there is an old disk with bad sectors: back it up (as the source only). The program offers
    "Go on without the unreadable sectors?", and the result lists what was lost.
+4. If there is an internal disk with an exFAT or FAT32 data partition: back it up while copying files
+   onto that partition. The log (`<image>.backup.log`) shows `[snapshot]` behind the partition, and there
+   is no "was changed while it was being read". Do the same with a USB drive and note what its log says.

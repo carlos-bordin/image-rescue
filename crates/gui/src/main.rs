@@ -419,6 +419,7 @@ fn start_job(kind: JobKind, what: &str, f: JobFn) {
 fn progress_text(stage: Stage, done: u64, total: u64, el: f64) -> (String, Option<f64>) {
     let pct = done as f64 * 100.0 / total.max(1) as f64;
     match stage {
+        Stage::Plan if total > 1 => (format!("The snapshot did not work. Trying again in {} s...", total.saturating_sub(done)), None),
         Stage::Plan => ("Preparing: finding out which parts of the disk are in use...".into(), None),
         Stage::Grow => ("Making the partition larger...".into(), None),
         Stage::Apply => (format!("Installing Windows: {:.1}%\nElapsed {}", done as f64 / 10.0, fmt_dur(el)), Some(done as f64 / 10.0)),
@@ -778,7 +779,7 @@ fn add_image_file(hwnd: HWND) {
 /// Image for the Restore page.
 fn set_image(e: ImageEntry) {
     with_app(|a| {
-        let mut facts = vec![format!("Made on {}", wincore::images::fmt_time(e.taken_unix)), e.source.clone(), e.windows.clone(), fmt_bytes(e.file_bytes)];
+        let mut facts = vec![format!("Made on {}", wincore::images::fmt_time(e.taken_unix)), e.source.clone(), e.windows.clone(), fmt_bytes(e.file_bytes), e.note.clone()];
         facts.retain(|f| !f.is_empty());
         set_text(a.c.image, &format!("{}\n{}", e.path.display(), facts.join("   |   ")));
         set_role(a.c.image, Role::Plain);

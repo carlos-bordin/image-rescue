@@ -54,7 +54,7 @@ pub fn disks() -> Vec<DiskRow> {
 }
 
 pub fn images() -> Vec<ImageEntry> {
-    let e = |p: &str, t: u64, s: &str, w: &str, b: u64| ImageEntry { path: p.into(), mrimg: p.ends_with("mrimg"), file_bytes: b, taken_unix: t, source: s.into(), windows: w.into(), problem: String::new() };
+    let e = |p: &str, t: u64, s: &str, w: &str, b: u64| ImageEntry { path: p.into(), mrimg: p.ends_with("mrimg"), file_bytes: b, taken_unix: t, source: s.into(), windows: w.into(), note: String::new(), problem: String::new() };
     vec![
         e("G:\\Images\\disk1-20261214-2007.cimg", 1797289666, "ADATA SM2P41C3Q (476.94 GiB)", "Windows 11 Pro 24H2 (build 26100.2894), computer OFFICE-PC", 58 * G),
         e("G:\\Images\\office-00-00.mrimg", 1797206400, "ADATA SM2P41C3Q (476.94 GiB), Macrium Reflect 8.0.6353", "", 61 * G),

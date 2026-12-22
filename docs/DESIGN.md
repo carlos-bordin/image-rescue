@@ -171,6 +171,9 @@ Safety batch (2026-12-21, from `docs/future-improvements/`; disk and VSS tests o
 - An image is written as `<name>.partial`, verified, then renamed: an older image of that name survives a failed, cancelled or bad backup.
 - Unreadable sectors: the backup stops and offers to go on without them (`--skip-bad-sectors`); they are stored as zeros and listed in the image, log, result and before a restore. A vanished disk or deleted snapshot always stops the job.
 - VSS: programs (writers) that failed are named in the result; the writers are told when the backup is complete.
+- VSS retries (2026-12-22, `vss::take_snapshots`): a failure that may pass (timeouts, provider errors, a writer that was not ready) gets one more try after 30 s, with a countdown and Cancel. If it still fails and the writers may be the cause, the snapshot is taken without them; the copy is then "crash-consistent", said in the result, the log, the `.cimg` metadata (`consistency`, `writers_failed`) and before a restore. A `.mrimg` has no place for it: only its log says so. Other causes stop with cause and action. NTFS is never read live after a failed snapshot, except where Windows says that a volume cannot have one at all; the result then warns.
+- FAT, exFAT and ReFS are read from the snapshot where Windows can take one. Windows refuses it for FAT/exFAT on virtual disks and Storage Spaces (tested); it worked for the FAT32 EFI partition of an internal disk. Otherwise they are read live as before, with a check for changes (FAT, exFAT) or a warning (ReFS). ReFS is stored whole. A failed FAT snapshot never costs the NTFS one.
+- Before a backup: warns if the snapshot service is off or there is too little room for the snapshot.
 - Dynamic disks and Storage Spaces are refused for backup and clone.
 - Restore and clone write the partition table last, so an interrupted target shows as empty.
 - Images with a damaged header, footer or index can still be restored.

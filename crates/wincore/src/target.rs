@@ -16,7 +16,7 @@ use windows_sys::core::GUID;
 use windows_sys::Win32::Storage::FileSystem::{
     FlushFileBuffers, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
 };
-use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
 
 const FSCTL_LOCK_VOLUME: u32 = 0x0009_0018;
 const FSCTL_DISMOUNT_VOLUME: u32 = 0x0009_0020;
@@ -88,6 +88,14 @@ pub(crate) fn disks_of_path(path: &Path) -> io::Result<Vec<u32>> {
 /// `HKLM\SYSTEM\Setup\SystemPartition`, e.g. `\Device\HarddiskVolume1` (the ESP / active partition).
 fn system_partition_device() -> Option<String> {
     reg_sz("SYSTEM\\Setup", "SystemPartition")
+}
+
+/// A REG_DWORD value under HKLM, `None` if missing.
+pub(crate) fn reg_dword(key: &str, val: &str) -> Option<u32> {
+    let (key, val) = (wide(key), wide(val));
+    let (mut v, mut len) = (0u32, 4u32);
+    let rc = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), val.as_ptr(), RRF_RT_REG_DWORD, null_mut(), &mut v as *mut u32 as *mut _, &mut len) };
+    (rc == 0).then_some(v)
 }
 
 /// A REG_SZ value under HKLM, `None` if missing.

@@ -445,7 +445,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 ..Default::default()
             };
             eprintln!("planning disk {n} ({})...", if popts.snapshot { "VSS snapshot" } else { "live read" });
-            let plan = wincore::analyze::plan_disk(&disk, &popts)?;
+            let plan = wincore::analyze::plan_disk(&disk, &popts, &CliUi::new())?;
             for (part, w) in &plan.windows {
                 println!("partition {part}: {}", w.describe());
             }

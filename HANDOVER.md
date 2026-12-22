@@ -71,7 +71,8 @@ NOT done / NOT verified (in rough priority order):
 10. Codec follow-ups: try LZMA2, 128 MiB packs, CDC averages on a real NTFS image once step 1 exists.
 
 4f0. **Safety batch** (2026-12-21, from `docs/future-improvements/`; what it does: DESIGN 10b). `docs/SAFETY-BATCH-TEST.md` part A passed (elevated, virtual disks made with `tools/vdisk.ps1`); part B is for the owner. New: `imgcore::{fatmap, recover, random, mem}`, `ReadAhead`/`BadSectorSource` (`source.rs`), `TableLast` (`sector.rs`), `Partial` (`jobs.rs`), `Plan::finish` (`analyze.rs`).
-   Not done yet: rescue read order for failing disks and naming the damaged files (`failing-disks-research.md` D3-D9), VSS retry without writers and snapshots of FAT volumes (`snapshots-and-used-space-research.md` S2, S4, S5), ext2/3/4 and FAT12 (U1, U3), format v2 with parity, resume and encryption (`format-v2-research.md`), 4 MiB packs (waits for the size test).
+   VSS retries, writer-less snapshots and snapshots of FAT/exFAT/ReFS (S2, S4, S5) landed 2026-12-22, see DESIGN 10b. `vss::TEST_FAIL` forces a writer failure in tests. FAT and exFAT snapshots cannot be tested on virtual disks.
+   Not done yet: rescue read order for failing disks and naming the damaged files (`failing-disks-research.md` D3-D9), ext2/3/4 and FAT12 (U1, U3), format v2 with parity, resume and encryption (`format-v2-research.md`), 4 MiB packs (waits for the size test).
 
 ## 3. Build and test
 

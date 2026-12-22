@@ -96,6 +96,9 @@ impl ShrinkPrep {
             v.push(format!("  volume {vol} will be locked and dismounted"));
         }
         v.push(self.source.describe());
+        if let ShrinkSource::Image(p) = &self.source {
+            v.extend(Some(crate::images::describe(p).note).filter(|n| !n.is_empty()).map(|n| format!("Image: {n}")));
+        }
         v.push(format!(
             "Shrink: partition {} ({} with {} of data) is shrunk to at most {} by Windows (it moves the files), in a temporary copy",
             self.part,
@@ -454,6 +457,8 @@ pub fn restore_shrink(prep: &ShrinkPrep, readback: bool, ui: &dyn JobUi) -> JobR
     ));
     let vn = crate::vhd::create_and_attach(&vhd, size, sector).map_err(|e| format!("cannot create {}: {e}", vhd.display()))?;
     let guard = TempVhd(vhd.clone());
+    // What went wrong while the disk in use was read (step 1).
+    let mut copy_warnings = Vec::new();
     let refused = |r: &[String]| format!("the temporary virtual disk was refused: {}", r.join("; "));
     match &prep.source {
         ShrinkSource::Image(img) => {
@@ -478,7 +483,7 @@ pub fn restore_shrink(prep: &ShrinkPrep, readback: bool, ui: &dyn JobUi) -> JobR
                 return Err(refused(&cp.check.refusals));
             }
             cp.delta = false;
-            crate::jobs::clone_disk(&cp, !crate::pe::is_winpe(), false, false, ui)?;
+            copy_warnings = crate::jobs::clone_disk(&cp, !crate::pe::is_winpe(), false, false, ui)?.copy_warnings;
         }
     }
 
@@ -529,6 +534,7 @@ pub fn restore_shrink(prep: &ShrinkPrep, readback: bool, ui: &dyn JobUi) -> JobR
     }
     let mut outcome = crate::jobs::clone_disk(&cp, false, false, readback, &CopyUi(ui))?;
     outcome.seconds = started.elapsed().as_secs_f64();
+    outcome.copy_warnings.splice(0..0, copy_warnings);
     if outcome.grow.as_deref().is_some_and(|g| g.contains("already uses all free space")) {
         outcome.grow = None;
     }

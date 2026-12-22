@@ -17,6 +17,8 @@ pub struct ImageEntry {
     pub source: String,
     /// "Windows 11 Pro 24H2 (build 26100.2894), computer PC1" or "".
     pub windows: String,
+    /// What to know about its files before a restore ("" = nothing).
+    pub note: String,
     /// Reason the file could not be read ("" = fine).
     pub problem: String,
 }
@@ -68,7 +70,26 @@ pub fn describe(path: &Path) -> ImageEntry {
         e.source.push_str(", imported from Macrium");
     }
     e.windows = windows_line(&meta);
+    e.note = consistency_line(&meta);
     e
+}
+
+/// Says when an image was taken without the help of the programs that were running.
+pub fn consistency_line(meta: &Value) -> String {
+    if meta.get("consistency").and_then(Value::str) == Some("crash") {
+        return "Crash-consistent: its files are as after a power cut (the programs that were running did not prepare them)".into();
+    }
+    let warned = |t: &str| meta.get("warnings").map(|w| w.arr()).unwrap_or_default().iter().any(|w| w.str().is_some_and(|w| w.contains(t)));
+    // FAT volumes are read live too, but watched for changes.
+    if meta.get("consistency").and_then(Value::str) == Some("live") && (warned("may be damaged") || warned("snapshots are off")) {
+        return "Copied without a snapshot while the disk was in use: files that changed during the backup may be damaged".into();
+    }
+    let failed: Vec<&str> = meta.get("writers_failed").map(|w| w.arr()).unwrap_or_default().iter().filter_map(Value::str).collect();
+    if failed.is_empty() {
+        String::new()
+    } else {
+        format!("The data of these programs is as after a power cut: {}", failed.join("; "))
+    }
 }
 
 /// The Windows recorded in an image's metadata (the first one found), "" if none.
@@ -162,4 +183,21 @@ pub fn fmt_time(unix: u64) -> String {
         }
     }
     format!("{:04}-{:02}-{:02} {:02}:{:02}", lt.wYear, lt.wMonth, lt.wDay, lt.wHour, lt.wMinute)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_image_says_when_its_files_may_be_worse() {
+        let note = |t: &str| consistency_line(&Value::parse(t).unwrap());
+        assert_eq!(note("{}"), "");
+        assert_eq!(note(r#"{"consistency":"application","writers_failed":[]}"#), "");
+        assert!(note(r#"{"consistency":"crash"}"#).starts_with("Crash-consistent"));
+        assert!(note(r#"{"consistency":"application","writers_failed":["SqlWriter (x)"]}"#).contains("SqlWriter (x)"));
+        assert_eq!(note(r#"{"consistency":"live","warnings":["partition 1 (FAT32): it is read live"]}"#), "");
+        assert!(note(r#"{"consistency":"live","warnings":["files that change may be damaged in it"]}"#).contains("without a snapshot"));
+        assert_eq!(note(r#"{"consistency":"offline","warnings":["snapshots are off: x"]}"#), "");
+    }
 }

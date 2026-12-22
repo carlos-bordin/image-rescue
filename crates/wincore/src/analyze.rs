@@ -1,9 +1,10 @@
 //! Turns a physical disk into (a) an extent plan and (b) a composite source that reads
-//! NTFS volumes from a VSS snapshot and everything else raw.
+//! volumes from a VSS snapshot (where Windows can take one) and everything else raw.
 
 use crate::disk::{DiskInfo, RawDisk};
 use crate::handle::{self, GENERIC_READ};
 use crate::ntfs;
+use crate::jobs::JobUi;
 use crate::vss::SnapshotSet;
 use crate::volume::list_volumes;
 use imgcore::{BlockSource, Extent, ExtentKind};
@@ -11,7 +12,7 @@ use std::io;
 
 #[derive(Clone, Debug)]
 pub struct PlanOptions {
-    /// Read NTFS volumes from a VSS snapshot (recommended on a running system).
+    /// Read volumes from a VSS snapshot (recommended on a running system).
     pub snapshot: bool,
     /// Gaps between partitions larger than this keep only their first and last MiB.
     pub gap_data_max: u64,
@@ -52,6 +53,14 @@ pub struct Plan {
     pub windows: Vec<(u32, crate::wininfo::WindowsInfo)>,
     /// Keep alive until the image is written; dropping deletes the snapshots.
     pub snapshot: Option<SnapshotSet>,
+    /// "application": the running programs prepared their files; "crash": the snapshot was taken
+    /// without them, files are as after a power cut; "live": (some of) the disk was read without a
+    /// snapshot while Windows ran; "offline": read in the rescue environment.
+    pub consistency: &'static str,
+    /// Snapshots that did not work at first (for the log).
+    pub snapshot_steps: Vec<String>,
+    /// Programs that did not prepare their files although they were asked.
+    pub writers_failed: Vec<String>,
     disk: u32,
     /// FAT/exFAT tables as planned: partition, disk offset, length, MD5.
     tables: Vec<(u32, u64, usize, [u8; 16])>,
@@ -294,6 +303,9 @@ fn detect_fs(boot: &[u8]) -> &'static str {
         if &boot[3..11] == b"EXFAT   " {
             return "exFAT";
         }
+        if &boot[3..11] == b"ReFS\0\0\0\0" {
+            return "ReFS";
+        }
         if &boot[82..90] == b"FAT32   " {
             return "FAT32";
         }
@@ -339,7 +351,57 @@ fn frozen_ranges(start: u64, len: u64, frozen: Vec<(u64, Vec<u8>)>, ranges: &mut
     }
 }
 
-pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions) -> io::Result<Plan> {
+/// Opens the snapshot of a whole partition; returns how far it can be read. Windows can leave out
+/// what lies behind the file system, which then comes from the disk.
+fn open_snapshot(path: &str, len: u64, sector: u32) -> io::Result<(RawDisk, u64)> {
+    let mut d = RawDisk::open_path(path, len, sector)?;
+    let n = snapshot_end(&mut d, sector as u64)?;
+    Ok((d, n))
+}
+
+/// Length of the file system by its boot sector (NTFS: the whole clusters).
+fn fs_len(b: &[u8]) -> Option<u64> {
+    let u16_ = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]) as u64;
+    let u32_ = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as u64;
+    let u64_ = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+    match detect_fs(b) {
+        "NTFS" => {
+            // Sectors per cluster; above 0x80 it is a negative power of two.
+            let spc = if b[13] > 0x80 { 1u64.checked_shl(256 - b[13] as u32)? } else { b[13] as u64 };
+            (u64_(0x28) / spc.max(1)).checked_mul(spc)?.checked_mul(u16_(11))
+        }
+        "exFAT" => u64_(72).checked_shl(b[108] as u32),
+        "ReFS" => u64_(0x18).checked_mul(u32_(0x20)),
+        "FAT32" | "FAT" => Some(if u16_(19) != 0 { u16_(19) } else { u32_(32) } * u16_(11)),
+        _ => None,
+    }
+}
+
+fn snapshot_end(d: &mut dyn BlockSource, sector: u64) -> io::Result<u64> {
+    let size = d.size() / sector * sector;
+    let mut boot = vec![0u8; sector as usize];
+    d.read_at(0, &mut boot)?;
+    let mut b = vec![0u8; sector as usize];
+    if d.read_at(size - sector, &mut b).is_ok() {
+        return Ok(size);
+    }
+    match fs_len(&boot).filter(|&n| n >= sector && n < size && n % sector == 0) {
+        Some(n) if d.read_at(n - sector, &mut b).is_ok() => Ok(n),
+        _ => Err(io::Error::other("its end cannot be read")),
+    }
+}
+
+/// Says that a volume in use is read without a snapshot (jobs::spoils_files looks for "may be damaged").
+fn live_warning(warnings: &mut Vec<String>, part: u32, fs: &str, why: &str) {
+    warnings.push(format!("partition {part} ({fs}) is read without a snapshot ({why}): files that change during the copy may be damaged in it. Close the programs that use it"));
+}
+
+fn exposed_already(warnings: &[String], part: u32) -> bool {
+    let start = format!("partition {part} (");
+    warnings.iter().any(|w| w.starts_with(&start) && w.contains("may be damaged"))
+}
+
+pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions, ui: &dyn JobUi) -> io::Result<Plan> {
     if let Some(why) = unsupported_layout(disk) {
         return Err(io::Error::other(why));
     }
@@ -361,7 +423,7 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions) -> io::Result<Plan> {
         fs.push(name);
     }
 
-    // Map partitions to volumes and snapshot the NTFS ones.
+    // Map partitions to volumes and snapshot them.
     let volumes: Vec<_> = list_volumes().into_iter().filter(|v| v.disk == disk.number).collect();
     let vol_of = |p: &crate::disk::Partition| volumes.iter().find(|v| v.offset == p.offset && v.len == p.len);
     // A BitLocker volume must be unlocked: then its volume device shows plain NTFS.
@@ -389,25 +451,44 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions) -> io::Result<Plan> {
     }
     let mut snap_devices: Vec<Option<String>> = vec![None; disk.partitions.len()];
     let mut snapshot: Option<SnapshotSet> = None;
+    let mut consistency = if crate::pe::is_winpe() { "offline" } else { "live" };
+    let mut snapshot_steps = Vec::new();
+    let mut writers_failed = Vec::new();
+    // A volume that needs a snapshot has none.
+    let mut exposed = false;
     if opts.snapshot {
-        let wanted: Vec<String> = disk
-            .partitions
-            .iter()
-            .zip(&fs)
-            .filter(|(_, f)| **f == "NTFS" || **f == "BitLocker")
-            .filter_map(|(p, _)| vol_of(p).map(|v| v.guid_path.clone()))
-            .collect();
-        if !wanted.is_empty() {
-            let (set, skipped) = SnapshotSet::create(&wanted)?;
+        let volumes_with = |kinds: &[&str]| -> Vec<String> {
+            let of_kind = disk.partitions.iter().zip(&fs).filter(|(_, f)| kinds.contains(*f));
+            of_kind.filter_map(|(p, _)| vol_of(p).map(|v| v.guid_path.clone())).collect()
+        };
+        // These were always read live where Windows cannot snapshot them.
+        let may = volumes_with(&["FAT32", "FAT", "exFAT", "ReFS"]);
+        let got = crate::vss::take_snapshots(&volumes_with(&["NTFS", "BitLocker"]), &may, ui)?;
+        for (i, p) in disk.partitions.iter().enumerate() {
+            if vol_of(p).is_some_and(|v| got.skipped.contains(&v.guid_path)) {
+                if fs[i].starts_with("FAT") || fs[i] == "exFAT" {
+                    warnings.push(format!("partition {} ({}): Windows cannot take a snapshot of it here; it is read live", p.number, fs[i]));
+                } else {
+                    live_warning(&mut warnings, p.number, fs[i], "Windows cannot take one of it");
+                    exposed = true;
+                }
+            }
+        }
+        snapshot_steps = got.steps;
+        if let Some(set) = got.set {
+            consistency = if got.crash.is_some() { "crash" } else { "application" };
+            if let Some(why) = got.crash {
+                warnings.push(format!(
+                    "this copy is crash-consistent: the snapshot had to be taken without the help of the running programs, so files are as after a power cut. Windows and ordinary files recover from that; databases may not. The reason: {why}"
+                ));
+            }
             if !set.failed_writers.is_empty() {
                 warnings.push(format!(
                     "some programs did not prepare their files for the snapshot; their data is as it would be after a power cut: {}",
                     set.failed_writers.join("; ")
                 ));
             }
-            for s in skipped {
-                warnings.push(format!("VSS could not snapshot {s}; it is read live"));
-            }
+            writers_failed = set.failed_writers.clone();
             for (vol, dev) in set.devices() {
                 for (i, p) in disk.partitions.iter().enumerate() {
                     if vol_of(p).map(|v| v.guid_path == vol).unwrap_or(false) {
@@ -538,36 +619,86 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions) -> io::Result<Plan> {
                         ranges.push(Range { start: p.offset, len: p.len, backend: 0, base: 0 });
                     }
                 }
+                // The disk itself has only ciphertext.
+                Err(e) if bitlocker => return Err(io::Error::other(format!("partition {}: its used space cannot be read: {e}", p.number))),
                 Err(e) => {
                     warnings.push(format!(
                         "partition {}: NTFS bitmap unavailable ({e}); stored whole",
                         p.number
                     ));
-                    ranges.push(Range { start: p.offset, len: p.len, backend: 0, base: 0 });
+                    let mut end = 0;
+                    if snap {
+                        let (rd, n) = open_snapshot(&vol_path, p.len, sector).map_err(|e| io::Error::other(format!("partition {}: its snapshot cannot be used: {e}", p.number)))?;
+                        end = n;
+                        note.snapshotted = true;
+                        backends.push(Backend::Snapshot(rd));
+                        ranges.push(Range { start: p.offset, len: end, backend: backends.len() - 1, base: p.offset });
+                    }
+                    if end < p.len {
+                        ranges.push(Range { start: p.offset + end, len: p.len - end, backend: 0, base: 0 });
+                    }
                 }
             }
-        } else if opts.fat_used && matches!(fs[i], "FAT32" | "FAT" | "exFAT") {
-            let map = match &mut backends[0] {
-                Backend::Disk(raw) => imgcore::fatmap::used_extents(p.len, &mut |o, b| raw.read_at(p.offset + o, b)),
+        } else if matches!(fs[i], "FAT32" | "FAT" | "exFAT" | "ReFS") {
+            let mut snap = snap_devices[i].as_ref().and_then(|d| match open_snapshot(d, p.len, sector) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    live_warning(&mut warnings, p.number, fs[i], &format!("its snapshot cannot be used: {e}"));
+                    exposed = true;
+                    None
+                }
+            });
+            let map = match (&mut snap, &mut backends[0]) {
+                (Some((rd, end)), _) => {
+                    let end = *end;
+                    imgcore::fatmap::used_extents(p.len, &mut |o, b| {
+                        if o + b.len() as u64 > end {
+                            return Err(io::Error::other("the tables reach past the end of the snapshot"));
+                        }
+                        rd.read_at(o, b)
+                    })
+                }
+                (None, Backend::Disk(raw)) => imgcore::fatmap::used_extents(p.len, &mut |o, b| raw.read_at(p.offset + o, b)),
                 _ => None,
             };
+            // Read live: used to see whether the volume changed meanwhile, and kept as they are now.
+            let mut frozen = Vec::new();
             match map {
                 Some(Ok(m)) => {
                     note.fs = m.fs.to_string();
                     if m.dirty {
                         warnings.push(format!("partition {}: {} was not closed properly (or is being written); its allocation table is used as it is", p.number, m.fs));
                     }
-                    tables.extend(m.frozen.iter().map(|(o, b)| (p.number, p.offset + o, b.len(), imgcore::mrimg::md5(b))));
-                    note.stored_bytes = m.extents.iter().filter(|e| e.kind == ExtentKind::Data).map(|e| e.len).sum();
-                    splice(&mut extents, p.offset, p.len, m.extents.iter().map(|e| Extent::new(p.offset + e.offset, e.len, e.kind)).collect());
-                    frozen_ranges(p.offset, p.len, m.frozen, &mut ranges, &mut backends);
+                    if snap.is_none() {
+                        tables.extend(m.frozen.iter().map(|(o, b)| (p.number, p.offset + o, b.len(), imgcore::mrimg::md5(b))));
+                        frozen = m.frozen;
+                    }
+                    if opts.fat_used {
+                        note.stored_bytes = m.extents.iter().filter(|e| e.kind == ExtentKind::Data).map(|e| e.len).sum();
+                        splice(&mut extents, p.offset, p.len, m.extents.iter().map(|e| Extent::new(p.offset + e.offset, e.len, e.kind)).collect());
+                    }
                 }
                 other => {
-                    if let Some(Err(e)) = other {
+                    if let (Some(Err(e)), true) = (&other, opts.fat_used) {
                         warnings.push(format!("partition {}: {} tables not used ({e}); stored whole", p.number, fs[i]));
                     }
-                    ranges.push(Range { start: p.offset, len: p.len, backend: 0, base: 0 });
+                    // Without the tables nothing shows whether it changes while it is read.
+                    if matches!(other, Some(Err(_))) && snap.is_none() && opts.snapshot && vol_of(p).is_some() && !exposed_already(&warnings, p.number) {
+                        live_warning(&mut warnings, p.number, fs[i], "Windows cannot take one of it");
+                        exposed = true;
+                    }
                 }
+            }
+            match snap {
+                Some((rd, end)) => {
+                    note.snapshotted = true;
+                    backends.push(Backend::Snapshot(rd));
+                    ranges.push(Range { start: p.offset, len: end, backend: backends.len() - 1, base: p.offset });
+                    if end < p.len {
+                        ranges.push(Range { start: p.offset + end, len: p.len - end, backend: 0, base: 0 });
+                    }
+                }
+                None => frozen_ranges(p.offset, p.len, frozen, &mut ranges, &mut backends),
             }
         } else {
             ranges.push(Range { start: p.offset, len: p.len, backend: 0, base: 0 });
@@ -587,6 +718,9 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions) -> io::Result<Plan> {
         warnings,
         windows,
         snapshot,
+        consistency: if exposed { "live" } else { consistency },
+        snapshot_steps,
+        writers_failed,
         disk: disk.number,
         tables,
     })
@@ -725,6 +859,56 @@ mod tests {
         assert!(!all_fail(&mut Flaky(vec![])));
     }
 
+    /// A volume with this boot sector, readable up to `.2`.
+    struct Cut(Vec<u8>, u64, u64);
+    impl BlockSource for Cut {
+        fn size(&self) -> u64 {
+            self.1
+        }
+        fn read_at(&mut self, at: u64, b: &mut [u8]) -> io::Result<()> {
+            if at + b.len() as u64 > self.2 {
+                return Err(io::Error::from_raw_os_error(87));
+            }
+            if at == 0 {
+                b.copy_from_slice(&self.0[..b.len()]);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_snapshot_is_the_end_of_its_file_system() {
+        // The first bytes of a real 60 GB ReFS volume, whose snapshot ended at 64357400576.
+        let mut refs = vec![0u8; 512];
+        refs[3..7].copy_from_slice(b"ReFS");
+        refs[0x18..0x20].copy_from_slice(&0x077E_0000u64.to_le_bytes());
+        refs[0x20..0x24].copy_from_slice(&512u32.to_le_bytes());
+        let (size, end) = (64_406_683_648, 64_357_400_576);
+        assert_eq!(snapshot_end(&mut Cut(refs.clone(), size, end), 512).unwrap(), end);
+        assert_eq!(snapshot_end(&mut Cut(refs.clone(), size, size), 512).unwrap(), size);
+        // Cut off inside the file system: not used.
+        assert!(snapshot_end(&mut Cut(refs, size, end - 4096), 512).is_err());
+
+        let mut fat = vec![0u8; 512];
+        fat[82..90].copy_from_slice(b"FAT32   ");
+        fat[11..13].copy_from_slice(&512u16.to_le_bytes());
+        fat[32..36].copy_from_slice(&1000u32.to_le_bytes());
+        assert_eq!(fs_len(&fat), Some(512_000));
+        let mut ntfs = vec![0u8; 512];
+        ntfs[3..11].copy_from_slice(b"NTFS    ");
+        ntfs[11..13].copy_from_slice(&512u16.to_le_bytes());
+        ntfs[13] = 8;
+        ntfs[0x28..0x30].copy_from_slice(&1007u64.to_le_bytes());
+        assert_eq!(fs_len(&ntfs), Some(1000 * 512));
+        ntfs[13] = 0xF8; // 2^8 sectors
+        assert_eq!(fs_len(&ntfs), Some(768 * 512));
+        let mut ex = vec![0u8; 512];
+        ex[3..11].copy_from_slice(b"EXFAT   ");
+        ex[72..80].copy_from_slice(&999u64.to_le_bytes());
+        ex[108] = 9;
+        assert_eq!(fs_len(&ex), Some(999 * 512));
+    }
+
     #[test]
     fn frozen_tables_replace_the_disk_there() {
         let (mut ranges, mut backends) = (Vec::new(), vec![Backend::Mem(vec![(0, vec![1u8; 1000])])]);
@@ -757,6 +941,8 @@ pub(crate) fn jstr(s: &str) -> String {
 
 /// Image metadata. Schema 1 fields plus (2026-12-13, additive): `boot_mode` ("UEFI"/"BIOS"),
 /// `windows` (installations found: partition, product, version, build, edition, computer).
+/// 2026-12-22, additive: `consistency` ("application", "crash", "live" or "offline", see `Plan`) and
+/// `writers_failed` (names, with the reason).
 pub fn meta_json(disk: &DiskInfo, plan: &Plan, tool: &str, unix_time: u64, boot_mode: Option<&str>) -> String {
     let mut s = String::from("{\"schema\":1");
     s += &format!(",\"tool\":{}", jstr(tool));
@@ -789,6 +975,8 @@ pub fn meta_json(disk: &DiskInfo, plan: &Plan, tool: &str, unix_time: u64, boot_
         disk.sector_size,
         jstr(&format!("{:?}", disk.style))
     );
+    let failed: Vec<String> = plan.writers_failed.iter().map(|w| jstr(w)).collect();
+    s += &format!(",\"consistency\":{},\"writers_failed\":[{}]", jstr(plan.consistency), failed.join(","));
     s += ",\"partitions\":[";
     for (i, n) in plan.notes.iter().enumerate() {
         let p = &disk.partitions[i];

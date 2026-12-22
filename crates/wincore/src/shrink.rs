@@ -420,6 +420,9 @@ impl JobUi for CopyUi<'_> {
     fn cancel_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
         self.0.cancel_flag()
     }
+    fn damage(&self, status: &imgcore::DamageStatus, damage: &std::sync::Arc<imgcore::Damage>) {
+        self.0.damage(status, damage)
+    }
 }
 
 /// Detaches and deletes the temporary VHDX however the job ends.

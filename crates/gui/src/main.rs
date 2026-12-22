@@ -12,6 +12,7 @@ mod w;
 
 use actions::*;
 use ask::{ask, Ask};
+use imgcore::Phase;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -31,7 +32,7 @@ use windows_sys::Win32::UI::Controls::{
     InitCommonControlsEx, DRAWITEMSTRUCT, ICC_LISTVIEW_CLASSES, ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, LVN_ITEMCHANGED, NMHDR, PBM_SETPOS,
 };
 use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_F5};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, SetFocus, VK_F5};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const APP_TITLE: &str = "Image Rescue";
@@ -68,6 +69,7 @@ const ID_NAV: i32 = 200;
 const WM_JOB_PROGRESS: u32 = WM_APP + 1;
 const WM_JOB_MESSAGE: u32 = WM_APP + 2;
 const WM_JOB_DONE: u32 = WM_APP + 3;
+const WM_JOB_DAMAGE: u32 = WM_APP + 9;
 const WM_IMAGES: u32 = WM_APP + 4;
 const WM_STARTED: u32 = WM_APP + 10;
 
@@ -311,6 +313,10 @@ struct Running {
     stage: Option<Stage>,
     stage_start: Instant,
     close_after: bool,
+    /// Set while a disk with bad sectors (or one that does not answer) is read.
+    damage: Option<(imgcore::DamageStatus, Arc<imgcore::Damage>)>,
+    /// The user was asked whether to go on with the damaged areas.
+    asked: bool,
 }
 
 struct App {
@@ -375,6 +381,10 @@ impl JobUi for GuiUi {
     fn cancel_flag(&self) -> Arc<AtomicBool> {
         self.cancel.clone()
     }
+    fn damage(&self, status: &imgcore::DamageStatus, damage: &Arc<imgcore::Damage>) {
+        let b = Box::new((status.clone(), damage.clone()));
+        unsafe { PostMessageW(self.hwnd as HWND, WM_JOB_DAMAGE, 0, Box::into_raw(b) as isize) };
+    }
 }
 
 type JobFn = Box<dyn FnOnce(&GuiUi) -> Result<String, String> + Send>;
@@ -387,7 +397,7 @@ fn start_job(kind: JobKind, what: &str, f: JobFn) {
         let cancel = Arc::new(AtomicBool::new(false));
         // Waiting for a lost network folder stops on Cancel too.
         imgcore::retry::set_cancel(cancel.clone());
-        a.job = Some(Running { kind, cancel: cancel.clone(), stage: None, stage_start: Instant::now(), close_after: false });
+        a.job = Some(Running { kind, cancel: cancel.clone(), stage: None, stage_start: Instant::now(), close_after: false, damage: None, asked: false });
         a.has_result = false;
         append_line(a.c.log, "");
         append_line(a.c.log, &format!("=== {what}"));
@@ -451,6 +461,9 @@ fn on_progress(stage: Stage, done: u64, total: u64) {
             j.stage = Some(stage);
             j.stage_start = Instant::now();
         }
+        if j.damage.is_some() {
+            return; // `on_damage` says more
+        }
         let pos = if total > 0 { (done as u128 * 1000 / total as u128) as usize } else { 0 };
         let (text, pct) = progress_text(stage, done, total, j.stage_start.elapsed().as_secs_f64());
         send(a.c.bar, PBM_SETPOS, pos, 0);
@@ -459,9 +472,73 @@ fn on_progress(stage: Stage, done: u64, total: u64) {
     });
 }
 
+/// The disk being read is damaged: shows how it goes, and asks once whether to go on after
+/// everything healthy is saved.
+fn on_damage(hwnd: HWND, st: imgcore::DamageStatus, d: Arc<imgcore::Damage>) {
+    let trying = st.phase == Phase::Damaged && !st.in_place;
+    let free = unsafe { IsWindowEnabled(hwnd) } != 0;
+    let ask_now = with_app(|a| {
+        let Some(j) = &mut a.job else { return false };
+        if j.cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        // Not on top of another question.
+        let first_question = trying && !j.asked && free;
+        j.asked |= first_question;
+        // Reading is over: from here on the usual progress is shown.
+        let over = st.phase == Phase::Done;
+        j.damage = (!over && st.phase != Phase::Healthy).then(|| (st.clone(), d.clone()));
+        let checking = j.stage.is_some_and(|s| s != Stage::Backup);
+        if !(over && checking) {
+            update_text(a.c.detail, &wincore::damage::status_text(&st));
+            if !st.in_place && st.total > 0 {
+                nav_note(a, &format!("{}%", wincore::damage::percent(st.saved, st.total) as u32));
+                send(a.c.bar, PBM_SETPOS, (st.saved as u128 * 1000 / st.total as u128) as usize, 0);
+            }
+        }
+        first_question
+    });
+    if !trying && st.phase != Phase::Gone {
+        ask::dismiss();
+    }
+    if ask_now == Some(true) {
+        ask_damaged(hwnd, &st, &d);
+    }
+}
+
+/// Finish now, or keep trying the damaged areas? Not answered: the time limit stays.
+pub fn ask_damaged(hwnd: HWND, st: &imgcore::DamageStatus, d: &imgcore::Damage) {
+    let left = st.total.saturating_sub(st.saved);
+    let body = format!(
+        "{:.2}% of the data is saved. The other {} are in damaged areas of the disk.\n\n\
+         Reading those may take hours and can make a failing disk worse, but may still save some of the data. It is being tried now.\n\n\
+         \"Finish now\" completes the job with what is saved and tells you which files are damaged. \
+         \"Keep trying\" goes on until every place was tried.{}",
+        wincore::damage::percent(st.saved, st.total),
+        fmt_bytes(left),
+        st.left.map_or(String::new(), |l| format!(" Without an answer it finishes by itself in {}.", fmt_dur(l.as_secs_f64())))
+    );
+    match ask::ask3(hwnd, &Ask { title: "Everything that reads well is saved. Keep trying the damaged areas?", body: &body, warnings: &[], yes: "Finish now", no: "Keep trying", danger: false }) {
+        Some(true) => {
+            d.finish.store(true, Ordering::Relaxed);
+            log_line("finishing with what is saved");
+        }
+        Some(false) => {
+            d.no_limit.store(true, Ordering::Relaxed);
+            log_line("the damaged areas are tried without a time limit (\"Stop...\" can finish it earlier)");
+        }
+        None => {}
+    }
+}
+
+/// Only damaged areas are left to read: the job can be finished with what is saved.
+pub fn trying_damaged() -> Option<(imgcore::DamageStatus, Arc<imgcore::Damage>)> {
+    with_app(|a| a.job.as_ref().and_then(|j| j.damage.clone())).flatten().filter(|(s, d)| s.healthy_saved && !d.finish.load(Ordering::Relaxed))
+}
+
 fn on_done(kind: JobKind, r: Result<String, String>) {
+    ask::dismiss();
     let offer = HW_OFFER.lock().unwrap().take();
-    let bad = BAD_OFFER.lock().unwrap().take();
     let quiet = kind == JobKind::Drivers && r.is_ok();
     let ok = r.is_ok();
     let (hwnd, close) = with_app(|a| {
@@ -481,7 +558,7 @@ fn on_done(kind: JobKind, r: Result<String, String>) {
         };
         let warned = ok && text.contains("WARNING");
         set_role(a.c.headline, if ok && !warned { Role::Good } else { Role::Warning });
-        set_text(a.c.headline, &format!("{}: {}", if warned { "Done, with warnings" } else { head }, get_text(a.c.headline)));
+        set_text(a.c.headline, &format!("{}: {}", if ok && text.contains(wincore::jobs::UNREADABLE) { "Completed with unreadable areas" } else if warned { "Done, with warnings" } else { head }, get_text(a.c.headline)));
         set_text(a.c.detail, "");
         set_text(a.c.result, &text.replace('\n', "\r\n"));
         a.has_result = !quiet;
@@ -517,16 +594,6 @@ fn on_done(kind: JobKind, r: Result<String, String>) {
             FlashWindow(hwnd, 1);
         }
     }
-    if let Some((n, out, preset, mr)) = bad.filter(|_| !ok) {
-        let body = format!(
-            "Disk {n} has areas that cannot be read, so it may be failing. The backup can be made again without them: \
-             everything that can be read is saved, the unreadable places are stored as zeros and listed in the result."
-        );
-        if ask(hwnd, &Ask { title: "Back up without the unreadable parts?", body: &body, warnings: &[], yes: "Back up again", no: "Not now", danger: false }) {
-            start_backup(n, out, preset, mr, true);
-        }
-        return;
-    }
     if let (true, Some(n), JobKind::Restore | JobKind::Clone) = (ok, offer, kind) {
         let body = format!(
             "The disk was written, but the Windows on disk {n} may not start on this PC (the warnings are on the \"{ACTIVITY}\" page).\n\n\
@@ -541,9 +608,6 @@ fn on_done(kind: JobKind, r: Result<String, String>) {
 
 /// Restore / clone ended with boot warnings for disk n: offer "Add drivers for this PC" (set on the worker thread).
 static HW_OFFER: Mutex<Option<u32>> = Mutex::new(None);
-
-/// A backup stopped at an unreadable sector: offer to repeat it without those sectors.
-pub static BAD_OFFER: Mutex<Option<(u32, PathBuf, wincore::jobs::Preset, u8)>> = Mutex::new(None);
 
 // ---------------------------------------------------------------- disks
 
@@ -1297,7 +1361,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             on_command(hwnd, (wp & 0xFFFF) as i32, ((wp >> 16) & 0xFFFF) as u32);
             0
         }
-        WM_JOB_PROGRESS | WM_JOB_MESSAGE | WM_JOB_DONE | WM_IMAGES => {
+        WM_JOB_PROGRESS | WM_JOB_MESSAGE | WM_JOB_DAMAGE | WM_JOB_DONE | WM_IMAGES => {
             // If the state is busy (a modal box is up), try again shortly instead of dropping it.
             let busy = APP.with(|a| a.try_borrow_mut().is_err());
             if busy {
@@ -1312,6 +1376,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 WM_JOB_MESSAGE => {
                     let b = Box::from_raw(lp as *mut String);
                     log_line(&b);
+                }
+                WM_JOB_DAMAGE => {
+                    let b = Box::from_raw(lp as *mut (imgcore::DamageStatus, Arc<imgcore::Damage>));
+                    on_damage(hwnd, b.0, b.1);
                 }
                 WM_IMAGES => show_images(*Box::from_raw(lp as *mut Vec<ImageEntry>)),
                 _ => {

@@ -1,6 +1,7 @@
 //! Reading the source disk: the `BlockSource` abstraction and the extent stream that
 //! turns Data extents into the used stream S while detecting long runs of zeros.
 
+use crate::damaged::{read_ranges, Damage, Phase};
 use crate::error::{Error, Result};
 use crate::format::{Extent, ExtentKind};
 use std::fs::File;
@@ -12,6 +13,11 @@ use std::sync::{Arc, Mutex};
 pub trait BlockSource: Send {
     fn size(&self) -> u64;
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
+    /// Opens the source again after it went away (`damaged::SourceGone`). `Unsupported` = it
+    /// will never come back, `Interrupted` = cancelled; other errors = not back yet.
+    fn reopen(&mut self) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// A plain file (raw image, VHD-style flat file) used as a source.
@@ -102,164 +108,172 @@ fn push_extent(out: &mut Vec<Extent>, offset: u64, len: u64, kind: ExtentKind) {
     out.push(Extent { offset, len, kind });
 }
 
-/// Shared handle to the final extent list the stream builds as it reads.
-pub type SharedExtents = Arc<Mutex<Vec<Extent>>>;
-
-/// `Read` over the used stream S. Reads every Data extent from the source in order,
-/// removes long zero runs (recording them as Zero extents) and records the final
-/// extent list in `out`.
-pub struct ExtentStream {
-    src: Box<dyn BlockSource>,
-    input: std::vec::IntoIter<Extent>,
-    cur: Option<(u64, u64)>, // (next offset to read, remaining bytes)
-    zero_run: u64,
-    zero_run_off: u64,
-    zero_emitted: bool,
-    seg: Vec<u8>,
+/// Turns what is read into the used stream S: long zero runs become Zero extents, the rest is
+/// data. Works on one stretch of adjoining pieces at a time.
+struct ZeroFilter {
+    next: u64,
+    run: u64,
+    run_off: u64,
+    run_known: bool,
     ready: Vec<u8>,
-    ready_pos: usize,
-    out: SharedExtents,
-    done: bool,
+    extents: Vec<Extent>,
 }
 
-impl ExtentStream {
-    pub fn new(src: Box<dyn BlockSource>, extents: Vec<Extent>) -> (ExtentStream, SharedExtents) {
-        let out: SharedExtents = Arc::new(Mutex::new(Vec::new()));
-        (
-            ExtentStream {
-                src,
-                input: extents.into_iter(),
-                cur: None,
-                zero_run: 0,
-                zero_run_off: 0,
-                zero_emitted: false,
-                seg: vec![0u8; SEGMENT],
-                ready: Vec::with_capacity(SEGMENT),
-                ready_pos: 0,
-                out: out.clone(),
-                done: false,
-            },
-            out,
-        )
-    }
-
-    fn flush_pending_zeros_as_data(&mut self) {
-        if self.zero_run > 0 && !self.zero_emitted {
-            let n = self.zero_run as usize;
-            self.ready.resize(self.ready.len() + n, 0);
-            push_extent(
-                &mut self.out.lock().unwrap(),
-                self.zero_run_off,
-                self.zero_run,
-                ExtentKind::Data,
-            );
+impl ZeroFilter {
+    /// Ends a stretch: a zero run too short for a Zero extent is data.
+    fn end(&mut self) {
+        if self.run > 0 && !self.run_known {
+            self.ready.resize(self.ready.len() + self.run as usize, 0);
+            push_extent(&mut self.extents, self.run_off, self.run, ExtentKind::Data);
         }
-        self.zero_run = 0;
-        self.zero_emitted = false;
+        self.run = 0;
+        self.run_known = false;
     }
 
-    /// Produces more data into `ready`. Returns false when the input is exhausted.
-    fn fill(&mut self) -> io::Result<bool> {
-        self.ready.clear();
-        self.ready_pos = 0;
-        loop {
-            let (pos, remaining) = match self.cur {
-                Some(c) => c,
-                None => match self.input.next() {
-                    None => return Ok(false),
-                    Some(e) if e.kind != ExtentKind::Data => {
-                        push_extent(&mut self.out.lock().unwrap(), e.offset, e.len, e.kind);
-                        continue;
-                    }
-                    Some(e) => {
-                        self.cur = Some((e.offset, e.len));
-                        self.zero_run = 0;
-                        self.zero_emitted = false;
-                        (e.offset, e.len)
-                    }
-                },
-            };
-            let take = (remaining as usize).min(SEGMENT);
-            self.src.read_at(pos, &mut self.seg[..take])?;
-            let mut at = 0usize;
-            while at < take {
-                let n = BLOCK.min(take - at);
-                let is_zero = self.seg[at..at + n] == ZEROS[..n];
-                let disk_off = pos + at as u64;
-                if is_zero {
-                    if self.zero_run == 0 {
-                        self.zero_run_off = disk_off;
-                    }
-                    self.zero_run += n as u64;
-                    if self.zero_emitted {
-                        push_extent(&mut self.out.lock().unwrap(), disk_off, n as u64, ExtentKind::Zero);
-                    } else if self.zero_run >= ZERO_RUN_MIN {
-                        self.zero_emitted = true;
-                        push_extent(
-                            &mut self.out.lock().unwrap(),
-                            self.zero_run_off,
-                            self.zero_run,
-                            ExtentKind::Zero,
-                        );
-                    }
-                } else {
-                    self.flush_pending_zeros_as_data();
-                    self.ready.extend_from_slice(&self.seg[at..at + n]);
-                    push_extent(&mut self.out.lock().unwrap(), disk_off, n as u64, ExtentKind::Data);
+    fn push(&mut self, mut off: u64, data: &[u8]) {
+        for b in data.chunks(BLOCK) {
+            let n = b.len() as u64;
+            if *b == ZEROS[..b.len()] {
+                if self.run == 0 {
+                    self.run_off = off;
                 }
-                at += n;
-            }
-            let remaining = remaining - take as u64;
-            if remaining == 0 {
-                self.flush_pending_zeros_as_data();
-                self.cur = None;
+                self.run += n;
+                if self.run_known {
+                    push_extent(&mut self.extents, off, n, ExtentKind::Zero);
+                } else if self.run >= ZERO_RUN_MIN {
+                    self.run_known = true;
+                    push_extent(&mut self.extents, self.run_off, self.run, ExtentKind::Zero);
+                }
             } else {
-                self.cur = Some((pos + take as u64, remaining));
+                self.end();
+                self.ready.extend_from_slice(b);
+                push_extent(&mut self.extents, off, n, ExtentKind::Data);
             }
-            if !self.ready.is_empty() {
-                return Ok(true);
-            }
-            // Segment was all zero-run: keep going.
+            off += n;
         }
+        self.next = off;
     }
 }
 
-/// Runs an `ExtentStream` on its own thread, up to `depth` blocks (1 MiB) ahead of the reader.
+struct Piece {
+    /// Disk offset of a new segment that starts with this piece.
+    segment: Option<u64>,
+    data: Vec<u8>,
+}
+
+/// `Read` over the used stream S, read ahead on its own thread. A healthy disk gives one segment
+/// with everything in disk order. After a bad sector, areas arrive out of order: each one is a
+/// segment of its own (`next_segment`), to be put in disk order by its offset at the end.
 /// Dropping it stops and joins the thread, so the source is closed afterwards.
-pub struct ReadAhead {
-    rx: Option<Receiver<io::Result<Vec<u8>>>>,
+pub(crate) struct UsedStream {
+    rx: Option<Receiver<io::Result<Piece>>>,
     thread: Option<std::thread::JoinHandle<()>>,
+    damage: Option<Arc<Damage>>,
     cur: Vec<u8>,
     pos: usize,
+    next: Option<Piece>,
+    found: Arc<Mutex<Vec<Extent>>>,
+    other: Vec<Extent>,
 }
 
-impl ReadAhead {
-    pub fn new(mut stream: ExtentStream, depth: usize) -> ReadAhead {
+impl UsedStream {
+    /// Reads up to `depth` pieces ahead.
+    pub fn new(mut src: Box<dyn BlockSource>, extents: Vec<Extent>, damage: Option<Arc<Damage>>, depth: usize) -> UsedStream {
         let (tx, rx) = sync_channel(depth);
-        let thread = std::thread::spawn(move || loop {
-            let item = match stream.fill() {
-                Ok(true) => Ok(std::mem::replace(&mut stream.ready, Vec::with_capacity(SEGMENT))),
-                Ok(false) => return,
+        let found: Arc<Mutex<Vec<Extent>>> = Arc::default();
+        let (data, other): (Vec<Extent>, Vec<Extent>) = extents.into_iter().partition(|e| e.kind == ExtentKind::Data);
+        let ranges: Vec<(u64, u64)> = data.iter().map(|e| (e.offset, e.len)).collect();
+        let (d, f) = (damage.clone(), found.clone());
+        let thread = std::thread::spawn(move || {
+            let mut z = ZeroFilter { next: 0, run: 0, run_off: 0, run_known: false, ready: Vec::new(), extents: Vec::new() };
+            let mut segment = Some(0);
+            let stopped = || io::Error::from(io::ErrorKind::BrokenPipe);
+            let r = read_ranges(&mut *src, &ranges, SEGMENT, d.as_deref(), &mut |at, b| {
+                if at != z.next {
+                    z.end();
+                    if d.as_ref().is_some_and(|d| d.status().phase != Phase::Healthy) {
+                        if !z.ready.is_empty() {
+                            tx.send(Ok(Piece { segment: segment.take(), data: std::mem::take(&mut z.ready) })).map_err(|_| stopped())?;
+                        }
+                        segment = Some(at);
+                    }
+                }
+                z.push(at, b);
+                if !z.ready.is_empty() {
+                    let data = std::mem::replace(&mut z.ready, Vec::with_capacity(SEGMENT));
+                    tx.send(Ok(Piece { segment: segment.take(), data })).map_err(|_| stopped())?;
+                }
+                Ok(())
+            });
+            z.end();
+            *f.lock().unwrap() = z.extents;
+            let last = match r {
+                Ok(()) if z.ready.is_empty() => return,
+                Ok(()) => Ok(Piece { segment: segment.take(), data: z.ready }),
                 Err(e) => Err(e),
             };
-            let failed = item.is_err();
-            if tx.send(item).is_err() || failed {
-                return;
-            }
+            let _ = tx.send(last);
         });
-        ReadAhead { rx: Some(rx), thread: Some(thread), cur: Vec::new(), pos: 0 }
+        UsedStream { rx: Some(rx), thread: Some(thread), damage, cur: Vec::new(), pos: 0, next: None, found, other }
+    }
+
+    fn receive(&mut self) -> io::Result<Option<Piece>> {
+        self.rx.as_ref().and_then(|rx| rx.recv().ok()).transpose()
+    }
+
+    /// Goes to the next segment (the current one must be read to its end): its disk offset, or
+    /// None when all is read.
+    pub fn next_segment(&mut self) -> io::Result<Option<u64>> {
+        if self.next.is_none() {
+            self.next = self.receive()?;
+        }
+        Ok(self.next.take().map(|p| {
+            self.cur = p.data;
+            self.pos = 0;
+            p.segment.unwrap_or(0)
+        }))
+    }
+
+    /// The final extent list, once everything is read: unreadable ranges are Zero.
+    pub fn extents(mut self) -> Vec<Extent> {
+        self.join();
+        let mut all = std::mem::take(&mut self.other);
+        all.append(&mut self.found.lock().unwrap());
+        if let Some(d) = &self.damage {
+            all.extend(d.lost().into_iter().map(|(o, l)| Extent::new(o, l, ExtentKind::Zero)));
+        }
+        all.sort_unstable_by_key(|e| e.offset);
+        let mut out = Vec::with_capacity(all.len());
+        for e in all {
+            push_extent(&mut out, e.offset, e.len, e.kind);
+        }
+        out
+    }
+
+    fn join(&mut self) {
+        self.rx = None;
+        if let Some(d) = &self.damage {
+            d.abort();
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
     }
 }
 
-impl Read for ReadAhead {
+impl Read for UsedStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
+        if buf.is_empty() || self.next.is_some() {
             return Ok(0);
         }
         while self.pos == self.cur.len() {
-            match self.rx.as_ref().and_then(|rx| rx.recv().ok()) {
-                Some(b) => {
-                    self.cur = b?;
+            match self.receive()? {
+                Some(p) if p.segment.is_some() => {
+                    self.next = Some(p);
+                    return Ok(0);
+                }
+                Some(p) => {
+                    self.cur = p.data;
                     self.pos = 0;
                 }
                 None => return Ok(0),
@@ -272,28 +286,10 @@ impl Read for ReadAhead {
     }
 }
 
-impl Drop for ReadAhead {
+impl Drop for UsedStream {
     fn drop(&mut self) {
-        self.rx = None;
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        self.join();
     }
-}
-
-/// Unreadable ranges of the source `(offset, length)`, in the order found.
-pub type BadRanges = Arc<Mutex<Vec<(u64, u64)>>>;
-
-/// Wraps a source with bad sectors: a failed read is repeated in smaller and smaller pieces, so
-/// only the sectors that really cannot be read are lost. They read as zeros and are recorded.
-/// Only errors that mean "bad sector" are handled; a source that went away, or more than
-/// `limit` unreadable bytes, still fails.
-pub struct BadSectorSource<S: BlockSource> {
-    inner: S,
-    sector: usize,
-    limit: u64,
-    bad: BadRanges,
-    lost: u64,
 }
 
 /// Errors that mean the medium could not be read at that place: 23 CRC, 27 sector not found,
@@ -314,82 +310,3 @@ impl std::fmt::Display for BadSector {
 }
 
 impl std::error::Error for BadSector {}
-
-impl<S: BlockSource> BadSectorSource<S> {
-    pub fn new(inner: S, sector: u32, limit: u64) -> (BadSectorSource<S>, BadRanges) {
-        let bad = BadRanges::default();
-        (BadSectorSource { inner, sector: sector.max(512) as usize, limit, bad: bad.clone(), lost: 0 }, bad)
-    }
-
-    fn read_split(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        let e = match self.inner.read_at(offset, buf) {
-            Ok(()) => return Ok(()),
-            Err(e) if is_bad_sector(&e) => e,
-            Err(e) => return Err(e),
-        };
-        let step = match buf.len() {
-            n if n > 64 << 10 => 64 << 10,
-            n if n > self.sector => self.sector,
-            n => {
-                // One sector: two more tries, then it is lost.
-                for _ in 0..2 {
-                    if self.inner.read_at(offset, buf).is_ok() {
-                        return Ok(());
-                    }
-                }
-                buf.fill(0);
-                self.lost += n as u64;
-                let mut g = self.bad.lock().unwrap();
-                match g.last_mut() {
-                    Some(l) if l.0 + l.1 == offset => l.1 += n as u64,
-                    _ => g.push((offset, n as u64)),
-                }
-                if self.lost > self.limit {
-                    return Err(io::Error::other(format!("too much of the disk is unreadable (more than {} bytes): {e}", self.limit)));
-                }
-                return Ok(());
-            }
-        };
-        // Pieces start on multiples of `step`.
-        let mut at = 0usize;
-        while at < buf.len() {
-            let to_edge = step - (offset + at as u64) as usize % step;
-            let n = to_edge.min(buf.len() - at);
-            self.read_split(offset + at as u64, &mut buf[at..at + n])?;
-            at += n;
-        }
-        Ok(())
-    }
-}
-
-impl<S: BlockSource> BlockSource for BadSectorSource<S> {
-    fn size(&self) -> u64 {
-        self.inner.size()
-    }
-    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        self.read_split(offset, buf)
-    }
-}
-
-impl Read for ExtentStream {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        loop {
-            if self.ready_pos < self.ready.len() {
-                let n = (self.ready.len() - self.ready_pos).min(buf.len());
-                buf[..n].copy_from_slice(&self.ready[self.ready_pos..self.ready_pos + n]);
-                self.ready_pos += n;
-                return Ok(n);
-            }
-            if self.done {
-                return Ok(0);
-            }
-            if !self.fill()? {
-                self.done = true;
-                return Ok(0);
-            }
-        }
-    }
-}

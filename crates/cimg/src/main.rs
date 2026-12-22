@@ -21,6 +21,8 @@ USAGE:
   cimg vhd-detach <path.vhdx>
   cimg rescue-iso <out.iso> [--bootex] [--drivers <folder>] [--no-pc-drivers]   (WinPE rescue ISO; needs the ADK;
                                         this PC's storage/network drivers missing in WinPE are added unless --no-pc-drivers)
+  cimg backup <disk#> <out.cimg|out.mrimg> [--no-vss] [--preset fast|balanced|max|ultra] [--mr-compression none|medium|high]
+                     [--no-verify] [--damaged-minutes N]   (N: how long bad areas of a failing disk are tried once the rest is saved; normally 120)
   cimg clone <src#> <dst#> [--yes] [--grow PART#] [--no-vss] [--allow-physical] [--zero-unallocated] [--no-readback]   (disk to disk, no image file; dry run without --yes)
                      [--shrink <PART#|auto> [--work <folder>]]   (target smaller than the source: GPT only; also for restore-disk of .mrimg)
   cimg export-vhdx <image.cimg> <out.vhdx> [--browse]   (restore into a new VHDX; --browse attaches it read-only)
@@ -102,7 +104,7 @@ fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 }
 
 fn positional(args: &[String]) -> Vec<&String> {
-    let value_flags = ["--disk", "--preset", "--threads", "--pack-mib", "--cdc", "--level", "--window-log", "--target-size", "--grow", "--sector", "--drivers", "--shrink", "--work", "--user", "--password", "--letter", "--mr-compression"];
+    let value_flags = ["--disk", "--preset", "--threads", "--pack-mib", "--cdc", "--level", "--window-log", "--target-size", "--grow", "--sector", "--drivers", "--shrink", "--work", "--user", "--password", "--letter", "--mr-compression", "--damaged-minutes"];
     let mut out = Vec::new();
     let mut skip = false;
     for a in args {
@@ -409,7 +411,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
         "plan" | "backup" => {
             // cimg plan <disk#> [--no-vss]
-            // cimg backup <disk#> <out.cimg|out.mrimg> [--no-vss] [--skip-bad-sectors] [--preset ..] [--mr-compression none|medium|high] [--no-verify]
+            // cimg backup <disk#> <out.cimg|out.mrimg> [--no-vss] [--damaged-minutes N] [--preset ..] [--mr-compression none|medium|high] [--no-verify]
             let want = if cmd == "plan" { 1 } else { 2 };
             if pos.len() != want {
                 return Err(USAGE.into());
@@ -433,7 +435,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                             "high" => 2,
                             _ => return Err("unknown --mr-compression (none|medium|high)".into()),
                         },
-                        skip_bad: flag(rest, "--skip-bad-sectors"),
+                        damaged_limit: damaged_limit(rest)?,
                     },
                     &ui,
                 )?;
@@ -893,6 +895,14 @@ fn delta_opt(rest: &[String], default: bool) -> bool {
     }
 }
 
+/// How long damaged places of a failing disk are tried once the rest is saved.
+fn damaged_limit(rest: &[String]) -> Result<std::time::Duration, Box<dyn std::error::Error>> {
+    match opt(rest, "--damaged-minutes") {
+        Some(v) => Ok(std::time::Duration::from_secs(60 * v.parse::<u32>().map_err(|_| "--damaged-minutes wants a number of minutes")? as u64)),
+        None => Ok(wincore::damage::LIMIT),
+    }
+}
+
 fn grow_opt(rest: &[String]) -> Result<Option<u32>, Box<dyn std::error::Error>> {
     match opt(rest, "--grow") {
         Some(v) => Ok(Some(v.parse().map_err(|_| "--grow wants a partition number")?)),
@@ -904,6 +914,8 @@ fn grow_opt(rest: &[String]) -> Result<Option<u32>, Box<dyn std::error::Error>> 
 struct CliUi {
     printer: std::sync::Mutex<(Option<wincore::jobs::Stage>, Box<dyn FnMut(u64, u64) + Send>)>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// When the state of a damaged disk was last printed.
+    told: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 impl CliUi {
@@ -911,6 +923,7 @@ impl CliUi {
         CliUi {
             printer: std::sync::Mutex::new((None, Box::new(|_, _| {}))),
             cancel: Default::default(),
+            told: Default::default(),
         }
     }
 }
@@ -928,6 +941,13 @@ impl wincore::jobs::JobUi for CliUi {
     }
     fn message(&self, text: &str) {
         println!("{text}");
+    }
+    fn damage(&self, st: &imgcore::DamageStatus, _: &std::sync::Arc<imgcore::Damage>) {
+        let mut g = self.told.lock().unwrap();
+        if g.is_none_or(|t| t.elapsed().as_secs() >= 15) {
+            *g = Some(std::time::Instant::now());
+            println!("{}", wincore::damage::status_text(st).replace('\n', ". "));
+        }
     }
     fn cancel_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
         self.cancel.clone()

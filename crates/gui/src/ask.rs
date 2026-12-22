@@ -11,6 +11,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 const CLASS: &str = "ImageRescueAsk";
 const ID_YES: i32 = 100;
 const ID_NO: i32 = 2;
+/// "No" of `ask3`: not the id that Esc sends.
+const ID_NO3: i32 = 101;
 
 pub struct Ask<'a> {
     pub title: &'a str,
@@ -31,13 +33,16 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_COMMAND => {
             let yes = GetDlgItem(h, ID_YES);
             let answer = match (wp & 0xFFFF) as i32 {
-                ID_YES => true,
+                ID_YES => Some(true),
                 // Enter without a pushed button: only the focused button counts.
-                1 => GetFocus() == yes,
-                ID_NO => false,
+                1 => Some(GetFocus() == yes),
+                ID_NO3 => Some(false),
+                // Esc in `ask3` is no answer.
+                ID_NO if GetDlgItem(h, ID_NO).is_null() => None,
+                ID_NO => Some(false),
                 _ => return 0,
             };
-            let p = GetWindowLongPtrW(h, GWLP_USERDATA) as *const Cell<bool>;
+            let p = GetWindowLongPtrW(h, GWLP_USERDATA) as *const Cell<Option<bool>>;
             if !p.is_null() {
                 (*p).set(answer);
             }
@@ -62,8 +67,30 @@ pub fn register() {
     unsafe { RegisterClassExW(&wc) };
 }
 
+thread_local! {
+    /// The open question of `ask3`, so that it can be taken back.
+    static OPEN: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+/// Closes an open `ask3` question without an answer (it no longer matters).
+pub fn dismiss() {
+    let h = OPEN.replace(std::ptr::null_mut());
+    if !h.is_null() {
+        unsafe { DestroyWindow(h) };
+    }
+}
+
 /// Asks and waits. Closing the window or Esc = no; "no" has the keyboard focus.
 pub fn ask(owner: HWND, a: &Ask) -> bool {
+    question(owner, a, false) == Some(true)
+}
+
+/// Like `ask`, but closing the window is no answer (None), and `dismiss` closes it.
+pub fn ask3(owner: HWND, a: &Ask) -> Option<bool> {
+    question(owner, a, true)
+}
+
+fn question(owner: HWND, a: &Ask, open: bool) -> Option<bool> {
     let s = dpi_scale(owner);
     let px = |v: f32| (v * s).round() as i32;
     let f = theme::fonts(s);
@@ -85,7 +112,7 @@ pub fn ask(owner: HWND, a: &Ask) -> bool {
         body_h = body_h.min(room - warn_h);
     }
     let client_h = rest + body_h + warn_h;
-    let answer = Cell::new(false);
+    let answer: Cell<Option<bool>> = Cell::new(None);
     unsafe {
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
         let mut r = RECT { left: 0, top: 0, right: w, bottom: client_h };
@@ -98,15 +125,15 @@ pub fn ask(owner: HWND, a: &Ask) -> bool {
         let (class, caption) = (wide(CLASS), wide(crate::APP_TITLE));
         let h = CreateWindowExW(WS_EX_DLGMODALFRAME, class.as_ptr(), caption.as_ptr(), style, x, y, ww, hh, owner, std::ptr::null_mut(), hinstance(), std::ptr::null());
         if h.is_null() {
-            return false;
+            return None;
         }
-        SetWindowLongPtrW(h, GWLP_USERDATA, &answer as *const Cell<bool> as isize);
+        SetWindowLongPtrW(h, GWLP_USERDATA, &answer as *const Cell<Option<bool>> as isize);
         let block = |t: &str| if scroll { edit(h, &t.replace('\n', "\r\n"), 0, true) } else { label(h, t) };
         let title = label(h, a.title);
         let body = block(a.body);
         let warning = (!warn.is_empty()).then(|| block(&warn));
         let yes = button(h, a.yes, ID_YES);
-        let no = button(h, a.no, ID_NO);
+        let no = button(h, a.no, if open { ID_NO3 } else { ID_NO });
         set_font_all(h, f.body);
         send(title, WM_SETFONT, f.title as usize, 1);
         theme::set_role(yes, if a.danger { Role::Danger } else { Role::Primary });
@@ -126,6 +153,9 @@ pub fn ask(owner: HWND, a: &Ask) -> bool {
         let (yw, nw) = (bw(a.yes), bw(a.no));
         place(no, w - m - nw, y, nw, px(32.0));
         place(yes, w - m - nw - px(8.0) - yw, y, yw, px(32.0));
+        if open {
+            OPEN.set(h);
+        }
         EnableWindow(owner, 0);
         ShowWindow(h, SW_SHOW);
         SetFocus(no);
@@ -135,6 +165,9 @@ pub fn ask(owner: HWND, a: &Ask) -> bool {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+        }
+        if open {
+            OPEN.set(std::ptr::null_mut());
         }
         EnableWindow(owner, 1);
         SetForegroundWindow(owner);

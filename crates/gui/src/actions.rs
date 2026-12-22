@@ -90,13 +90,17 @@ pub fn act_backup(hwnd: HWND) {
         return;
     }
     let msg = format!(
-        "{} {}, {}\n\nSave to: {}\nFile type: {}. Compression: {}.\n\nIn use on the disk: {}. Free at the destination: {}.\n\n\
+        "{} {}, {}\n\nSave to: {}\nFile type: {}. Compression: {}.\n\nIn use on the disk: {}. Free at the destination: {}.\nCondition of the disk: {}.\n\n\
          The disk is only read{}. The backup is checked for damage afterwards.{}",
         d.vendor, d.model, fmt_bytes(d.size), out.display(),
         if mr { "Macrium Reflect (.mrimg)" } else { "Image Rescue (.cimg)" },
         if mr { if mr_compression == 1 { "Medium" } else { "High" } } else { names[preset.min(3)] },
         fmt_bytes(check.used),
         check.free.map(fmt_bytes).unwrap_or_else(|| "unknown".into()),
+        match &check.health {
+            wincore::damage::Health::Problems(_) => "it reports problems, see below".into(),
+            h => h.text(),
+        },
         if pe { "" } else { " (through a snapshot, so you can keep working)" },
         if out.exists() { " The older backup of this name is replaced only after that; until then both need space." } else { "" }
     );
@@ -104,22 +108,17 @@ pub fn act_backup(hwnd: HWND) {
     if !ask(hwnd, &Ask { title: &format!("Back up disk {}?", d.number), body: msg.trim(), warnings: &warnings, yes: "Back up", no: "Cancel", danger: false }) {
         return;
     }
-    start_backup(d.number, out, presets[preset.min(3)], mr_compression, false);
+    start_backup(d.number, out, presets[preset.min(3)], mr_compression);
 }
 
-/// Starts a backup job. `skip_bad`: go on over unreadable sectors (they are listed in the result).
-pub fn start_backup(n: u32, out: PathBuf, p: wincore::jobs::Preset, mr_compression: u8, skip_bad: bool) {
+fn start_backup(n: u32, out: PathBuf, p: wincore::jobs::Preset, mr_compression: u8) {
     let pe = wincore::pe::is_winpe();
     start_job(
         JobKind::Backup,
         &format!("Back up disk {n} to {}", out.display()),
         Box::new(move |ui| {
-            let o = wincore::jobs::BackupOptions { preset: p, snapshot: !pe, verify: true, mr_compression, skip_bad };
-            let r = wincore::jobs::backup(n, &out, &o, ui).inspect_err(|e| {
-                if e.contains(wincore::jobs::BAD_SECTOR_HINT) {
-                    *BAD_OFFER.lock().unwrap() = Some((n, out.clone(), p, mr_compression));
-                }
-            })?;
+            let o = wincore::jobs::BackupOptions { preset: p, snapshot: !pe, verify: true, mr_compression, damaged_limit: wincore::damage::LIMIT };
+            let r = wincore::jobs::backup(n, &out, &o, ui)?;
             let mut s = format!(
                 "Backup finished and checked: {} of data stored in {} ({:.2}x) in {}.\n{}",
                 fmt_bytes(r.data_bytes),
@@ -129,7 +128,7 @@ pub fn start_backup(n: u32, out: PathBuf, p: wincore::jobs::Preset, mr_compressi
                 out.display()
             );
             if let Some(l) = wincore::jobs::unreadable_line(&r.unreadable) {
-                s.push_str(&format!("\n\nWARNING: {l}."));
+                s.push_str(&format!("\n\nWARNING: {l}.\n{}\nThe whole list is in {}.backup.log.", r.damage.join("\n"), out.display()));
             }
             // Warnings that change what the image is (e.g. BitLocker stored decrypted) belong in the result box.
             for w in r.plan_lines.iter().filter(|l| l.starts_with("warning:") && (l.contains("BitLocker") || l.contains("power cut") || wincore::jobs::spoils_files(l))) {
@@ -513,6 +512,22 @@ pub fn act_cancel(hwnd: HWND) {
     let Some(kind) = with_app(|a| a.job.as_ref().map(|j| j.kind)).flatten() else { return };
     if !can_stop(kind) {
         return;
+    }
+    // Everything healthy is saved: finishing is better than throwing it away.
+    if let Some((st, d)) = trying_damaged() {
+        let body = format!(
+            "{:.2}% of the data is saved; only damaged areas of the disk are left.\n\n\"Finish now\" completes the job with what is saved and tells you which files are damaged.",
+            wincore::damage::percent(st.saved, st.total)
+        );
+        match ask::ask3(hwnd, &Ask { title: "Finish with what is saved?", body: &body, warnings: &[], yes: "Finish now", no: "Give up the job...", danger: false }) {
+            Some(true) => {
+                d.finish.store(true, Ordering::Relaxed);
+                log_line("finishing with what is saved");
+                return;
+            }
+            Some(false) => {}
+            None => return,
+        }
     }
     let (title, body, yes) = stop_question(kind);
     if ask(hwnd, &Ask { title, body, warnings: &[], yes, no: "Keep running", danger: true }) {

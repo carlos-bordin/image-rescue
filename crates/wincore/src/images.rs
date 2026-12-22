@@ -71,6 +71,17 @@ pub fn describe(path: &Path) -> ImageEntry {
     }
     e.windows = windows_line(&meta);
     e.note = consistency_line(&meta);
+    let lost = meta.get("unreadable").map_or(0, |l| l.arr().len());
+    if lost > 0 {
+        let files: u64 = crate::damage::from_meta(&meta).iter().filter_map(|p| Some(p.report.as_ref()?.hits.len() as u64 + p.more)).sum();
+        e.note = format!(
+            "Made from a damaged disk: {lost} area(s) could not be read{}. {}",
+            if files > 0 { format!(", {files} files or folders are damaged") } else { String::new() },
+            e.note
+        )
+        .trim_end()
+        .to_string();
+    }
     e
 }
 

@@ -3,7 +3,10 @@
 use crate::codec::{self, Compression};
 use crate::error::{Error, Result};
 use crate::format::*;
-use crate::source::{validate_extents, BlockSource, ExtentStream, ReadAhead};
+use crate::random::{ImageReader, Maps};
+use crate::reader::Image;
+use crate::damaged::Damage;
+use crate::source::{validate_extents, BlockSource, UsedStream};
 use std::collections::{BTreeMap, HashMap};
 use crate::retry::RetryFile;
 use std::io::BufWriter;
@@ -24,8 +27,13 @@ pub struct CreateOptions {
     pub sector_size: u32,
     pub meta_json: String,
     /// When set, META is made and written after the data instead of before it (for facts known
-    /// only then, such as unreadable sectors); `meta_json` is not used.
-    pub meta_at_end: Option<Arc<dyn Fn() -> String + Send + Sync>>,
+    /// only then, such as unreadable sectors); `meta_json` is not used. When places could not be
+    /// read, it gets a reader for the image as it is so far (to find out which files they are in).
+    #[allow(clippy::type_complexity)]
+    pub meta_at_end: Option<Arc<dyn Fn(Option<&mut ImageReader>) -> String + Send + Sync>>,
+    /// Bad sectors: when set, they are read last, and what stays unreadable is stored as zeros
+    /// (`Damage::lost`); else the first one is an error.
+    pub damage: Option<Arc<Damage>>,
     pub tool: String,
     /// Set to true to stop: create_image returns an error and leaves an unfinished file.
     pub cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -43,6 +51,7 @@ impl Default for CreateOptions {
             sector_size: 512,
             meta_json: "{\"schema\":1}".to_string(),
             meta_at_end: None,
+            damage: None,
             tool: format!("cimg {}", env!("CARGO_PKG_VERSION")),
             cancel: None,
         }
@@ -215,7 +224,8 @@ pub fn create_image(
     let written = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let written_w = written.clone();
     let cancel_w = opts.cancel.clone();
-    let writer_thread = thread::spawn(move || -> Result<(Writer, Vec<PackDirEntry>)> {
+    let damage_w = opts.damage.clone();
+    let write_packs = move || -> Result<(Writer, Vec<PackDirEntry>)> {
         let mut dir = Vec::new();
         let mut pending: BTreeMap<u32, Done> = BTreeMap::new();
         let mut next = 0u32;
@@ -247,20 +257,23 @@ pub fn create_image(
             return Err(Error::Invalid("compression workers ended with packs missing".into()));
         }
         Ok((rw, dir))
+    };
+    let writer_thread = thread::spawn(move || {
+        let r = write_packs();
+        // The image cannot be written: do not go on wearing out a damaged disk for it.
+        if let (Err(_), Some(d)) = (&r, &damage_w) {
+            d.abort();
+        }
+        r
     });
 
     // Producer: chunk S, dedup, build packs.
-    let (stream, shared_extents) = ExtentStream::new(source, extents);
     // Reads the source ahead on its own thread, so reading and chunking overlap.
-    let cdc = fastcdc::v2020::StreamCDC::new(
-        ReadAhead::new(stream, 4),
-        opts.cdc_min as usize,
-        opts.cdc_avg as usize,
-        opts.cdc_max as usize,
-    );
+    let mut stream = UsedStream::new(source, extents, opts.damage.clone(), 4);
     let mut seen: HashMap<[u8; 32], u64> = HashMap::new();
     let mut chunk_lens: Vec<u32> = Vec::new();
-    let mut refs: Vec<u64> = Vec::new();
+    // References per segment (disk offset): one on a healthy disk, else in the order read.
+    let mut segments: Vec<(u64, Vec<u64>)> = Vec::new();
     let mut pack_data: Vec<u8> = Vec::with_capacity(opts.pack_bytes + opts.cdc_max as usize);
     let mut pack_table: Vec<([u8; 32], u32)> = Vec::new();
     let mut pack_first_chunk = 0u64;
@@ -269,56 +282,69 @@ pub fn create_image(
     let mut unique_bytes = 0u64;
     let mut produce_err: Option<Error> = None;
 
-    'outer: for item in cdc {
-        let chunk = match item {
-            Ok(c) => c,
-            Err(fastcdc::v2020::Error::Empty) => break,
-            Err(fastcdc::v2020::Error::IoError(e)) => {
+    'outer: loop {
+        let mut refs: Vec<u64> = Vec::new();
+        let at = match stream.next_segment() {
+            Ok(Some(at)) => at,
+            Ok(None) => break,
+            Err(e) => {
                 produce_err = Some(Error::Io(e));
                 break;
             }
-            Err(e) => {
-                produce_err = Some(Error::Invalid(format!("chunker: {e:?}")));
-                break;
-            }
         };
-        if opts.cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
-            produce_err = Some(Error::Invalid("cancelled".into()));
-            break;
-        }
-        let hash = *blake3::hash(&chunk.data).as_bytes();
-        let id = match seen.get(&hash) {
-            Some(&id) => id,
-            None => {
-                let id = chunk_lens.len() as u64;
-                seen.insert(hash, id);
-                chunk_lens.push(chunk.data.len() as u32);
-                unique_bytes += chunk.data.len() as u64;
-                pack_table.push((hash, chunk.data.len() as u32));
-                pack_data.extend_from_slice(&chunk.data);
-                id
-            }
-        };
-        refs.push(id);
-        processed += chunk.data.len() as u64;
-        if pack_data.len() >= opts.pack_bytes {
-            let job = Job {
-                pack_id: next_pack_id,
-                processed_end: processed,
-                first_chunk_id: pack_first_chunk,
-                data: std::mem::replace(
-                    &mut pack_data,
-                    Vec::with_capacity(opts.pack_bytes + opts.cdc_max as usize),
-                ),
-                table: std::mem::take(&mut pack_table),
+        let cdc = fastcdc::v2020::StreamCDC::new(&mut stream, opts.cdc_min as usize, opts.cdc_avg as usize, opts.cdc_max as usize);
+        for item in cdc {
+            let chunk = match item {
+                Ok(c) => c,
+                Err(fastcdc::v2020::Error::Empty) => break,
+                Err(fastcdc::v2020::Error::IoError(e)) => {
+                    produce_err = Some(Error::Io(e));
+                    break 'outer;
+                }
+                Err(e) => {
+                    produce_err = Some(Error::Invalid(format!("chunker: {e:?}")));
+                    break 'outer;
+                }
             };
-            next_pack_id += 1;
-            pack_first_chunk = chunk_lens.len() as u64;
-            if job_tx.send(job).is_err() {
-                break 'outer; // a worker or the writer failed; the error is collected below
+            if opts.cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                produce_err = Some(Error::Invalid("cancelled".into()));
+                break 'outer;
             }
-            progress((processed + written.load(std::sync::atomic::Ordering::Relaxed)) / 2, total_data);
+            let hash = *blake3::hash(&chunk.data).as_bytes();
+            let id = match seen.get(&hash) {
+                Some(&id) => id,
+                None => {
+                    let id = chunk_lens.len() as u64;
+                    seen.insert(hash, id);
+                    chunk_lens.push(chunk.data.len() as u32);
+                    unique_bytes += chunk.data.len() as u64;
+                    pack_table.push((hash, chunk.data.len() as u32));
+                    pack_data.extend_from_slice(&chunk.data);
+                    id
+                }
+            };
+            refs.push(id);
+            processed += chunk.data.len() as u64;
+            if pack_data.len() >= opts.pack_bytes {
+                let job = Job {
+                    pack_id: next_pack_id,
+                    processed_end: processed,
+                    first_chunk_id: pack_first_chunk,
+                    data: std::mem::replace(
+                        &mut pack_data,
+                        Vec::with_capacity(opts.pack_bytes + opts.cdc_max as usize),
+                    ),
+                    table: std::mem::take(&mut pack_table),
+                };
+                next_pack_id += 1;
+                pack_first_chunk = chunk_lens.len() as u64;
+                if job_tx.send(job).is_err() {
+                    break 'outer; // a worker or the writer failed; the error is collected below
+                }
+                progress((processed + written.load(std::sync::atomic::Ordering::Relaxed)) / 2, total_data);
+            }
         }
+        segments.push((at, refs));
     }
     if produce_err.is_none() && !pack_table.is_empty() {
         let job = Job {
@@ -353,7 +379,9 @@ pub fn create_image(
     progress(processed, total_data);
 
     // Trailing records.
-    let final_extents = shared_extents.lock().unwrap().clone();
+    let final_extents = stream.extents();
+    segments.sort_unstable_by_key(|s| s.0);
+    let refs: Vec<u64> = segments.into_iter().flat_map(|s| s.1).collect();
     validate_extents(&final_extents, disk_size)
         .map_err(|e| Error::Invalid(format!("internal: final extent list is inconsistent: {e}")))?;
     let used: u64 = final_extents
@@ -367,7 +395,25 @@ pub fn create_image(
         )));
     }
     if let Some(f) = &opts.meta_at_end {
-        meta_off = rw.write_record(KIND_META, 0, &[f().as_bytes()])?;
+        let mut reader = None;
+        if opts.damage.as_ref().is_some_and(|d| !d.lost().is_empty()) {
+            rw.flush()?;
+            let index = IndexData { packs: dir.clone(), chunk_lens: chunk_lens.clone() };
+            let maps = Maps::new(final_extents.clone(), refs.clone(), index, disk_size, used)?;
+            let footer = Footer {
+                meta_off: 0,
+                diskmap_off: 0,
+                stream_off: 0,
+                index_off: 0,
+                disk_size,
+                used_bytes: used,
+                unique_chunks: chunk_lens.len() as u64,
+                ref_count: refs.len() as u64,
+                file_hash: [0; 32],
+            };
+            reader = Some(ImageReader::with_maps(Image::from_parts(out_path, header, footer, rw.pos), Arc::new(maps), 256 << 20));
+        }
+        meta_off = rw.write_record(KIND_META, 0, &[f(reader.as_mut()).as_bytes()])?;
     }
     let diskmap_off = rw.write_record(KIND_DISKMAP, 0, &[&encode_diskmap(&final_extents)])?;
     let stream_off = rw.write_record(KIND_STREAM, 0, &[&encode_stream(&refs)])?;

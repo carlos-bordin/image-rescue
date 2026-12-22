@@ -110,7 +110,7 @@ fn record_count(len: u64, bs: u64) -> u64 {
     if bs == 65536 { n.div_ceil(16) * 16 } else { n }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct MrWriteOptions {
     /// 0 none, 1 medium, 2 high (Reflect's `<compression>`).
     pub compression: u8,
@@ -125,6 +125,8 @@ pub struct MrWriteOptions {
     pub recorded_path: String,
     pub threads: usize,
     pub cancel: Option<Arc<AtomicBool>>,
+    /// The source's bad-sector state: no more tries once writing the image fails.
+    pub damage: Option<Arc<crate::damaged::Damage>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -394,7 +396,11 @@ pub fn write_mrimg(
         let writer = sc.spawn(move || -> std::io::Result<_> {
             for blocks in out_rx {
                 for c in &blocks {
-                    w.write_all(c)?;
+                    w.write_all(c).inspect_err(|_| {
+                        if let Some(d) = &opts.damage {
+                            d.abort();
+                        }
+                    })?;
                 }
             }
             Ok(w)

@@ -89,6 +89,9 @@ pub fn show(hwnd: HWND) {
             danger: false,
         });
     }
+    if what == "damaged" {
+        start_job(JobKind::Backup, "Back up disk 1 to G:\\Images\\disk1-20261214-2007.cimg", Box::new(damaged_job));
+    }
     if matches!(what.as_str(), "running" | "done" | "failed") {
         let end = what.clone();
         start_job(
@@ -112,4 +115,50 @@ pub fn show(hwnd: HWND) {
             }),
         );
     }
+}
+
+/// A made-up disk with a damaged area, read for real.
+struct Sick;
+impl imgcore::BlockSource for Sick {
+    fn size(&self) -> u64 {
+        8 * G
+    }
+    fn read_at(&mut self, at: u64, b: &mut [u8]) -> std::io::Result<()> {
+        if at < 5 * G + 40 * M && at + b.len() as u64 > 5 * G {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            return Err(std::io::Error::from_raw_os_error(23));
+        }
+        std::thread::sleep(std::time::Duration::from_micros(300));
+        Ok(())
+    }
+}
+
+fn damaged_job(ui: &GuiUi) -> Result<String, String> {
+    use imgcore::ntfsmap::{Hit, Kind, Report};
+    let d = Arc::new(imgcore::Damage::new(4096, wincore::damage::LIMIT));
+    let cancel = ui.cancel_flag();
+    let (r, _) = wincore::damage::watched(&d, ui, || {
+        imgcore::damaged::read_ranges(&mut Sick, &[(0, 8 * G)], 1 << 20, Some(&d), &mut |at, _| {
+            ui.progress(Stage::Backup, at, 8 * G);
+            if cancel.load(Ordering::Relaxed) { Err(std::io::ErrorKind::Interrupted.into()) } else { Ok(()) }
+        })
+    });
+    r.map_err(|e| e.to_string())?;
+    for i in 0..20 {
+        ui.progress(Stage::Verify, i * 400 * M, 8 * G);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let hit = |kind, path: &str| Hit { kind, path: path.into(), lost: 8 * M };
+    let found = [wincore::damage::PartDamage {
+        partition: 3,
+        fs: "NTFS".into(),
+        lost: 40 * M,
+        report: Some(Report { hits: vec![hit(Kind::Windows, "Windows\\System32\\d3d11.dll"), hit(Kind::File, "Users\\Anna\\Pictures\\2023\\IMG_2041.jpg"), hit(Kind::File, "Users\\Anna\\Videos\\holiday.mp4")], lost_records: 0, elsewhere: 16 * M }),
+        more: 0,
+    }];
+    Ok(format!(
+        "Backup finished and checked: 93.31 GiB of data stored in 58.20 GiB (1.60x) in 00:44:22.\nG:\\Images\\disk1-20261214-2007.cimg\n\nWARNING: {}.\n{}",
+        wincore::jobs::unreadable_line(&d.lost()).unwrap_or_default(),
+        wincore::damage::lines(&found, 10).join("\n")
+    ))
 }

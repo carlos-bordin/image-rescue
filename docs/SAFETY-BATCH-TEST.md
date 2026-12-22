@@ -18,7 +18,7 @@ with `(Get-VHD path).DiskNumber` right before every write. Never use
 | A5 | Backup over an existing image; cancel it, then let one finish | cancelled: old image still verifies; no `.partial` left when cancelled while writing (cancelled during the check: the unchecked image is kept as `.partial`, and the message says so). Finished: replaced |
 | A6 | Cancel a restore half way | target shows no partitions; a second restore finishes and verifies |
 | A7 | `vssadmin list writers` during a backup, and the backup log | no false writer warnings; VSS indices and states right |
-| A8 | Small shadow storage, overwrite a lot during a backup | stops with "Windows deleted the snapshot", also with `--skip-bad-sectors` |
+| A8 | Small shadow storage, overwrite a lot during a backup | stops with "Windows deleted the snapshot", also when bad sectors are skipped |
 | A9 | Clone VHDX to VHDX | `ImageRescue-clone.log` beside the program, target boots or mounts |
 | A10 | Dynamic disk and Storage Spaces pool made of VHDX files | both refused, with the right reason |
 | A11 | Size test on a real NTFS disk (read only): `max` with 64 MiB packs against level 18 with 4 MiB packs | decides A1/A2 of `future-improvements/format-v2-research.md`; the defaults stay as they are until then |
@@ -58,8 +58,11 @@ with `(Get-VHD path).DiskNumber` right before every write. Never use
 1. Back up a disk to an image name that already exists. The question says the old image is replaced
    only after the new one is verified.
 2. Restore onto the spare disk and start it.
-3. If there is an old disk with bad sectors: back it up (as the source only). The program offers
-   "Go on without the unreadable sectors?", and the result lists what was lost.
+3. If there is an old disk with bad sectors: back it up (as the source only), to another disk. The program
+   saves the healthy areas first, then asks "Finish now / Keep trying". The result says "Completed with
+   unreadable areas" and names the damaged files. Do it once with a USB disk and unplug it for 10 seconds
+   in the middle: from the rescue stick the backup must go on by itself; in Windows it may end with
+   "Windows deleted the snapshot".
 4. If there is an internal disk with an exFAT or FAT32 data partition: back it up while copying files
    onto that partition. The log (`<image>.backup.log`) shows `[snapshot]` behind the partition, and there
    is no "was changed while it was being read". Do the same with a USB drive and note what its log says.

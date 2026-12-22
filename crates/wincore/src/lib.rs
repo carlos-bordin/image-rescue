@@ -4,6 +4,7 @@
 pub mod analyze;
 pub mod bitlocker;
 pub mod bootfix;
+pub mod damage;
 pub mod disk;
 pub mod diskview;
 pub mod handle;

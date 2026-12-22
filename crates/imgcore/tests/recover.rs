@@ -174,56 +174,6 @@ fn image_reader_matches_the_disk_and_caches_packs() {
     assert!(small.read(disk.len() as u64 - 1, &mut [0; 2]).is_err());
 }
 
-struct Flaky {
-    data: Vec<u8>,
-    bad: Vec<u64>,
-    code: i32,
-}
-
-impl BlockSource for Flaky {
-    fn size(&self) -> u64 {
-        self.data.len() as u64
-    }
-    fn read_at(&mut self, o: u64, b: &mut [u8]) -> io::Result<()> {
-        if self.bad.iter().any(|&s| s < o + b.len() as u64 && s + 512 > o) {
-            return Err(io::Error::from_raw_os_error(self.code));
-        }
-        b.copy_from_slice(&self.data[o as usize..o as usize + b.len()]);
-        Ok(())
-    }
-}
-
-#[test]
-fn only_the_bad_sectors_are_lost() {
-    let data = noise(4 * MIB, 3);
-    let bad = vec![512 * 10, 512 * 11, 3 * MIB as u64];
-    let src = || Flaky { data: data.clone(), bad: bad.clone(), code: 23 };
-    let (mut s, log) = BadSectorSource::new(src(), 512, 1 << 20);
-    let mut got = vec![0u8; data.len()];
-    s.read_at(0, &mut got).unwrap();
-    let mut want = data.clone();
-    for &b in &bad {
-        want[b as usize..b as usize + 512].fill(0);
-    }
-    assert!(got == want);
-    assert_eq!(*log.lock().unwrap(), vec![(5120, 1024), (3 * MIB as u64, 512)]);
-    // Too many, or an error that is not a bad sector (device gone): still a failure.
-    assert!(BadSectorSource::new(src(), 512, 1000).0.read_at(0, &mut got).is_err());
-    let gone = Flaky { data: data.clone(), bad: bad.clone(), code: 55 };
-    assert!(BadSectorSource::new(gone, 512, 1 << 20).0.read_at(0, &mut got).is_err());
-
-    // Through the writer, with the list in the metadata.
-    let dir = tempfile::tempdir().unwrap();
-    let p = dir.path().join("b.cimg");
-    let (s, log) = BadSectorSource::new(src(), 512, 1 << 20);
-    let o = CreateOptions { meta_at_end: Some(std::sync::Arc::new(move || format!("{{\"bad\":{}}}", log.lock().unwrap().len()))), ..opts() };
-    create_image(Box::new(s), vec![Extent::new(0, data.len() as u64, ExtentKind::Data)], &p, &o, &mut |_, _| {}).unwrap();
-    let img = Image::open(&p).unwrap();
-    img.verify(VerifyLevel::Full, false, &mut |_, _| {}).unwrap();
-    assert_eq!(img.meta_json().unwrap(), "{\"bad\":2}");
-    assert!(restored(&img, data.len()).unwrap() == want);
-}
-
 /// Records writes and stops working after `left` of them (power loss).
 struct Dying {
     disk: Vec<u8>,

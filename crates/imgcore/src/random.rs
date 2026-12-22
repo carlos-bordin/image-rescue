@@ -71,6 +71,11 @@ impl ImageReader {
         Ok(ImageReader { image: image.clone(), maps: image.maps()?, cache: Vec::new(), cache_bytes: 0, budget, tick: 0, decoded: 0 })
     }
 
+    /// For an image that is not finished: its packs are in the file, the rest is in `maps`.
+    pub(crate) fn with_maps(image: Image, maps: Arc<Maps>, budget: usize) -> ImageReader {
+        ImageReader { image, maps, cache: Vec::new(), cache_bytes: 0, budget, tick: 0, decoded: 0 }
+    }
+
     fn pack(&mut self, i: usize) -> Result<usize> {
         self.tick += 1;
         if let Some(k) = self.cache.iter().position(|c| c.index == i) {

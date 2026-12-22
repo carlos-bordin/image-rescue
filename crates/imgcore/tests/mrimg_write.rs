@@ -128,6 +128,7 @@ fn check(compression: u8) {
         uuid: "975eaa8b-b58a-4b1e-a99b-3c7b6c893671".into(),
         recorded_path: out.to_string_lossy().to_string(),
         threads: 3,
+        damage: None,
         cancel: None,
     };
     let mut src = MemSource(d.bytes.clone());

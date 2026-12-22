@@ -185,6 +185,26 @@ pub fn query_handle(h: &Handle, n: u32) -> io::Result<DiskInfo> {
     })
 }
 
+/// Is `new` the disk that `old` was? Its number may differ after it was connected again.
+fn same_disk(old: &DiskInfo, new: &DiskInfo) -> bool {
+    let id = |d: &DiskInfo| (d.size, d.sector_size, d.vendor.clone(), d.model.clone(), d.serial.clone(), d.style);
+    let at = |d: &DiskInfo| d.partitions.iter().map(|p| (p.offset, p.len)).collect::<Vec<_>>();
+    id(old) == id(new) && at(old) == at(new)
+}
+
+/// Bytes the disk itself reads at once (its logical sector size when it does not say).
+pub fn physical_sector(d: &DiskInfo) -> u32 {
+    let ask = || -> io::Result<u32> {
+        let h = open(&disk_path(d.number), GENERIC_READ, 0)?;
+        let mut q = [0u8; 12];
+        q[0] = 6; // StorageAccessAlignmentProperty
+        let mut b = [0u8; 28];
+        ioctl(&h, IOCTL_STORAGE_QUERY_PROPERTY, &q, &mut b)?;
+        Ok(u32le(&b, 20))
+    };
+    ask().ok().filter(|n| n.is_power_of_two() && (d.sector_size..=4096).contains(n)).unwrap_or(d.sector_size)
+}
+
 pub fn list_disks() -> Vec<DiskInfo> {
     (0..64).filter_map(|n| query_disk(n).ok()).collect()
 }
@@ -197,6 +217,14 @@ pub struct RawDisk {
     size: u64,
     sector: u64,
     bounce: AlignedBuf,
+    origin: Origin,
+}
+
+/// What to look for when the disk went away and comes back.
+enum Origin {
+    Disk(DiskInfo),
+    /// Device path, and its first sector (a BitLocker volume may come back locked).
+    Path(String, Option<Vec<u8>>),
 }
 
 const BOUNCE: usize = 4 << 20;
@@ -210,18 +238,25 @@ impl RawDisk {
             size: info.size,
             sector: info.sector_size as u64,
             bounce: AlignedBuf::new(BOUNCE),
+            origin: Origin::Disk(info),
         })
     }
 
     /// Opens a volume or snapshot device path read-only with a known size and sector size.
     pub fn open_path(path: &str, size: u64, sector: u32) -> io::Result<RawDisk> {
         let h = open(path, GENERIC_READ, FLAG_NO_BUFFERING)?;
-        Ok(RawDisk {
+        let mut d = RawDisk {
             h,
             size,
             sector: sector as u64,
             bounce: AlignedBuf::new(BOUNCE),
-        })
+            origin: Origin::Path(path.to_string(), None),
+        };
+        let mut first = vec![0u8; (sector as u64).min(size) as usize];
+        if d.read_at(0, &mut first).is_ok() {
+            d.origin = Origin::Path(path.to_string(), Some(first));
+        }
+        Ok(d)
     }
 }
 
@@ -252,6 +287,32 @@ impl BlockSource for RawDisk {
             buf[out..out + n].copy_from_slice(&self.bounce.as_slice()[skip..skip + n]);
             out += n;
             at += n as u64;
+        }
+        Ok(())
+    }
+
+    /// Finds the same disk again, whatever its number is now.
+    fn reopen(&mut self) -> io::Result<()> {
+        let not_yet = || io::Error::from(io::ErrorKind::NotFound);
+        match &self.origin {
+            Origin::Disk(old) => {
+                let new = query_disk(old.number).ok().filter(|d| same_disk(old, d)).or_else(|| {
+                    let mut all = list_disks().into_iter().filter(|d| same_disk(old, d));
+                    // Two that look the same: not safe to choose.
+                    all.next().filter(|_| all.next().is_none())
+                });
+                let new = new.ok_or_else(not_yet)?;
+                self.h = open(&disk_path(new.number), GENERIC_READ, FLAG_NO_BUFFERING)?;
+            }
+            Origin::Path(path, first) => {
+                let (path, first) = (path.clone(), first.clone());
+                self.h = open(&path, GENERIC_READ, FLAG_NO_BUFFERING)?;
+                let mut now = vec![0u8; first.as_ref().map_or(0, |f| f.len())];
+                self.read_at(0, &mut now)?;
+                if first.is_some_and(|f| f != now) {
+                    return Err(not_yet());
+                }
+            }
         }
         Ok(())
     }

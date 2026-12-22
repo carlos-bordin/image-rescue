@@ -158,6 +158,20 @@ fn all_fail(s: &mut dyn BlockSource) -> bool {
     [0, last / 2 / N * N, last].iter().all(|&at| s.read_at(at, &mut b).is_err())
 }
 
+/// Tests only: disk ranges (start, end) that cannot be read while a disk is copied.
+#[doc(hidden)]
+pub static TEST_BAD: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+#[doc(hidden)]
+pub static TEST_BAD_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn test_bad(at: u64, n: usize) -> io::Result<()> {
+    if TEST_BAD_ON.load(std::sync::atomic::Ordering::Relaxed) && TEST_BAD.lock().unwrap().iter().any(|r| r.0 < at + n as u64 && r.1 > at) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        return Err(io::Error::from_raw_os_error(23));
+    }
+    Ok(())
+}
+
 pub struct CompositeSource {
     size: u64,
     ranges: Vec<Range>,
@@ -194,12 +208,17 @@ impl BlockSource for CompositeSource {
             let r = &self.ranges[i];
             let n = ((r.start + r.len - at) as usize).min(buf.len() - done);
             let (b, base) = (r.backend, r.base);
-            self.backends[b].read_at(at - base, &mut buf[done..done + n]).map_err(|e| {
+            self.backends[b].read_at(at - base, &mut buf[done..done + n]).and_then(|_| test_bad(at, n)).map_err(|e| {
                 let text = format!("read of {n} bytes at disk offset {at} (backend {b}, local {}): {e}", at - base);
                 // The error code is lost in the text; "bad sector" must stay recognizable.
                 // A vanished disk or snapshot is not a bad sector: nothing after it can be read.
-                if let Some(why) = self.backends[b].gone() {
-                    io::Error::new(e.kind(), format!("{why} ({text})"))
+                // These codes are always about one place; asking would make a failing disk seek.
+                let place = matches!(e.raw_os_error(), Some(23 | 27 | 483));
+                if let Some(why) = if place { None } else { self.backends[b].gone() } {
+                    io::Error::new(e.kind(), imgcore::SourceGone(format!("{why} ({text})")))
+                } else if matches!(e.raw_os_error(), Some(21 | 55 | 433 | 1167)) {
+                    // It dropped out and is back already: the read is repeated.
+                    io::Error::new(e.kind(), imgcore::SourceGone(text))
                 } else if imgcore::is_bad_sector(&e) {
                     io::Error::new(e.kind(), imgcore::BadSector(text))
                 } else {
@@ -208,6 +227,32 @@ impl BlockSource for CompositeSource {
             })?;
             at += n as u64;
             done += n;
+        }
+        Ok(())
+    }
+
+    /// The disk was connected again. A deleted snapshot never comes back: files read from a new
+    /// one would not fit those already copied.
+    fn reopen(&mut self) -> io::Result<()> {
+        // The disk itself comes first in the list.
+        for b in &mut self.backends {
+            match b {
+                Backend::Disk(d) => {
+                    d.reopen()?;
+                    if all_fail(d) {
+                        return Err(io::ErrorKind::NotConnected.into());
+                    }
+                }
+                Backend::Snapshot(d) => {
+                    if d.reopen().is_err() || all_fail(d) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "Windows deleted the snapshot, so the copy cannot go on. Snapshots are deleted when the disk is disconnected or when their storage space runs out: free some space on that drive, close programs that write a lot, and try again. If the disk is failing, use the rescue stick: it needs no snapshot",
+                        ));
+                    }
+                }
+                Backend::Mem(_) => {}
+            }
         }
         Ok(())
     }
@@ -292,7 +337,7 @@ fn coalesce(v: &mut Vec<Extent>) {
 
 // ---------------------------------------------------------------- planning
 
-fn detect_fs(boot: &[u8]) -> &'static str {
+pub(crate) fn detect_fs(boot: &[u8]) -> &'static str {
     if boot.len() >= 90 {
         if &boot[3..11] == b"NTFS    " {
             return "NTFS";

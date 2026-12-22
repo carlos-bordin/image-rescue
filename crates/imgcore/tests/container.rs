@@ -484,3 +484,40 @@ fn pipelined_restore_stops_cleanly_on_damage_and_on_sink_errors() {
     let e = image.restore(&mut sink, &RestoreOptions::default(), &mut |_, _| {});
     assert!(e.is_err(), "a damaged pack must fail the restore");
 }
+
+/// Slightly different versions of the same data, far apart: with grouping they share packs, the
+/// image is smaller, and it restores to the same disk.
+#[test]
+fn similar_data_far_apart_is_stored_together() {
+    let mut r = Rng(77);
+    let versions = r.bytes(300 * 1024);
+    let mut d = Vec::new();
+    for i in 0..12usize {
+        let mut v = versions.clone();
+        for k in 0..60 {
+            v[(i * 7001 + k * 4999) % (300 * 1024)] ^= 0x5A;
+        }
+        d.extend(v);
+        d.extend(r.bytes(724 * 1024));
+    }
+    d.extend_from_within(..2 * MIB); // exact repeats refer to chunks that were moved
+    let e = vec![ext(0, d.len(), ExtentKind::Data)];
+    let dir = tempfile::tempdir().unwrap();
+    let mut size = Vec::new();
+    for group_bytes in [0, 6 * MIB, 256 * MIB] {
+        let p = dir.path().join(format!("g{group_bytes}.cimg"));
+        let o = CreateOptions { group_bytes, pack_bytes: 1 * MIB, ..small_opts() };
+        size.push(make(&d, e.clone(), &p, &o).file_bytes);
+        let img = Image::open(&p).unwrap();
+        img.verify(VerifyLevel::Full, false, &mut |_, _| {}).unwrap();
+        assert!(restore_into(&p, d.len(), 0xCC, false) == d);
+        // Random access uses the same numbers.
+        let mut rd = ImageReader::new(&img, 4 * MIB).unwrap();
+        for at in [0, 5 * MIB + 12345, 12 * MIB + 77] {
+            let mut b = vec![0u8; 100_000];
+            rd.read(at as u64, &mut b).unwrap();
+            assert!(b == d[at..at + 100_000]);
+        }
+    }
+    assert!(size[1] + 700 * 1024 < size[0] && size[2] + 1500 * 1024 < size[0], "{size:?}");
+}

@@ -6,6 +6,7 @@ pub mod damaged;
 pub mod error;
 pub mod fatmap;
 pub mod format;
+pub mod group;
 pub mod json;
 pub mod layout;
 pub mod mem;

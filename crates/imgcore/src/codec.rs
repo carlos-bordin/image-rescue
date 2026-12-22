@@ -3,7 +3,7 @@ use crate::format::Codec;
 
 /// Compression settings for a pack. Defaults aim at maximum ratio; the benchmark
 /// phase decides the final numbers.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Compression {
     pub level: i32,
     /// zstd window log (<= 27 so every decoder accepts it without opt-in).
@@ -20,10 +20,11 @@ impl Compression {
             long_distance: true,
         }
     }
-    /// Default: ~19 MB/s on 6 cores, 3.04x on Windows files.
+    /// Default. With 4 MiB packs of grouped chunks as small as level 17 with 64 MiB packs, and
+    /// about 1.7 times faster (2 GiB of a real disk, 2026-12-22).
     pub fn max() -> Self {
         Compression {
-            level: 17,
+            level: 18,
             window_log: 27,
             long_distance: true,
         }
@@ -36,11 +37,15 @@ impl Compression {
             long_distance: true,
         }
     }
+    /// Pack size that goes with these settings. Small packs make browsing fast.
+    pub fn pack_bytes(&self) -> usize {
+        if *self == Compression::max() { 4 << 20 } else { 64 << 20 }
+    }
     /// Memory one compression worker needs for packs of `pack` bytes: the encoder's tables plus
     /// the packs queued for, held by and coming out of the worker.
     pub fn worker_bytes(&self, pack: usize) -> u64 {
         let pack = pack as u64;
-        let tables = if self.level >= 13 { (2 * pack).clamp(16 << 20, 160 << 20) } else { pack.clamp(8 << 20, 48 << 20) };
+        let tables = if self.level >= 13 { (2 * pack).clamp(48 << 20, 160 << 20) } else { pack.clamp(8 << 20, 48 << 20) };
         4 * pack + tables
     }
     /// The "fast" preset (benchmark #1: level 3).

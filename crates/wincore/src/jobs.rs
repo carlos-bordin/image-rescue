@@ -486,6 +486,7 @@ pub fn backup(disk: u32, out: &Path, opts: &BackupOptions, ui: &dyn JobUi) -> Jo
     let mut o = CreateOptions {
         sector_size: info.sector_size,
         compression: opts.preset.compression(),
+        pack_bytes: opts.preset.compression().pack_bytes(),
         cancel: Some(ui.cancel_flag()),
         ..CreateOptions::default()
     };
@@ -755,7 +756,7 @@ pub fn import_mrimg(input: &Path, out: &Path, preset: Preset, verify_after: bool
     for l in &plan_lines {
         ui.message(l);
     }
-    let mut o = CreateOptions { sector_size: 512, compression: preset.compression(), cancel: Some(ui.cancel_flag()), ..CreateOptions::default() };
+    let mut o = CreateOptions { sector_size: 512, compression: preset.compression(), pack_bytes: preset.compression().pack_bytes(), cancel: Some(ui.cancel_flag()), ..CreateOptions::default() };
     o.meta_json = format!(
         "{{\"schema\":1,\"tool\":{},\"created_unix\":{},\"imported_from\":{{\"format\":\"mrimg\",\"file\":{},\"image_id\":{},\"reflect\":{}}},\"source_disk\":{{\"model\":{},\"size\":{},\"sector_size\":512,\"style\":{}}}}}",
         crate::analyze::jstr(&o.tool),
@@ -1355,7 +1356,10 @@ pub fn export_vhdx(image: &Path, out: &Path, browse: bool, ui: &dyn JobUi) -> Jo
     if out.exists() {
         return Err(format!("{} already exists; choose a new file name", out.display()));
     }
-    let img = Image::open(image).map_err(|e| format!("cannot open image: {e}"))?;
+    let (img, damage) = open_image(image)?;
+    for d in damage {
+        ui.message(&format!("WARNING: {d}"));
+    }
     let (size, sector) = (img.header.disk_size, img.header.sector_size);
     drop(img);
     ui.message(&format!("creating {} ({} virtual disk, grows with the data written)", out.display(), fmt_bytes(size)));

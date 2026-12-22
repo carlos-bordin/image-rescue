@@ -248,8 +248,8 @@ pub fn act_clone(hwnd: HWND) {
 }
 
 pub fn act_browse(hwnd: HWND, img: PathBuf) {
-    let (size, data) = match imgcore::Image::open(&img) {
-        Ok(i) => (i.header.disk_size, i.footer.used_bytes),
+    let (size, data) = match wincore::jobs::open_image(&img) {
+        Ok((i, _)) => (i.header.disk_size, i.footer.used_bytes),
         Err(e) => {
             error(hwnd, &format!("Cannot open {}:\n{e}", img.display()));
             return;
@@ -502,8 +502,8 @@ pub fn stop_question(kind: JobKind) -> (&'static str, &'static str, &'static str
         JobKind::Rescue => ("Stop building the rescue ISO?", "The unfinished file is not usable.", "Stop"),
         JobKind::Apply => ("Stop installing Windows?", "The target disk will be left incomplete and will not boot.", "Stop"),
         JobKind::Repair => ("Stop this task?", "The disk's boot files or drivers may be left incomplete. Run the task again before starting from that disk.", "Stop"),
-        JobKind::Import => ("Stop the conversion?", "The unfinished file is deleted. The Macrium file is not changed.", "Stop"),
-        JobKind::Backup => ("Stop the backup?", "The unfinished file is deleted. The disk itself is not affected.", "Stop the backup"),
+        JobKind::Import => ("Stop the conversion?", "The unfinished file is deleted; if it is complete and only being checked, it stays, with a name that ends in .partial. The Macrium file is not changed.", "Stop"),
+        JobKind::Backup => ("Stop the backup?", "The unfinished file is deleted; if it is complete and only being checked, it stays, with a name that ends in .partial. The disk itself is not affected.", "Stop the backup"),
         JobKind::Browse => ("Stop unpacking the backup?", "The unfinished virtual disk file is not usable.", "Stop"),
         JobKind::SaveDrivers => ("Stop copying the drivers?", "The rescue stick keeps the drivers copied so far.", "Stop"),
         JobKind::Verify | JobKind::Drivers => ("Please wait", "This task cannot be interrupted; it finishes on its own.", "OK"),

@@ -19,7 +19,7 @@ use crate::jobs::{fmt_bytes, prepare_clone, JobResult, JobUi, RestoreOutcome};
 use crate::target::{check_target, CheckOptions, TargetCheck};
 use imgcore::format::ExtentKind;
 use imgcore::layout::{Scheme, SourceLayout};
-use imgcore::{BlockSource, Image};
+use imgcore::BlockSource;
 use std::path::{Path, PathBuf};
 
 const MIB: u64 = 1 << 20;
@@ -195,7 +195,7 @@ fn facts(src: &ShrinkSource) -> JobResult<Facts> {
     };
     match src {
         ShrinkSource::Image(path) => {
-            let img = Image::open(path).map_err(|e| format!("cannot open image: {e}"))?;
+            let img = crate::jobs::open_image(path)?.0;
             let (size, sector) = (img.header.disk_size, img.header.sector_size);
             let (layout, ntfs) = facts_from(size, sector, &mut |o, l| img.read_disk_range(o, l))?;
             let data: Vec<(u64, u64)> = img.diskmap().map_err(|e| e.to_string())?.iter().filter(|e| e.kind == ExtentKind::Data).map(|e| (e.offset, e.offset + e.len)).collect();

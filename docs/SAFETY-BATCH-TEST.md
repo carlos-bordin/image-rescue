@@ -36,7 +36,8 @@ with `(Get-VHD path).DiskNumber` right before every write. Never use
   so detection was tested with the partition types (GPT LDM data, MBR 0x42): refused. A real dynamic
   disk was not tested. The virtual disk *on top of* a pool is accepted by `plan`; only an empty one
   was tried, no backup of it was made.
-- A11: not run. The owner decided to keep 64 MiB packs for `max` until similar chunks are grouped (P4).
+- A11: run 2026-12-22 on samples of a real Windows disk, after similar chunks were grouped: same size
+  (99.9-100.2 %), so `max` now uses 4 MiB packs at level 18. Numbers: DESIGN 10b.
 - Seen on the way: `.mrimg` output is refused for GPT disks whose first partition starts inside the
   first 63 sectors. Windows does that on data disks it initializes itself (reserved partition at
   sector 34). Known limit of the writer; `.cimg` works.

@@ -12,7 +12,7 @@ cimg - disk image tool (development CLI)
 
 USAGE:
   cimg create  <source-file> <out.cimg> [--preset max|balanced|fast] [--threads N]
-                                        [--pack-mib N] [--cdc MIN,AVG,MAX] [--no-verify]
+                                        [--pack-mib N] [--group-mib N] [--cdc MIN,AVG,MAX] [--no-verify]
   cimg info    <image.cimg>
   cimg verify  <image.cimg> [--quick|--structural|--full] [--cached]
   cimg restore <image.cimg> <target-file> [--target-size BYTES] [--grow PART#] [--zero-unallocated] [--skip-verify]
@@ -104,7 +104,7 @@ fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 }
 
 fn positional(args: &[String]) -> Vec<&String> {
-    let value_flags = ["--disk", "--preset", "--threads", "--pack-mib", "--cdc", "--level", "--window-log", "--target-size", "--grow", "--sector", "--drivers", "--shrink", "--work", "--user", "--password", "--letter", "--mr-compression", "--damaged-minutes"];
+    let value_flags = ["--disk", "--preset", "--threads", "--pack-mib", "--cdc", "--level", "--window-log", "--target-size", "--grow", "--sector", "--drivers", "--shrink", "--work", "--user", "--password", "--letter", "--mr-compression", "--damaged-minutes", "--group-mib"];
     let mut out = Vec::new();
     let mut skip = false;
     for a in args {
@@ -185,6 +185,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 "fast" => Compression::quick(),
                 other => return Err(format!("unknown preset '{other}'").into()),
             };
+            o.pack_bytes = o.compression.pack_bytes();
             if let Some(t) = opt(rest, "--threads") {
                 o.threads = t.parse()?;
             }
@@ -194,8 +195,14 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             if let Some(w) = opt(rest, "--window-log") {
                 o.compression.window_log = w.parse()?;
             }
+            if let Some(p) = opt(rest, "--group-mib") {
+                o.group_bytes = p.parse::<usize>()? << 20;
+            }
             if let Some(p) = opt(rest, "--pack-mib") {
                 o.pack_bytes = p.parse::<usize>()? << 20;
+            }
+            if o.group_bytes > 0 && o.group_bytes < 2 * o.pack_bytes {
+                return Err(format!("--group-mib must be 0 or at least twice the pack size ({} MiB)", 2 * o.pack_bytes >> 20).into());
             }
             if let Some(c) = opt(rest, "--cdc") {
                 let v: Vec<u32> = c.split(',').map(|x| x.trim().parse()).collect::<Result<_, _>>()?;

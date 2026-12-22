@@ -23,7 +23,7 @@ Done and tested:
 - `crates/imgcore`: container writer (FastCDC dedup, BLAKE3, parallel zstd solid packs, zero-run detection), reader, 3-level verify (quick / structural / full, uncached read-back), salvage scan, pack-ordered restore to a `BlockSink`. 11 integration tests in `crates/imgcore/tests/container.rs`, all passing.
 - `crates/cimg`: dev CLI: `create`, `info`, `verify`, `restore`, `salvage` (plain files); `disks`, `bitmap`, `plan`, `backup` (Windows disks).
 - End-to-end real-data check: 2 GiB of Windows files, create then verify then restore, SHA-256 identical. Balanced preset 2.84x at ~97 MB/s.
-- Benchmark (see `docs/research/04-codec-benchmark-1.md`): presets fast=L3, balanced=L9/w25, **max=L17/w27 (default, owner approved)**, ultra=L19/w27. Level 19 was too slow for the 1-2 h target.
+- Benchmark (see `docs/research/04-codec-benchmark-1.md`): presets fast=L3, balanced=L9/w25, **max=L18 with 4 MiB packs since 2026-12-22 (default, owner approved; before: L17/w27, 64 MiB)**, ultra=L19/w27. Level 19 was too slow for the 1-2 h target.
 - `crates/wincore` (Windows layer): physical disk enumeration + layout (`disk.rs`), unbuffered raw reads (`RawDisk`), volume to disk-offset mapping (`volume.rs`), NTFS cluster bitmap and file extents (`ntfs.rs`), **VSS snapshot requestor** hand-bound over the COM vtable (`vss.rs`; vtable order verified against the SDK header `vsbackup.h`), disk planner producing the extent list + composite source (`analyze.rs`).
 - `cimg plan 0` was run on the dev PC (elevated): created VSS snapshots of both NTFS volumes, planned 36,681 extents (162 GiB data, 76 GiB unallocated, 1.02 GiB pagefile/swapfile excluded), and cleaned up the snapshots.
 - Research docs: `docs/research/01..04` (ADK/Secure Boot signing, Macrium static analysis, Macrium engine/builder behavior, codec benchmark).
@@ -73,7 +73,8 @@ NOT done / NOT verified (in rough priority order):
 4f0. **Safety batch** (2026-12-21, from `docs/future-improvements/`; what it does: DESIGN 10b). `docs/SAFETY-BATCH-TEST.md` part A passed (elevated, virtual disks made with `tools/vdisk.ps1`); part B is for the owner. New: `imgcore::{fatmap, recover, random, mem}`, `ReadAhead`/`BadSectorSource` (`source.rs`), `TableLast` (`sector.rs`), `Partial` (`jobs.rs`), `Plan::finish` (`analyze.rs`).
    VSS retries, writer-less snapshots and snapshots of FAT/exFAT/ReFS (S2, S4, S5) landed 2026-12-22, see DESIGN 10b. `vss::TEST_FAIL` forces a writer failure in tests. FAT and exFAT snapshots cannot be tested on virtual disks.
    Failing disks (D3-D9) landed 2026-12-22, DESIGN 10b; `imgcore/tests/damaged.rs` checks against known truth, `analyze::TEST_BAD` makes disk ranges unreadable in tests, `IR_DEMO=damaged` shows the window. Not tested on a really failing disk. Unreadable partition tables and boot sectors are repaired in the copy from their spares (`imgcore::spare`, `tests/spare.rs`; `disk::open_tables` and `query_source` for planning). Known gap: the startup code in sector 0 is not rebuilt.
-   Not done yet: ext2/3/4 and FAT12 (U1, U3), format v2 with parity, resume and encryption (`format-v2-research.md`), 4 MiB packs (waits for the size test).
+   Similar chunks share a pack (P4) landed 2026-12-22, DESIGN 10b: `imgcore::group`, `cimg create --group-mib 0` turns it off.
+   Not done yet: ext2/3/4 and FAT12 (U1, U3), format v2 with parity, resume and encryption (`format-v2-research.md`).
 
 ## 3. Build and test
 

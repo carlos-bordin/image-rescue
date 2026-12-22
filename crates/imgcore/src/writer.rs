@@ -3,6 +3,7 @@
 use crate::codec::{self, Compression};
 use crate::error::{Error, Result};
 use crate::format::*;
+use crate::group::{Grouper, Waiting};
 use crate::random::{ImageReader, Maps};
 use crate::reader::Image;
 use crate::damaged::Damage;
@@ -19,6 +20,9 @@ use std::thread;
 pub struct CreateOptions {
     pub compression: Compression,
     pub pack_bytes: usize,
+    /// Unique data held back so that similar chunks can share a pack (`group`); less when memory
+    /// is short, 0 = packs in the order of the disk.
+    pub group_bytes: usize,
     pub cdc_min: u32,
     pub cdc_avg: u32,
     pub cdc_max: u32,
@@ -43,7 +47,8 @@ impl Default for CreateOptions {
     fn default() -> Self {
         CreateOptions {
             compression: Compression::max(),
-            pack_bytes: 64 << 20,
+            pack_bytes: Compression::max().pack_bytes(),
+            group_bytes: 256 << 20,
             cdc_min: 32 << 10,
             cdc_avg: 128 << 10,
             cdc_max: 512 << 10,
@@ -132,6 +137,24 @@ fn compress_job(job: Job, c: &Compression) -> Result<Done> {
 
 type Writer = RecordWriter<BufWriter<RetryFile>>;
 
+/// Compression threads, and bytes that wait to be grouped. When memory is short (Windows PE has no
+/// page file) there are fewer threads; grouping never costs one, since it saves about 1 % only.
+fn plan_memory(opts: &CreateOptions, cpus: usize, free: Option<u64>) -> (usize, usize) {
+    let each = opts.compression.worker_bytes(opts.pack_bytes);
+    let fit = |f: Option<u64>| crate::mem::cap_workers(cpus, each, f);
+    let threads = if opts.threads == 0 { fit(free) } else { opts.threads };
+    let mut window = opts.group_bytes;
+    while window >= 2 * opts.pack_bytes {
+        // Twice: the pack being put together and the allocator's waste.
+        let left = free.map_or(u64::MAX, |f| f.saturating_sub(2 * window as u64));
+        if left / 2 >= each && fit(Some(left)) >= threads.min(cpus) {
+            return (threads, window);
+        }
+        window /= 2;
+    }
+    (threads, opts.pack_bytes)
+}
+
 /// Creates `out_path` from `source` using the extent list. Returns a summary.
 /// `progress(done, total)` is called with used-stream bytes processed.
 pub fn create_image(
@@ -155,13 +178,7 @@ pub fn create_image(
         .map(|e| e.len)
         .sum();
 
-    let threads = if opts.threads == 0 {
-        // Fewer workers (same compression) when memory is short: Windows PE has no page file.
-        let cpus = thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
-        crate::mem::cap_workers(cpus, opts.compression.worker_bytes(opts.pack_bytes), crate::mem::available())
-    } else {
-        opts.threads
-    };
+    let (threads, window) = plan_memory(opts, thread::available_parallelism().map(|n| n.get()).unwrap_or(2), crate::mem::available());
 
     // Survives short network drops / a replugged USB drive (waits, reopens, continues).
     let file = RetryFile::create(out_path)?;
@@ -218,6 +235,8 @@ pub fn create_image(
         }));
     }
     drop(done_tx);
+    // Only the workers receive: once they have stopped, sending fails instead of waiting forever.
+    drop(job_rx);
 
     // Progress = stream bytes whose packs are on disk (compression lags the reader by up to
     // threads*2 packs, so counting read bytes would run ahead and then stall).
@@ -225,6 +244,8 @@ pub fn create_image(
     let written_w = written.clone();
     let cancel_w = opts.cancel.clone();
     let damage_w = opts.damage.clone();
+    #[cfg(test)]
+    let tool = opts.tool.clone();
     let write_packs = move || -> Result<(Writer, Vec<PackDirEntry>)> {
         let mut dir = Vec::new();
         let mut pending: BTreeMap<u32, Done> = BTreeMap::new();
@@ -239,6 +260,10 @@ pub fn create_image(
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             };
             let d = res?;
+            #[cfg(test)]
+            if tool == "full" && d.pack_id == 3 {
+                return Err(Error::Io(std::io::Error::from_raw_os_error(112)));
+            }
             pending.insert(d.pack_id, d);
             while let Some(d) = pending.remove(&next) {
                 let off = rw.write_record(KIND_PACK, 0, &[&d.head_and_table, &d.compressed])?;
@@ -271,12 +296,25 @@ pub fn create_image(
     // Reads the source ahead on its own thread, so reading and chunking overlap.
     let mut stream = UsedStream::new(source, extents, opts.damage.clone(), 4);
     let mut seen: HashMap<[u8; 32], u64> = HashMap::new();
+    // In the order of the packs, which gives the chunks their final numbers. Until then a chunk
+    // has a number in the order of the stream; `final_id` translates.
     let mut chunk_lens: Vec<u32> = Vec::new();
+    let mut final_id: Vec<u64> = Vec::new();
     // References per segment (disk offset): one on a healthy disk, else in the order read.
     let mut segments: Vec<(u64, Vec<u64>)> = Vec::new();
-    let mut pack_data: Vec<u8> = Vec::with_capacity(opts.pack_bytes + opts.cdc_max as usize);
-    let mut pack_table: Vec<([u8; 32], u32)> = Vec::new();
-    let mut pack_first_chunk = 0u64;
+    let mut waiting = Grouper::new(opts.pack_bytes, window, threads.min(4));
+    let mut make_job = |chunks: Vec<Waiting>, pack_id: u32, processed_end: u64, final_id: &mut Vec<u64>| {
+        let first_chunk_id = chunk_lens.len() as u64;
+        let mut data = Vec::with_capacity(chunks.iter().map(|c| c.data.len()).sum());
+        let mut table = Vec::with_capacity(chunks.len());
+        for c in chunks {
+            final_id[c.id as usize] = chunk_lens.len() as u64;
+            chunk_lens.push(c.data.len() as u32);
+            table.push((c.hash, c.data.len() as u32));
+            data.extend_from_slice(&c.data);
+        }
+        Job { pack_id, processed_end, first_chunk_id, data, table }
+    };
     let mut next_pack_id = 0u32;
     let mut processed = 0u64;
     let mut unique_bytes = 0u64;
@@ -311,33 +349,22 @@ pub fn create_image(
                 break 'outer;
             }
             let hash = *blake3::hash(&chunk.data).as_bytes();
+            processed += chunk.data.len() as u64;
             let id = match seen.get(&hash) {
                 Some(&id) => id,
                 None => {
-                    let id = chunk_lens.len() as u64;
+                    let id = final_id.len() as u64;
                     seen.insert(hash, id);
-                    chunk_lens.push(chunk.data.len() as u32);
+                    final_id.push(0);
                     unique_bytes += chunk.data.len() as u64;
-                    pack_table.push((hash, chunk.data.len() as u32));
-                    pack_data.extend_from_slice(&chunk.data);
+                    waiting.push(Waiting { id, hash, data: chunk.data });
                     id
                 }
             };
             refs.push(id);
-            processed += chunk.data.len() as u64;
-            if pack_data.len() >= opts.pack_bytes {
-                let job = Job {
-                    pack_id: next_pack_id,
-                    processed_end: processed,
-                    first_chunk_id: pack_first_chunk,
-                    data: std::mem::replace(
-                        &mut pack_data,
-                        Vec::with_capacity(opts.pack_bytes + opts.cdc_max as usize),
-                    ),
-                    table: std::mem::take(&mut pack_table),
-                };
+            while let Some(chunks) = waiting.next_pack(false) {
+                let job = make_job(chunks, next_pack_id, processed - waiting.waiting() as u64, &mut final_id);
                 next_pack_id += 1;
-                pack_first_chunk = chunk_lens.len() as u64;
                 if job_tx.send(job).is_err() {
                     break 'outer; // a worker or the writer failed; the error is collected below
                 }
@@ -346,17 +373,20 @@ pub fn create_image(
         }
         segments.push((at, refs));
     }
-    if produce_err.is_none() && !pack_table.is_empty() {
-        let job = Job {
-            pack_id: next_pack_id,
-            processed_end: processed,
-            first_chunk_id: pack_first_chunk,
-            data: std::mem::take(&mut pack_data),
-            table: std::mem::take(&mut pack_table),
-        };
+    while produce_err.is_none() {
+        if opts.cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            produce_err = Some(Error::Invalid("cancelled".into()));
+            break;
+        }
+        let Some(chunks) = waiting.next_pack(true) else { break };
+        let job = make_job(chunks, next_pack_id, processed - waiting.waiting() as u64, &mut final_id);
         next_pack_id += 1;
-        let _ = job_tx.send(job);
+        if job_tx.send(job).is_err() {
+            break;
+        }
+        progress((processed + written.load(std::sync::atomic::Ordering::Relaxed)) / 2, total_data);
     }
+    drop(waiting);
     drop(job_tx);
     while !writer_thread.is_finished() {
         progress((processed + written.load(std::sync::atomic::Ordering::Relaxed)) / 2, total_data);
@@ -381,7 +411,7 @@ pub fn create_image(
     // Trailing records.
     let final_extents = stream.extents();
     segments.sort_unstable_by_key(|s| s.0);
-    let refs: Vec<u64> = segments.into_iter().flat_map(|s| s.1).collect();
+    let refs: Vec<u64> = segments.into_iter().flat_map(|s| s.1).map(|id| final_id[id as usize]).collect();
     validate_extents(&final_extents, disk_size)
         .map_err(|e| Error::Invalid(format!("internal: final extent list is inconsistent: {e}")))?;
     let used: u64 = final_extents
@@ -451,4 +481,47 @@ pub fn create_image(
         packs: next_pack_id,
         file_bytes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A full destination ends the backup with its error, however much is still to be read.
+    #[test]
+    fn a_failing_destination_ends_the_job() {
+        let mut x = 1u64;
+        let d: Vec<u8> = (0..4 << 20).flat_map(|_| {
+            x = x.wrapping_mul(0x5851F42D4C957F2D).wrapping_add(0x14057B7EF767814F);
+            (x >> 32).to_le_bytes()
+        }).collect();
+        let e = vec![Extent::new(0, d.len() as u64, ExtentKind::Data)];
+        let dir = tempfile::tempdir().unwrap();
+        for group_bytes in [0, 256 << 20] {
+            let o = CreateOptions { compression: Compression::fast(), pack_bytes: 512 << 10, group_bytes, threads: 2, tool: "full".into(), ..Default::default() };
+            let (tx, rx) = channel();
+            let (d, e, p) = (d.clone(), e.clone(), dir.path().join("x.cimg"));
+            thread::spawn(move || tx.send(create_image(Box::new(crate::MemSource(d)), e, &p, &o, &mut |_, _| {}).err().map(|e| e.to_string())));
+            let r = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the job hangs");
+            assert!(r.unwrap().contains("112"));
+        }
+    }
+
+    #[test]
+    fn grouping_gives_way_when_memory_is_short() {
+        const M: u64 = 1 << 20;
+        let o = CreateOptions { compression: Compression::balanced(), pack_bytes: 64 << 20, ..Default::default() };
+        let each = o.compression.worker_bytes(o.pack_bytes);
+        assert_eq!(plan_memory(&o, 8, None), (8, 256 << 20));
+        assert_eq!(plan_memory(&o, 8, Some(16 * each + 512 * M)), (8, 256 << 20));
+        assert_eq!(plan_memory(&o, 8, Some(16 * each + 256 * M)), (8, 128 << 20));
+        assert_eq!(plan_memory(&o, 8, Some(16 * each)), (8, 64 << 20));
+        assert_eq!(plan_memory(&o, 8, Some(6 * each)), (3, 64 << 20));
+        assert_eq!(plan_memory(&CreateOptions { group_bytes: 0, ..o }, 8, None), (8, 64 << 20));
+        // One thread, asked for or all that fits: still not more than there is.
+        assert_eq!(plan_memory(&CreateOptions::default(), 8, Some(200 * M)), (1, 32 << 20));
+        assert_eq!(plan_memory(&CreateOptions { threads: 1, ..Default::default() }, 8, Some(200 * M)), (1, 32 << 20));
+        // The default groups on a rescue stick with 2 GiB free as well.
+        assert_eq!(plan_memory(&CreateOptions::default(), 8, Some(2048 * M)), (8, 256 << 20));
+    }
 }

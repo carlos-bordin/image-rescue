@@ -317,6 +317,23 @@ fn recover_open(path: &Path) -> Result<(Image, Vec<String>)> {
 }
 
 impl Image {
+    /// Quick: could `open_or_recover` succeed on a file that `open` refuses? (Its header or its
+    /// footer is that of an image.)
+    pub fn may_recover(path: &Path) -> bool {
+        let check = || -> Result<bool> {
+            let mut f = RetryFile::open(path, 0)?;
+            let len = f.file().metadata()?.len();
+            let mut hb = vec![0u8; HEADER_LEN];
+            read_exact_at(&mut f, 0, &mut hb)?;
+            match Header::decode(&hb) {
+                Ok(_) => Ok(true),
+                Err(Error::Unsupported(_)) => Ok(false),
+                Err(_) => Ok(matches!(valid_record(&mut f, len.saturating_sub(FOOTER_TOTAL_LEN as u64), len)?, Ok(r) if r.kind == KIND_FOOTER)),
+            }
+        };
+        check().unwrap_or(false)
+    }
+
     /// Like `open`, but an image with a damaged header, footer or index is still opened when
     /// its remaining records are enough to restore it. The notes say what is damaged (empty =
     /// nothing found at this level). `verify` still fails on such an image.

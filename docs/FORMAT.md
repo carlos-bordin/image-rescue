@@ -12,7 +12,7 @@ A disk is a byte range `[0, disk_size)`. The image stores:
   - **Rule for the analyzer (not the container):** the first 64 KiB of `hiberfil.sys` (its resume header) must be `Zero`, not `Unallocated`. On a same-disk restore the old clusters are still there, and a valid stale header would make Windows try to resume from old hibernation data. This is how "clear the resume header" is implemented.
 - While reading the source, the writer also turns any run of zero bytes of at least 64 KiB (4 KiB granularity) inside a `Data` extent into a `Zero` extent, so empty files and preallocated space cost nothing.
 - S is cut into **chunks** by content-defined chunking (FastCDC, min 32 KiB / avg 128 KiB / max 512 KiB; parameters live in the header). Each distinct chunk (BLAKE3-256) is stored once; repeats are references.
-- Unique chunks are gathered into **packs** (default 64 MiB uncompressed) and each pack is compressed as one solid frame, so the compressor sees similar chunks together (zstd long window). Dedup removes exact repeats; the solid pack captures near repeats.
+- Unique chunks are gathered into **packs** (4 MiB uncompressed for preset max, 64 MiB for the others; the size is in the header) and each pack is compressed as one solid frame, so the compressor sees similar chunks together (zstd long window). Dedup removes exact repeats; the solid pack captures near repeats.
 
 The layer above (disk analyzer) decides the extent list: it always marks partition tables, GPT headers (primary and backup), EFI, MSR and recovery as `Data`, and uses the filesystem bitmap to mark free space `Unallocated`. The container does not parse filesystems.
 
@@ -90,7 +90,7 @@ with kind `table`, `windows`, `file`, `folder` or `gone`; partition 0 = outside 
 Restore is driven **by pack, not by stream**, so the image drive is read sequentially exactly once and no cache is needed:
 
 1. Walk STREAM, accumulating the offset in S, and translate each reference through DISKMAP into **placements** `(chunk_id, disk_offset, offset_inside_chunk, length)`. A chunk can have many placements (dedup) and one placement can be split in two when a chunk straddles two extents. Sort by `chunk_id` (about 24 bytes per placement).
-2. Read the PACK records in file order. Unique chunk ids ascend with pack order, so one forward cursor over the sorted placements suffices. Decompress each pack once, verify each chunk's BLAKE3, and write the chunk to **every** placement.
+2. Read the PACK records in file order. Unique chunk ids ascend with pack order, (since 2026-12-22 not with the order of the disk: similar chunks are packed together) so one forward cursor over the sorted placements suffices. Decompress each pack once, verify each chunk's BLAKE3, and write the chunk to **every** placement.
 3. Write zeros for `Zero` extents; skip `Unallocated` or zero-fill it when asked.
 
 Everything after the integrity pre-check is a pure function of the file, and resuming a restore only needs the id of the last completed pack. Placement on a larger disk, GPT/MBR conversion and boot repair are done by the layer above, not the container.

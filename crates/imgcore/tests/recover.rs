@@ -218,3 +218,22 @@ fn partition_table_is_written_last() {
     }
     assert!(n > 4);
 }
+
+#[test]
+fn a_damaged_image_is_told_apart_from_another_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("a.cimg");
+    let data: Vec<u8> = (0..300_000u32).map(|i| (i * 7 / 3) as u8).collect();
+    let e = vec![Extent::new(0, data.len() as u64, ExtentKind::Data)];
+    create_image(Box::new(MemSource(data)), e, &p, &CreateOptions::default(), &mut |_, _| {}).unwrap();
+    let good = std::fs::read(&p).unwrap();
+    for (at, may) in [(10, true), (good.len() - 40, true)] {
+        let mut b = good.clone();
+        b[at] ^= 1;
+        std::fs::write(&p, &b).unwrap();
+        assert!(Image::open(&p).is_err());
+        assert_eq!(Image::may_recover(&p), may);
+    }
+    std::fs::write(&p, vec![7u8; 100_000]).unwrap();
+    assert!(!Image::may_recover(&p));
+}

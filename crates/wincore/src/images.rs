@@ -50,6 +50,11 @@ pub fn describe(path: &Path) -> ImageEntry {
     }
     let img = match imgcore::Image::open(path) {
         Ok(i) => i,
+        Err(x) if imgcore::Image::may_recover(path) => {
+            e.note = format!("Damaged ({x}). It may still be restorable: choose it for a restore to find out");
+            e.source = "damaged".into();
+            return e;
+        }
         Err(x) => {
             e.problem = x.to_string();
             return e;

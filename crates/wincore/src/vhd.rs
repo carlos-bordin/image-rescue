@@ -65,15 +65,21 @@ pub fn create_and_attach(path: &Path, size: u64, sector: u32) -> io::Result<u32>
         "create virtual disk",
     )?;
     let h = Handle(h);
-    attach_handle(&h)
+    attach_handle(&h, 0).inspect_err(|_| {
+        // The file was made here: no empty one stays behind.
+        unsafe { DetachVirtualDisk(h.0, DETACH_VIRTUAL_DISK_FLAG_NONE, 0) };
+        drop(h);
+        let _ = std::fs::remove_file(path);
+    })
 }
 
-fn attach_handle(h: &Handle) -> io::Result<u32> {
+/// Attaches until `detach` or a reboot; `flags` on top of that.
+fn attach_handle(h: &Handle, flags: ATTACH_VIRTUAL_DISK_FLAG) -> io::Result<u32> {
     let mut ap: ATTACH_VIRTUAL_DISK_PARAMETERS = unsafe { std::mem::zeroed() };
     ap.Version = ATTACH_VIRTUAL_DISK_VERSION_1;
     check(
         unsafe {
-            AttachVirtualDisk(h.0, null_mut(), ATTACH_VIRTUAL_DISK_FLAG_PERMANENT_LIFETIME, 0, &ap, null())
+            AttachVirtualDisk(h.0, null_mut(), ATTACH_VIRTUAL_DISK_FLAG_PERMANENT_LIFETIME | flags, 0, &ap, null())
         },
         "attach virtual disk",
     )?;
@@ -105,7 +111,7 @@ fn open(path: &Path, access: VIRTUAL_DISK_ACCESS_MASK) -> io::Result<Handle> {
 /// Attaches an existing VHDX and returns its disk number.
 pub fn attach(path: &Path) -> io::Result<u32> {
     let h = open(path, VIRTUAL_DISK_ACCESS_ALL)?;
-    attach_handle(&h)
+    attach_handle(&h, 0)
 }
 
 /// Detaches a VHDX (needed before Hyper-V can use it).
@@ -123,20 +129,5 @@ pub fn detach(path: &Path) -> io::Result<()> {
 /// returns its disk number.
 pub fn attach_read_only(path: &Path) -> io::Result<u32> {
     let h = open(path, VIRTUAL_DISK_ACCESS_ATTACH_RO | VIRTUAL_DISK_ACCESS_GET_INFO)?;
-    let mut ap: ATTACH_VIRTUAL_DISK_PARAMETERS = unsafe { std::mem::zeroed() };
-    ap.Version = ATTACH_VIRTUAL_DISK_VERSION_1;
-    check(
-        unsafe {
-            AttachVirtualDisk(
-                h.0,
-                null_mut(),
-                ATTACH_VIRTUAL_DISK_FLAG_PERMANENT_LIFETIME | ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY,
-                0,
-                &ap,
-                null(),
-            )
-        },
-        "attach virtual disk read-only",
-    )?;
-    disk_number(&h)
+    attach_handle(&h, ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY)
 }

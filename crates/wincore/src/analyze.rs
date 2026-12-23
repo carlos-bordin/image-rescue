@@ -311,34 +311,12 @@ fn bitlocker_tail(vol: &mut RawDisk, vol_bytes: u64, part_len: u64, sector: u32)
 /// Replaces the region `[off, off+len)` of the sorted extent list with `new` (which must cover it).
 fn splice(v: &mut Vec<Extent>, off: u64, len: u64, new: Vec<Extent>) {
     let end = off + len;
-    let mut out = Vec::with_capacity(v.len() + new.len() + 2);
-    let mut inserted = false;
-    for e in v.drain(..) {
-        if e.end() <= off {
-            out.push(e);
-        } else if e.offset >= end {
-            if !inserted {
-                out.extend(new.iter().copied());
-                inserted = true;
-            }
-            out.push(e);
-        } else {
-            if e.offset < off {
-                out.push(Extent::new(e.offset, off - e.offset, e.kind));
-            }
-            if !inserted {
-                out.extend(new.iter().copied());
-                inserted = true;
-            }
-            if e.end() > end {
-                out.push(Extent::new(end, e.end() - end, e.kind));
-            }
-        }
-    }
-    if !inserted {
-        out.extend(new);
-    }
-    *v = out;
+    let i = v.partition_point(|e| e.end() <= off);
+    let j = v.partition_point(|e| e.offset < end).max(i);
+    // What stays of the first and the last one it touches.
+    let head = v[i..j].first().filter(|e| e.offset < off).map(|e| Extent::new(e.offset, off - e.offset, e.kind));
+    let tail = v[i..j].last().filter(|e| e.end() > end).map(|e| Extent::new(end, e.end() - end, e.kind));
+    v.splice(i..j, head.into_iter().chain(new).chain(tail));
 }
 
 fn paint(v: &mut Vec<Extent>, off: u64, len: u64, kind: ExtentKind) {
@@ -853,13 +831,8 @@ fn ntfs_extents(path: &str, part_len: u64, opts: &PlanOptions) -> io::Result<(Ve
     coalesce(&mut v);
 
     let mut excluded = 0u64;
-    let root = if path.starts_with("\\\\?\\Volume") || path.starts_with("\\\\?\\GLOBALROOT") {
-        path.to_string()
-    } else {
-        path.to_string()
-    };
     for (name, is_hiber) in [("pagefile.sys", false), ("swapfile.sys", false), ("hiberfil.sys", true)] {
-        let file = format!("{root}\\{name}");
+        let file = format!("{path}\\{name}");
         let Ok(fr) = ntfs::file_extents(&file) else { continue };
         for (lcn, n) in &fr {
             paint(&mut v, lcn * bpc, n * bpc, ExtentKind::Unallocated);
@@ -875,7 +848,7 @@ fn ntfs_extents(path: &str, part_len: u64, opts: &PlanOptions) -> io::Result<(Ve
     }
     // Clusters chkdsk marked as bad: NTFS counts them as used, but nothing is stored there and
     // reading them would fail.
-    if let Ok(bad) = ntfs::file_extents(&format!("{root}\\$BadClus:$Bad")) {
+    if let Ok(bad) = ntfs::file_extents(&format!("{path}\\$BadClus:$Bad")) {
         for (lcn, n) in bad {
             paint(&mut v, lcn * bpc, n * bpc, ExtentKind::Unallocated);
         }
@@ -887,7 +860,7 @@ fn ntfs_extents(path: &str, part_len: u64, opts: &PlanOptions) -> io::Result<(Ve
     // stored as zeros so a restored volume has an invalid store that VSS discards instead of
     // reading leftover bytes.
     const DIFF_AREA: &str = "{3808876b-c176-4e48-b7ae-04046e6cc752}";
-    let svi = format!("{root}\\System Volume Information");
+    let svi = format!("{path}\\System Volume Information");
     if let Ok(names) = ntfs::list_dir(&svi) {
         // Store files are `{guid}{3808876b-...}`; the bare `{3808876b-...}` catalog is kept.
         for name in names.iter().filter(|n| n.len() > DIFF_AREA.len() && n.to_ascii_lowercase().ends_with(DIFF_AREA)) {
@@ -908,6 +881,91 @@ fn ntfs_extents(path: &str, part_len: u64, opts: &PlanOptions) -> io::Result<(Ve
     coalesce(&mut v);
     // The snapshot device is only readable up to the last whole cluster (verified on a real volume).
     Ok((v, excluded, cluster_area))
+}
+
+// ---------------------------------------------------------------- metadata
+
+pub(crate) fn jstr(s: &str) -> String {
+    let mut o = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+/// Image metadata. Schema 1 fields plus (2026-12-13, additive): `boot_mode` ("UEFI"/"BIOS"),
+/// `windows` (installations found: partition, product, version, build, edition, computer).
+/// 2026-12-22, additive: `consistency` ("application", "crash", "live" or "offline", see `Plan`) and
+/// `writers_failed` (names, with the reason).
+pub fn meta_json(disk: &DiskInfo, plan: &Plan, tool: &str, unix_time: u64, boot_mode: Option<&str>) -> String {
+    let mut s = String::from("{\"schema\":1");
+    s += &format!(",\"tool\":{}", jstr(tool));
+    s += &format!(",\"created_unix\":{unix_time}");
+    if let Some(b) = boot_mode {
+        s += &format!(",\"boot_mode\":{}", jstr(b));
+    }
+    s += ",\"windows\":[";
+    for (i, (part, w)) in plan.windows.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s += &format!(
+            "{{\"partition\":{part},\"product\":{},\"version\":{},\"build\":{},\"edition\":{},\"computer\":{}}}",
+            jstr(&w.product),
+            jstr(&w.version),
+            jstr(&w.build),
+            jstr(&w.edition),
+            jstr(&w.computer)
+        );
+    }
+    s.push(']');
+    s += &format!(
+        ",\"source_disk\":{{\"model\":{},\"vendor\":{},\"serial\":{},\"bus\":{},\"size\":{},\"sector_size\":{},\"style\":{}}}",
+        jstr(&disk.model),
+        jstr(&disk.vendor),
+        jstr(&disk.serial),
+        jstr(disk.bus_name()),
+        disk.size,
+        disk.sector_size,
+        jstr(&format!("{:?}", disk.style))
+    );
+    let failed: Vec<String> = plan.writers_failed.iter().map(|w| jstr(w)).collect();
+    s += &format!(",\"consistency\":{},\"writers_failed\":[{}]", jstr(plan.consistency), failed.join(","));
+    s += ",\"partitions\":[";
+    for (i, n) in plan.notes.iter().enumerate() {
+        let p = &disk.partitions[i];
+        if i > 0 {
+            s.push(',');
+        }
+        s += &format!(
+            "{{\"number\":{},\"offset\":{},\"len\":{},\"fs\":{},\"type_guid\":{},\"mbr_type\":{},\"name\":{},\"snapshotted\":{},\"stored_bytes\":{},\"excluded_bytes\":{}}}",
+            n.number,
+            n.offset,
+            n.len,
+            jstr(&n.fs),
+            jstr(&p.type_guid),
+            p.mbr_type,
+            jstr(&p.name),
+            n.snapshotted,
+            n.stored_bytes,
+            n.excluded_bytes
+        );
+    }
+    s += "],\"warnings\":[";
+    for (i, w) in plan.warnings.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s += &jstr(w);
+    }
+    s += "]}";
+    s
 }
 
 #[cfg(test)]
@@ -1038,89 +1096,26 @@ mod tests {
             assert_eq!(*v, match i { 150..=169 => 2, 300..=309 => 3, _ => 1 }, "{i}");
         }
     }
-}
-
-// ---------------------------------------------------------------- metadata
-
-pub(crate) fn jstr(s: &str) -> String {
-    let mut o = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
-            c => o.push(c),
+    #[test]
+    fn splice_replaces_exactly_its_region() {
+        use ExtentKind::*;
+        let kinds = [Data, Zero, Unallocated];
+        let (mut v, mut truth) = (vec![Extent::new(0, 64, Data)], [Data; 64]);
+        let mut x = 12345u64;
+        for _ in 0..500 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let off = (x >> 33) % 63;
+            let len = 1 + (x >> 45) % (64 - off);
+            let k = kinds[(x >> 60) as usize % 3];
+            paint(&mut v, off, len, k);
+            truth[off as usize..(off + len) as usize].fill(k);
+            let mut at = 0;
+            for e in &v {
+                assert_eq!(e.offset, at);
+                assert!(e.len > 0 && truth[at as usize..e.end() as usize].iter().all(|t| *t == e.kind));
+                at = e.end();
+            }
+            assert_eq!(at, 64);
         }
     }
-    o.push('"');
-    o
-}
-
-/// Image metadata. Schema 1 fields plus (2026-12-13, additive): `boot_mode` ("UEFI"/"BIOS"),
-/// `windows` (installations found: partition, product, version, build, edition, computer).
-/// 2026-12-22, additive: `consistency` ("application", "crash", "live" or "offline", see `Plan`) and
-/// `writers_failed` (names, with the reason).
-pub fn meta_json(disk: &DiskInfo, plan: &Plan, tool: &str, unix_time: u64, boot_mode: Option<&str>) -> String {
-    let mut s = String::from("{\"schema\":1");
-    s += &format!(",\"tool\":{}", jstr(tool));
-    s += &format!(",\"created_unix\":{unix_time}");
-    if let Some(b) = boot_mode {
-        s += &format!(",\"boot_mode\":{}", jstr(b));
-    }
-    s += ",\"windows\":[";
-    for (i, (part, w)) in plan.windows.iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
-        s += &format!(
-            "{{\"partition\":{part},\"product\":{},\"version\":{},\"build\":{},\"edition\":{},\"computer\":{}}}",
-            jstr(&w.product),
-            jstr(&w.version),
-            jstr(&w.build),
-            jstr(&w.edition),
-            jstr(&w.computer)
-        );
-    }
-    s.push(']');
-    s += &format!(
-        ",\"source_disk\":{{\"model\":{},\"vendor\":{},\"serial\":{},\"bus\":{},\"size\":{},\"sector_size\":{},\"style\":{}}}",
-        jstr(&disk.model),
-        jstr(&disk.vendor),
-        jstr(&disk.serial),
-        jstr(disk.bus_name()),
-        disk.size,
-        disk.sector_size,
-        jstr(&format!("{:?}", disk.style))
-    );
-    let failed: Vec<String> = plan.writers_failed.iter().map(|w| jstr(w)).collect();
-    s += &format!(",\"consistency\":{},\"writers_failed\":[{}]", jstr(plan.consistency), failed.join(","));
-    s += ",\"partitions\":[";
-    for (i, n) in plan.notes.iter().enumerate() {
-        let p = &disk.partitions[i];
-        if i > 0 {
-            s.push(',');
-        }
-        s += &format!(
-            "{{\"number\":{},\"offset\":{},\"len\":{},\"fs\":{},\"type_guid\":{},\"mbr_type\":{},\"name\":{},\"snapshotted\":{},\"stored_bytes\":{},\"excluded_bytes\":{}}}",
-            n.number,
-            n.offset,
-            n.len,
-            jstr(&n.fs),
-            jstr(&p.type_guid),
-            p.mbr_type,
-            jstr(&p.name),
-            n.snapshotted,
-            n.stored_bytes,
-            n.excluded_bytes
-        );
-    }
-    s += "],\"warnings\":[";
-    for (i, w) in plan.warnings.iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
-        s += &jstr(w);
-    }
-    s += "]}";
-    s
 }

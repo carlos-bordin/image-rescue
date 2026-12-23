@@ -19,7 +19,7 @@ pub fn normalize_key(s: &str) -> Option<String> {
     let groups: Vec<&str> = (0..8).map(|i| &digits[i * 6..i * 6 + 6]).collect();
     if groups.iter().any(|g| {
         let v: u32 = g.parse().unwrap();
-        v % 11 != 0 || v >= 720_896
+        !v.is_multiple_of(11) || v >= 720_896
     }) {
         return None;
     }
@@ -82,14 +82,12 @@ pub fn unlock(volume: &str, key: &str) -> Result<(), String> {
     if !exe.is_file() {
         return Err("manage-bde.exe is not in this Windows: this rescue media has no BitLocker support (rebuild it with this version of Image Rescue)".into());
     }
-    let out = crate::quiet(&mut std::process::Command::new(&exe))
-        .args(["-unlock", &target, "-RecoveryPassword", &key])
-        .output()
+    let out = crate::trace::output(crate::quiet(&mut std::process::Command::new(&exe)).args(["-unlock", &target, "-RecoveryPassword", &key]))
         .map_err(|e| format!("cannot run manage-bde: {e}"))?;
     if !out.status.success() {
-        let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+        let text = crate::console_text(&out.stdout) + &crate::console_text(&out.stderr);
         // Its last line is the reason (the banner lines before it are left out).
-        let last = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.contains("Copyright") && !l.contains("BitLocker Drive Encryption:")).last().map(|l| mask(l, &key));
+        let last = text.lines().map(str::trim).rfind(|l| !l.is_empty() && !l.contains("Copyright") && !l.contains("BitLocker Drive Encryption:")).map(|l| mask(l, &key));
         return Err(format!(
             "The drive was not unlocked: wrong recovery key, or not the key of this drive.{}",
             last.map(|l| format!("\r\n(manage-bde: {l})")).unwrap_or_default()
@@ -97,8 +95,9 @@ pub fn unlock(volume: &str, key: &str) -> Result<(), String> {
     }
     // The decrypted view appears right away; give Windows a moment.
     for _ in 0..10 {
-        let mut s = vec![0u8; 512];
-        if RawDisk::open_path(&target[..target.len() - 1], 512, 512).and_then(|mut v| v.read_at(0, &mut s)).is_ok_and(|_| &s[3..11] == b"NTFS    ") {
+        // 4096 bytes: a whole sector on 4Kn disks too.
+        let mut s = vec![0u8; 4096];
+        if RawDisk::open_path(&target[..target.len() - 1], 4096, 4096).and_then(|mut v| v.read_at(0, &mut s)).is_ok_and(|_| &s[3..11] == b"NTFS    ") {
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(300));

@@ -1,0 +1,11 @@
+//! The commit goes into the session log (`trace`).
+fn main() {
+    let git = |a: &[&str]| std::process::Command::new("git").args(a).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    let commit = git(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "unknown".into());
+    let changed = git(&["status", "--porcelain", "--", ".."]).is_some_and(|s| !s.is_empty());
+    println!("cargo:rustc-env=IR_COMMIT={commit}{}", if changed { "+" } else { "" });
+    println!("cargo:rerun-if-changed=../../.git/logs/HEAD");
+    for c in ["wincore", "imgcore", "gui", "cimg"] {
+        println!("cargo:rerun-if-changed=../{c}/src");
+    }
+}

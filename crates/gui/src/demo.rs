@@ -1,7 +1,7 @@
 //! Made-up disks, images and job states, to look at the screens without administrator rights
 //! or real disks (`cargo build -p gui --features demo`). Never part of a normal build.
 //! `IR_DEMO=<page>`: backup, restore, images, clone, repair, install, media, tools, running,
-//! done, failed, ask. `IR_PE=1` shows the pages of the rescue environment.
+//! damaged, done, failed, ask. `IR_PE=1` shows the pages of the rescue environment.
 
 use super::*;
 use wincore::disk::{Partition, Style};
@@ -43,7 +43,7 @@ pub fn disks() -> Vec<DiskRow> {
     );
     a.status = "Cannot be changed now: it holds the running Windows, running program, system (boot) partition".into();
     a.system = true;
-    let mut b = disk(1, 477 * G, "ADATA SM2P41C3Q", "0000_707C", 17, &[(512 * M, System, None, "", 30 * M, ""), (163 * G, Data, Some('E'), "", 92 * G, win), (948 * M, Recovery, None, "", 800 * M, "")]);
+    let mut b = disk(1, 477 * G, "ADATA SM2P41C3Q", "0000_1234", 17, &[(512 * M, System, None, "", 30 * M, ""), (163 * G, Data, Some('E'), "", 92 * G, win), (948 * M, Recovery, None, "", 800 * M, "")]);
     b.status = "Real disk: can only be changed after starting the PC from the rescue USB stick".into();
     let mut c = disk(2, 64 * G, "Msft Virtual Disk", "", wincore::target::BUS_FILE_BACKED_VIRTUAL, &[]);
     c.status = "Virtual disk: can be overwritten".into();

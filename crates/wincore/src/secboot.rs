@@ -245,15 +245,18 @@ extern "system" {
 const SECURITY_DB: &str = "{d719b2cb-3d3a-4596-a3bc-dad00e67656f}";
 const EFI_GLOBAL: &str = "{8be4df61-93ca-11d2-aa0d-00e098032b8c}";
 
-fn firmware_var(name: &str, guid: &str) -> Result<Vec<u8>, String> {
+/// A firmware variable; None when there is none of that name.
+fn firmware_var(name: &str, guid: &str) -> Result<Option<Vec<u8>>, String> {
+    const NOT_FOUND: i32 = 203; // ERROR_ENVVAR_NOT_FOUND
     crate::ntfs::enable_privilege("SeSystemEnvironmentPrivilege");
     let mut buf = vec![0u8; 256 * 1024];
     let n = unsafe { GetFirmwareEnvironmentVariableW(wide(name).as_ptr(), wide(guid).as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
     if n == 0 {
-        return Err(format!("cannot read the firmware variable {name}: {}", std::io::Error::last_os_error()));
+        let e = std::io::Error::last_os_error();
+        return if e.raw_os_error() == Some(NOT_FOUND) { Ok(None) } else { Err(format!("cannot read the firmware variable {name}: {e}")) };
     }
     buf.truncate(n as usize);
-    Ok(buf)
+    Ok(Some(buf))
 }
 
 /// This PC's Secure Boot state and databases. Err when it did not start in UEFI mode or the
@@ -268,9 +271,11 @@ pub fn read_firmware() -> Result<Firmware, String> {
     if crate::pe::firmware_mode() != Some("UEFI") {
         return Err("this PC did not start in UEFI mode (no Secure Boot)".into());
     }
-    let on = firmware_var("SecureBoot", EFI_GLOBAL).map(|v| v.first() == Some(&1)).unwrap_or(false);
-    let db = parse_sigdb(&firmware_var("db", SECURITY_DB)?);
-    let dbx = firmware_var("dbx", SECURITY_DB).map(|v| parse_sigdb(&v)).unwrap_or_default();
+    let on = firmware_var("SecureBoot", EFI_GLOBAL)?.is_some_and(|v| v.first() == Some(&1));
+    let db = firmware_var("db", SECURITY_DB)?.ok_or("this PC's firmware has no Secure Boot database (db)")?;
+    // Nothing revoked yet is fine; a list that cannot be read is not.
+    let dbx = firmware_var("dbx", SECURITY_DB)?.unwrap_or_default();
+    let (db, dbx) = (parse_sigdb(&db), parse_sigdb(&dbx));
     Ok(Firmware { secure_boot_on: on, db, dbx })
 }
 
@@ -318,8 +323,8 @@ pub fn check(file: &[u8], fw: &Firmware) -> Check {
     Check { verdict, signer_ca, hash_unchecked: !hash_ok }
 }
 
-/// A user line for boot manager `name` checked against this PC's firmware; None when there is
-/// nothing to say (not UEFI). Warnings start with "WARNING".
+/// A user line for boot manager `name` checked against this PC's firmware. Warnings start with
+/// "WARNING".
 pub fn describe(name: &str, file: &[u8], fw: &Firmware) -> String {
     let c = check(file, fw);
     let ca = if c.signer_ca.is_empty() { "an unknown CA".to_string() } else { format!("\"{}\"", c.signer_ca) };

@@ -5,8 +5,9 @@
 //! virtual-only unless allowed), the user's confirmation, a fresh re-check that must match,
 //! then `DiskTarget::open` (lock + dismount + identity check on the write handle).
 
-use crate::disk::{query_disk, DiskInfo};
+use crate::disk::{query_disk, DiskInfo, Style};
 use crate::handle::wide;
+use crate::{console_text, system32};
 use crate::jobs::{fmt_bytes, JobUi, Stage};
 use crate::target::{check_target, set_gpt_type, volume_at, CheckOptions, DiskTarget, TargetCheck, BUS_FILE_BACKED_VIRTUAL};
 use std::io::Read;
@@ -32,23 +33,26 @@ pub struct WimImage {
     pub size: u64,
 }
 
-fn system32(exe: &str) -> PathBuf {
-    PathBuf::from(std::env::var("SystemRoot").unwrap_or("C:\\Windows".into())).join("System32").join(exe)
+/// Runs a program of Windows' own.
+pub(crate) fn run(exe: &str, args: &[&str]) -> Result<String, String> {
+    run_at(&system32(exe), args)
 }
 
-pub(crate) fn run(exe: &str, args: &[&str]) -> Result<String, String> {
-    let o = crate::quiet(&mut Command::new(system32(exe))).args(args).output().map_err(|e| format!("cannot run {exe}: {e}"))?;
-    let text = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
+/// Runs a console program and returns its output; when it fails, the last lines of it.
+pub(crate) fn run_at(exe: &Path, args: &[&str]) -> Result<String, String> {
+    let name = exe.file_name().unwrap_or_default().to_string_lossy();
+    let o = crate::trace::output(crate::quiet(&mut Command::new(exe)).args(args)).map_err(|e| format!("cannot run {name}: {e}"))?;
+    let text = console_text(&o.stdout) + &console_text(&o.stderr);
     if o.status.success() {
-        Ok(text)
-    } else {
-        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty() && !l.contains('%')).collect();
-        Err(format!(
-            "{exe} failed (exit code {}):\n{}",
-            o.status.code().unwrap_or(-1),
-            lines[lines.len().saturating_sub(6)..].join("\n")
-        ))
+        return Ok(text);
     }
+    Err(format!("{name} failed (exit code {}):\n{}", o.status.code().unwrap_or(-1), last_lines(&text)))
+}
+
+/// The end of a console program's output, without its progress lines.
+pub(crate) fn last_lines(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.contains('%')).collect();
+    lines[lines.len().saturating_sub(6)..].join("\n")
 }
 
 /// Images in a .wim/.esd file (index, name, description, size).
@@ -267,13 +271,19 @@ pub(crate) fn existing_letter(volume: &str) -> Option<char> {
         .and_then(|p| p.chars().next())
 }
 
-fn same_disk(a: &DiskInfo, b: &DiskInfo) -> bool {
-    a.size == b.size && a.bus_type == b.bus_type && a.model == b.model && a.serial == b.serial && a.sector_size == b.sector_size
+/// Takes the letter away that Windows gave a volume by itself.
+fn remove_letter(volume: &str) {
+    if let Some(l) = existing_letter(volume) {
+        let mp = wide(&format!("{l}:\\"));
+        unsafe { windows_sys::Win32::Storage::FileSystem::DeleteVolumeMountPointW(mp.as_ptr()) };
+    }
 }
 
 /// Runs `dism /Apply-Image`, reporting its percentage; kills it on cancel.
 fn dism_apply(wim: &Path, index: u32, dir: &str, ui: &dyn JobUi) -> Result<(), String> {
-    let mut child = crate::quiet(&mut Command::new(system32("dism.exe")))
+    let t = std::time::Instant::now();
+    let mut cmd = Command::new(system32("dism.exe"));
+    let mut child = crate::quiet(&mut cmd)
         .args([
             "/English",
             "/Apply-Image",
@@ -289,11 +299,11 @@ fn dism_apply(wim: &Path, index: u32, dir: &str, ui: &dyn JobUi) -> Result<(), S
     // Drain stderr on its own thread so a chatty dism can never block on a full pipe.
     let mut errp = child.stderr.take().unwrap();
     let err_reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = errp.read_to_string(&mut s);
+        let mut s = Vec::new();
+        let _ = errp.read_to_end(&mut s);
         s
     });
-    let mut all = String::new();
+    let mut all = Vec::new();
     let mut buf = [0u8; 4096];
     let cancel = ui.cancel_flag();
     // Read on this thread; a watcher thread kills dism if the user cancels.
@@ -315,8 +325,8 @@ fn dism_apply(wim: &Path, index: u32, dir: &str, ui: &dyn JobUi) -> Result<(), S
         if n == 0 {
             break;
         }
-        let chunk = String::from_utf8_lossy(&buf[..n]).to_string();
-        all.push_str(&chunk);
+        let chunk = String::from_utf8_lossy(&buf[..n]);
+        all.extend_from_slice(&buf[..n]);
         // Progress looks like "[====   45.0%   ]"; take the last percentage seen.
         if let Some(p) = chunk.rfind('%') {
             let head = &chunk[..p];
@@ -329,18 +339,13 @@ fn dism_apply(wim: &Path, index: u32, dir: &str, ui: &dyn JobUi) -> Result<(), S
     let status = child.wait().map_err(|e| e.to_string())?;
     done.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = watch.join();
+    crate::trace::command(&cmd, status.code(), t.elapsed(), if status.success() { "" } else { "?" }, &[&all]);
     if ui.cancelled() {
         return Err(CANCELLED.into());
     }
     if !status.success() {
-        let err = err_reader.join().unwrap_or_default();
-        let text = all + &err;
-        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty() && !l.contains('%')).map(str::trim).collect();
-        return Err(format!(
-            "applying the image failed (dism exit code {}):\n{}",
-            status.code().unwrap_or(-1),
-            lines[lines.len().saturating_sub(6)..].join("\n")
-        ));
+        let text = console_text(&all) + &console_text(&err_reader.join().unwrap_or_default());
+        return Err(format!("applying the image failed (dism exit code {}):\n{}", status.code().unwrap_or(-1), last_lines(&text)));
     }
     Ok(())
 }
@@ -373,7 +378,7 @@ pub fn apply_to_disk(prep: &ApplyPrep, ui: &dyn JobUi) -> Result<String, String>
     let win_vol = volume_at(n, win_off).ok_or("the new Windows partition did not appear")?;
     let now = query_disk(n).map_err(|e| format!("cannot re-check disk {n}: {e}"))?;
     let offs: Vec<u64> = now.partitions.iter().map(|p| p.offset).collect();
-    if !same_disk(&now, &fresh.check.disk) || offs != vec![esp_off, fresh.layout[1].0, win_off] {
+    if !now.same_device(&fresh.check.disk) || offs != vec![esp_off, fresh.layout[1].0, win_off] {
         return Err(format!("disk {n} does not look like the disk just partitioned; stopping before formatting"));
     }
     let s = TempLetter::mount(&esp_vol)?;
@@ -410,10 +415,7 @@ pub fn apply_to_disk(prep: &ApplyPrep, ui: &dyn JobUi) -> Result<String, String>
     drop(w);
     drop(s);
     // Windows may have given the (then basic data) ESP a letter of its own: an ESP has none.
-    if let Some(l) = existing_letter(&esp_vol) {
-        let mp = wide(&format!("{l}:\\"));
-        unsafe { windows_sys::Win32::Storage::FileSystem::DeleteVolumeMountPointW(mp.as_ptr()) };
-    }
+    remove_letter(&esp_vol);
     ui.message("marking partition 1 as the EFI system partition...");
     set_gpt_type(&fresh.check.disk, esp_off, ESP_TYPE)?;
     ui.progress(Stage::Apply, 1000, 1000);
@@ -428,9 +430,10 @@ pub fn apply_to_disk(prep: &ApplyPrep, ui: &dyn JobUi) -> Result<String, String>
 
 // ---------------------------------------------------------------- boot repair
 
-/// A confirmed boot repair: rebuild the UEFI boot files of the Windows on `disk` with bcdboot
-/// (Macrium's "Fix Windows boot problems"). Only the EFI system partition's files change; the
-/// partition is briefly marked as basic data so it can get a drive letter, then marked back.
+/// A confirmed boot repair: rebuild the boot files of the Windows on `disk` with bcdboot
+/// (Macrium's "Fix Windows boot problems"). GPT (UEFI): only the EFI system partition's files
+/// change; the partition is briefly marked as basic data so it can get a drive letter, then marked
+/// back. MBR (BIOS): the files on the system partition, the boot code, the active mark.
 pub struct BootRepairPrep {
     pub check: TargetCheck,
     pub allow_physical: bool,
@@ -485,7 +488,7 @@ impl BootRepairPrep {
 const ESP_TYPE_STR: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
 const DATA_TYPE_STR: &str = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7";
 
-/// Read-only: finds the EFI system partition and the Windows partition on `disk` and runs the
+/// Read-only: finds the system partition and the Windows partition on `disk` and runs the
 /// same target gates as a restore (protected disks, virtual disks only on the desktop).
 pub fn prepare_boot_repair(disk: u32, allow_physical: bool) -> Result<BootRepairPrep, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -494,64 +497,34 @@ pub fn prepare_boot_repair(disk: u32, allow_physical: bool) -> Result<BootRepair
         .map_err(|e| format!("cannot check disk {disk}: {e}"))?;
     let mut problems = Vec::new();
     let d = &check.disk;
-    let bios = matches!(d.style, crate::disk::Style::Mbr);
-    if !bios && !matches!(d.style, crate::disk::Style::Gpt) {
+    let bios = d.style == Style::Mbr;
+    if !bios && d.style != Style::Gpt {
         problems.push("the disk has no partition table".into());
     }
-    if bios {
-        if !check.refusals.is_empty() {
-            return Ok(BootRepairPrep { esp: None, bios, windows: None, problems, check, allow_physical });
+    let mut esp = None;
+    if !bios {
+        let esps: Vec<u64> = d.partitions.iter().filter(|p| p.type_guid.eq_ignore_ascii_case(ESP_TYPE_STR)).map(|p| p.offset).collect();
+        match esps[..] {
+            [one] => esp = Some(one),
+            [] => problems.push("no EFI system partition on this disk".into()),
+            _ => problems.push("more than one EFI system partition on this disk".into()),
         }
-        let wins = windows_partitions(d);
-        let windows = match wins.as_slice() {
-            [one] => Some(*one),
-            [] => {
-                problems.push("no partition with a Windows folder (Windows\\System32\\config\\SYSTEM) on this disk".into());
-                None
-            }
-            _ => {
-                problems.push("more than one Windows installation on this disk; repair it with bcdboot by hand".into());
-                None
-            }
-        };
-        // The active partition holds the boot files ("System Reserved"), if it is a file system
-        // bcdboot can write (NTFS / FAT); otherwise the Windows partition becomes the system one.
-        let active = crate::target::mbr_active(disk).ok().flatten();
-        let fs_ok = |off: u64| d.partitions.iter().any(|p| p.offset == off && matches!(p.mbr_type, 0x07 | 0x06 | 0x0B | 0x0C | 0x0E));
-        let sys = match active {
-            Some(a) if fs_ok(a) => Some(a),
-            _ => windows,
-        };
-        return Ok(BootRepairPrep { check, allow_physical, esp: sys, bios, windows, problems });
     }
-    let esps: Vec<u64> = d.partitions.iter().filter(|p| p.type_guid.eq_ignore_ascii_case(ESP_TYPE_STR)).map(|p| p.offset).collect();
-    let esp = match esps.as_slice() {
-        [one] => Some(*one),
-        [] => {
-            problems.push("no EFI system partition on this disk".into());
-            None
-        }
-        _ => {
-            problems.push("more than one EFI system partition on this disk".into());
-            None
-        }
-    };
+    let mut windows = None;
     // A refused disk (e.g. this computer's own) is not probed: no temporary drive letters there.
-    if !check.refusals.is_empty() {
-        return Ok(BootRepairPrep { esp, bios, windows: None, problems, check, allow_physical });
+    if check.refusals.is_empty() {
+        match windows_partitions(d)[..] {
+            [one] => windows = Some(one),
+            [] => problems.push("no partition with a Windows folder (Windows\\System32\\config\\SYSTEM) on this disk".into()),
+            _ => problems.push("more than one Windows installation on this disk; repair it with bcdboot by hand".into()),
+        }
+        if bios {
+            // The active partition holds the boot files ("System Reserved"), if it is a file system
+            // bcdboot can write (NTFS / FAT); otherwise the Windows partition becomes the system one.
+            let fs_ok = |off: &u64| d.partitions.iter().any(|p| p.offset == *off && matches!(p.mbr_type, 0x07 | 0x06 | 0x0B | 0x0C | 0x0E));
+            esp = crate::target::mbr_active(disk).ok().flatten().filter(fs_ok).or(windows);
+        }
     }
-    let wins = windows_partitions(d);
-    let windows = match wins.as_slice() {
-        [one] => Some(*one),
-        [] => {
-            problems.push("no partition with a Windows folder (Windows\\System32\\config\\SYSTEM) on this disk".into());
-            None
-        }
-        _ => {
-            problems.push("more than one Windows installation on this disk; repair it with bcdboot by hand".into());
-            None
-        }
-    };
     Ok(BootRepairPrep { check, allow_physical, esp, bios, windows, problems })
 }
 
@@ -602,14 +575,16 @@ fn repair_bios(d: &DiskInfo, sys: u64, win: u64, ui: &dyn JobUi) -> Result<Strin
     ))
 }
 
-/// Puts the ESP type back even when bcdboot fails halfway.
-struct EspTypeGuard<'a>(&'a DiskInfo, u64, bool);
+/// Puts the ESP type back even when bcdboot fails halfway, and takes the letter away that Windows
+/// may have given the partition (`.2`) meanwhile.
+struct EspTypeGuard<'a>(&'a DiskInfo, u64, Option<String>);
 
 impl Drop for EspTypeGuard<'_> {
     fn drop(&mut self) {
-        if self.2 {
-            let _ = set_gpt_type(self.0, self.1, ESP_TYPE);
+        if let Some(v) = &self.2 {
+            remove_letter(v);
         }
+        let _ = set_gpt_type(self.0, self.1, ESP_TYPE);
     }
 }
 
@@ -630,8 +605,9 @@ pub fn repair_boot(prep: &BootRepairPrep, ui: &dyn JobUi) -> Result<String, Stri
     ui.progress(Stage::Apply, 0, 3);
     ui.message("giving the EFI system partition a temporary drive letter...");
     set_gpt_type(d, esp, DATA_TYPE)?;
-    let guard = EspTypeGuard(d, esp, true);
+    let mut guard = EspTypeGuard(d, esp, None);
     let esp_vol = volume_at(n, esp).ok_or("the EFI system partition did not appear as a volume")?;
+    guard.2 = Some(esp_vol.clone());
     let win_vol = volume_at(n, win).ok_or("the Windows partition is not a volume")?;
     let s = TempLetter::mount(&esp_vol)?;
     let w = TempLetter::mount(&win_vol)?;
@@ -652,10 +628,7 @@ pub fn repair_boot(prep: &BootRepairPrep, ui: &dyn JobUi) -> Result<String, Stri
     }
     drop(w);
     drop(s);
-    if let Some(l) = existing_letter(&esp_vol) {
-        let mp = wide(&format!("{l}:\\"));
-        unsafe { windows_sys::Win32::Storage::FileSystem::DeleteVolumeMountPointW(mp.as_ptr()) };
-    }
+    remove_letter(&esp_vol);
     std::mem::forget(guard);
     ui.message("marking the partition as the EFI system partition again...");
     set_gpt_type(d, esp, ESP_TYPE)?;

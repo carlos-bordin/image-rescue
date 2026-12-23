@@ -175,7 +175,7 @@ fn exfat(b: &[u8], part_len: u64, read: Read) -> Res<FatMap> {
     let mut found = None;
     let root_chain = chain(root, (4u64 << 20).div_ceil(cluster).max(64))?;
     'root: for &c in &root_chain {
-        for e in get(read, pos(c), cluster)?.chunks_exact(32) {
+        for e in get(read, pos(c), cluster)?.as_chunks::<32>().0 {
             match e[0] {
                 0 => break 'root,
                 0x81 if e[1] & 1 == 0 => found = Some((u32_(e, 20), u64_(e, 24))),

@@ -409,6 +409,11 @@ impl<W: Write> RecordWriter<W> {
     }
 }
 
+/// The input ended early (`what`), or could not be read at all.
+fn cut_short(e: std::io::Error, what: impl Fn() -> String) -> Error {
+    if e.kind() == std::io::ErrorKind::UnexpectedEof { Error::Format(what()) } else { Error::Io(e) }
+}
+
 /// Reads records sequentially, tracking position and a running BLAKE3.
 pub struct RecordReader<R: Read> {
     inner: R,
@@ -441,7 +446,7 @@ impl<R: Read> RecordReader<R> {
         let mut b = vec![0u8; HEADER_LEN];
         self.inner
             .read_exact(&mut b)
-            .map_err(|_| Error::Format("file shorter than the 4096-byte header".into()))?;
+            .map_err(|e| cut_short(e, || "file shorter than the 4096-byte header".into()))?;
         self.hasher.update(&b);
         self.pos += HEADER_LEN as u64;
         Ok(b)
@@ -477,14 +482,17 @@ impl<R: Read> RecordReader<R> {
         if len > self.limit.saturating_sub(offset) {
             return Err(Error::Corrupt(format!("the record at offset {offset} does not fit in the file")));
         }
-        let mut payload = vec![0u8; len as usize];
-        self.inner
-            .read_exact(&mut payload)
-            .map_err(|_| Error::Format(format!("file ends inside the record at offset {offset}")))?;
+        let ends = || format!("file ends inside the record at offset {offset}");
+        // The length is not checked yet: a damaged one must not end the program.
+        let mut payload = Vec::new();
+        payload
+            .try_reserve_exact(len as usize)
+            .map_err(|_| Error::Corrupt(format!("the record at offset {offset} has an impossible length ({len} bytes)")))?;
+        if self.inner.by_ref().take(len).read_to_end(&mut payload)? as u64 != len {
+            return Err(Error::Format(ends()));
+        }
         let mut crc_bytes = [0u8; 4];
-        self.inner
-            .read_exact(&mut crc_bytes)
-            .map_err(|_| Error::Format(format!("file ends inside the record at offset {offset}")))?;
+        self.inner.read_exact(&mut crc_bytes).map_err(|e| cut_short(e, ends))?;
         let mut crc = crc32fast::Hasher::new();
         crc.update(&hdr);
         crc.update(&payload);
@@ -554,7 +562,7 @@ pub fn decode_stream(b: &[u8]) -> Result<Vec<u64>> {
     }
     let n = u64_at(b, 0) as usize;
     let mut pos = 8;
-    let mut v = Vec::with_capacity(n.min(1 << 26));
+    let mut v = Vec::with_capacity(n.min(b.len()));
     for _ in 0..n {
         v.push(get_varint(b, &mut pos)?);
     }
@@ -602,7 +610,7 @@ pub fn decode_index(b: &[u8], unique_chunks: u64) -> Result<IndexData> {
     }
     let n = u32_at(b, 0) as usize;
     let mut pos = 4;
-    let mut packs = Vec::with_capacity(n);
+    let mut packs = Vec::with_capacity(n.min(b.len() / 32));
     for _ in 0..n {
         if pos + 32 > b.len() {
             return Err(Error::Format("index pack directory truncated".into()));
@@ -616,7 +624,7 @@ pub fn decode_index(b: &[u8], unique_chunks: u64) -> Result<IndexData> {
         });
         pos += 32;
     }
-    let mut chunk_lens = Vec::with_capacity(unique_chunks as usize);
+    let mut chunk_lens = Vec::with_capacity((unique_chunks as usize).min(b.len()));
     for _ in 0..unique_chunks {
         chunk_lens.push(get_varint(b, &mut pos)? as u32);
     }

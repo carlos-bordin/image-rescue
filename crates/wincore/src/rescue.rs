@@ -12,12 +12,12 @@
 //! replaced by ours, and the boot files come from `%SystemRoot%\Boot` (the DVD BCD templates
 //! there are the ADK's). An ISO still needs the ADK (oscdimg).
 
-use crate::jobs::{JobUi, Stage};
+use crate::jobs::{JobUi, Stage, CANCELLED};
+use crate::wim::run_at as run;
+use crate::{console_text, system32};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
-
-const CANCELLED: &str = "cancelled by the user";
 
 pub struct Adk {
     /// `...\Windows Preinstallation Environment\amd64`
@@ -67,7 +67,7 @@ pub fn find_adk() -> Result<Adk, String> {
     let dism = if adk_dism.is_file() {
         adk_dism
     } else {
-        PathBuf::from(std::env::var("SystemRoot").unwrap_or("C:\\Windows".into())).join("System32\\dism.exe")
+        system32("dism.exe")
     };
     if !wim.is_file() || !pe.join("Media").is_dir() {
         return Err(format!(
@@ -103,15 +103,14 @@ pub struct RescueOptions {
 /// Where this PC's Winre.wim is: the location `reagentc /info` reports (read only; its
 /// output is localized, the GLOBALROOT path is not), else `System32\Recovery` (WinRE off).
 pub fn winre_wim() -> Result<PathBuf, String> {
-    let sys = PathBuf::from(std::env::var("SystemRoot").unwrap_or("C:\\Windows".into()));
-    if let Ok(o) = crate::quiet(&mut Command::new(sys.join("System32\\reagentc.exe"))).arg("/info").output() {
-        let text = String::from_utf8_lossy(&o.stdout);
+    if let Ok(o) = crate::quiet(&mut Command::new(system32("reagentc.exe"))).arg("/info").output() {
+        let text = console_text(&o.stdout);
         if let Some(i) = text.find("\\\\?\\GLOBALROOT\\") {
             let dir: String = text[i..].chars().take_while(|c| !c.is_whitespace()).collect();
             return Ok(PathBuf::from(dir).join("Winre.wim"));
         }
     }
-    let off = sys.join("System32\\Recovery\\Winre.wim");
+    let off = system32("Recovery\\Winre.wim");
     if std::fs::metadata(&off).is_ok() {
         return Ok(off);
     }
@@ -208,25 +207,6 @@ pub(crate) fn build_root() -> PathBuf {
     PathBuf::from(std::env::var("ProgramData").unwrap_or("C:\\ProgramData".into()))
         .join("ImageRescue")
         .join("pebuild")
-}
-
-fn run(exe: &Path, args: &[&str]) -> Result<String, String> {
-    let o = crate::quiet(&mut Command::new(exe))
-        .args(args)
-        .output()
-        .map_err(|e| format!("cannot run {}: {e}", exe.display()))?;
-    let text = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
-    if o.status.success() {
-        Ok(text)
-    } else {
-        let tail: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty() && !l.contains('%')).collect();
-        let tail = tail[tail.len().saturating_sub(6)..].join("\n");
-        Err(format!(
-            "{} failed (exit code {}):\n{tail}",
-            exe.file_name().unwrap_or_default().to_string_lossy(),
-            o.status.code().unwrap_or(-1)
-        ))
-    }
 }
 
 /// Discards WIM mounts left under our build root by an earlier interrupted build, then
@@ -327,7 +307,6 @@ Put extra drivers (.inf with their files) in the drivers folder; they are loaded
 
 const DRIVERS_README: &str = "Drivers placed here (each .inf with its files, subfolders allowed) are loaded with drvload when the rescue environment starts.\r\n";
 
-/// Builds the rescue ISO. Needs administrator rights (DISM).
 /// Builds the rescue media folder (steps 0-6 of the ISO build: WinPE + our programs + boot
 /// files). `opts.out` is not used. Progress: `Stage::Rescue`, `total` steps.
 pub fn build_media(opts: &RescueOptions, total: u64, ui: &dyn JobUi) -> Result<BuiltMedia, String> {
@@ -361,7 +340,7 @@ pub fn build_media(opts: &RescueOptions, total: u64, ui: &dyn JobUi) -> Result<B
             Some(w)
         }
     };
-    let dism = adk.as_ref().map(|a| a.dism.clone()).unwrap_or_else(|| PathBuf::from(std::env::var("SystemRoot").unwrap_or("C:\\Windows".into())).join("System32\\dism.exe"));
+    let dism = adk.as_ref().map(|a| a.dism.clone()).unwrap_or_else(|| system32("dism.exe"));
     let base_wim = adk.as_ref().map(|a| a.wim.clone()).or(winre.clone()).unwrap();
     clean_stale(&dism, ui);
     check_cancel()?;
@@ -450,7 +429,7 @@ pub fn build_media(opts: &RescueOptions, total: u64, ui: &dyn JobUi) -> Result<B
                     &dism,
                     &["/English", &format!("/Image:{}", mount.display()), "/Add-Driver", &format!("/Driver:{}", d.display()), "/Recurse"],
                 )?;
-                let n = out.lines().filter(|l| l.trim_start().starts_with("Installing")).count();
+                let n = out.lines().filter(|l| l.contains("successfully installed")).count();
                 notes.push(format!("drivers added at build time: {n} from {}", d.display()));
             }
             check_cancel()?;
@@ -469,9 +448,9 @@ pub fn build_media(opts: &RescueOptions, total: u64, ui: &dyn JobUi) -> Result<B
                     notes.push("this PC's drivers: Windows PE already has all of them".into());
                 } else {
                     let dir = work.join("pcdrivers");
-                    let copied = crate::harvest::copy_packages(&pkgs, &dir)?;
+                    crate::harvest::copy_packages(&pkgs, &dir)?;
                     let r = run(&dism, &["/English", &format!("/Image:{}", mount.display()), "/Add-Driver", &format!("/Driver:{}", dir.display()), "/Recurse"]);
-                    let names: Vec<String> = copied.iter().map(|p| format!("{} ({})", p.devices[0], p.inf)).collect();
+                    let names: Vec<String> = pkgs.iter().map(|p| format!("{} ({})", p.devices[0], p.inf)).collect();
                     match r {
                         Ok(_) => notes.push(format!("this PC's drivers added: {}", names.join(", "))),
                         // Not fatal: the media works without them on most PCs.
@@ -506,6 +485,10 @@ pub fn build_media(opts: &RescueOptions, total: u64, ui: &dyn JobUi) -> Result<B
         step(5, if inner.is_ok() { "saving the WinPE image..." } else { "discarding the WinPE changes..." });
         let commit = if inner.is_ok() { "/Commit" } else { "/Discard" };
         let un = run(&dism, &["/English", "/Unmount-Image", &mount_arg, commit]);
+        if un.is_err() && inner.is_ok() {
+            // It is still mounted then, and its folder could not be deleted.
+            let _ = run(&dism, &["/English", "/Unmount-Image", &mount_arg, "/Discard"]);
+        }
         let (bootmgr, notes) = inner?;
         un?;
         check_cancel()?;
@@ -543,6 +526,7 @@ pub fn build_media(opts: &RescueOptions, total: u64, ui: &dyn JobUi) -> Result<B
     }
 }
 
+/// Builds the rescue ISO. Needs administrator rights (DISM).
 pub fn build_iso(opts: &RescueOptions, ui: &dyn JobUi) -> Result<RescueReport, String> {
     let t0 = Instant::now();
     let total = 8u64;
@@ -570,7 +554,9 @@ pub fn build_iso(opts: &RescueOptions, ui: &dyn JobUi) -> Result<RescueReport, S
     );
     let media_s = media.to_string_lossy().to_string();
     let out_s = opts.out.to_string_lossy().to_string();
-    run(&adk.oscdimg.join("oscdimg.exe"), &[&bootdata, "-u1", "-udfver102", &media_s, &out_s])?;
+    run(&adk.oscdimg.join("oscdimg.exe"), &[&bootdata, "-u1", "-udfver102", &media_s, &out_s]).inspect_err(|_| {
+        let _ = std::fs::remove_file(&opts.out);
+    })?;
     let iso_bytes = std::fs::metadata(&opts.out).map(|m| m.len()).unwrap_or(0);
     ui.progress(Stage::Rescue, total, total);
     let mut summary = built.summary.clone();

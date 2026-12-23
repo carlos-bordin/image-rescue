@@ -36,14 +36,9 @@ impl WindowsInfo {
         }
         s
     }
-
-    /// Major build number (26100), 0 if unknown.
-    pub fn build_number(&self) -> u32 {
-        self.build.split('.').next().and_then(|b| b.parse().ok()).unwrap_or(0)
-    }
 }
 
-fn product_name(raw: &str, build: u32) -> String {
+pub(crate) fn product_name(raw: &str, build: u32) -> String {
     if build >= 22000 && raw.starts_with("Windows 10") {
         raw.replacen("Windows 10", "Windows 11", 1)
     } else {
@@ -106,7 +101,6 @@ mod tests {
             computer: "PC1".into(),
         };
         assert_eq!(w.describe(), "Windows 11 Pro 24H2 (build 26100.2894), computer PC1");
-        assert_eq!(w.build_number(), 26100);
     }
 
     /// The running system's SOFTWARE hive is locked; `reg save` gives a readable copy.
@@ -114,7 +108,6 @@ mod tests {
     fn reads_this_pc_from_saved_hives() {
         let dir = std::env::temp_dir().join(format!("wininfo-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        let f = dir.join("SOFTWARE");
         let ok = std::process::Command::new("reg.exe")
             .args(["save", "HKLM\\SOFTWARE\\Microsoft\\Windows NT", &dir.join("nt.hiv").to_string_lossy(), "/y"])
             .output()
@@ -130,7 +123,6 @@ mod tests {
         let build = h.string("CurrentVersion", "CurrentBuild").unwrap();
         assert!(build.parse::<u32>().unwrap() >= 10240);
         assert!(h.string("CurrentVersion", "ProductName").unwrap().starts_with("Windows"));
-        let _ = std::fs::remove_file(&f);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

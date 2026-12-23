@@ -80,6 +80,9 @@ pub enum Preset {
 }
 
 impl Preset {
+    /// In the order of the lists in the window.
+    pub const ALL: [Preset; 4] = [Preset::Fast, Preset::Balanced, Preset::Max, Preset::Ultra];
+
     pub fn parse(s: &str) -> Option<Preset> {
         Some(match s {
             "fast" => Preset::Fast,
@@ -302,11 +305,22 @@ pub struct BackupCheck {
 /// zero runs only help). Below that much free space the backup may stop part way.
 const EXPECTED_RATIO: u64 = 2;
 
-/// Checks where `out` would be written for a backup of disk `disk` (read-only, quick): the
-/// folder exists, its file system takes files over 4 GiB (DESIGN 5: FAT32 refused up front),
-/// enough free space for the expected image, and whether it sits on the disk being backed up.
-pub fn check_backup(disk: u32, out: &Path) -> BackupCheck {
-    check_backup_for(disk, out, 2, false)
+/// The folder of the new image `out`, and why no image can be saved there: it must exist and take
+/// files over 4 GiB (DESIGN 5: FAT32 refused up front).
+fn image_folder(out: &Path) -> (PathBuf, Option<String>) {
+    let dir = match out.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    if !dir.is_dir() {
+        let why = format!("the folder {} does not exist", dir.display());
+        return (dir, Some(why));
+    }
+    let fat = crate::shrink::fs_of(&dir).filter(|fs| fs.to_ascii_uppercase().starts_with("FAT"));
+    let why = fat.map(|fs| {
+        format!("{} is on a {fs} drive, which cannot hold files larger than 4 GiB; save the image on an NTFS or exFAT drive", dir.display())
+    });
+    (dir, why)
 }
 
 /// The plan warning `w` says that files in the copy may be worse than on the disk.
@@ -314,26 +328,16 @@ pub fn spoils_files(w: &str) -> bool {
     w.contains("may be damaged") || w.contains("crash-consistent")
 }
 
-/// `check_backup` with the Macrium compression level (used for `.mrimg` only: level 0 stores the
-/// data uncompressed, so the image needs as much space as the data in use). `snapshot`: also say
-/// why a snapshot may not work.
+/// Checks where `out` would be written for a backup of disk `disk` (read-only, quick): its folder,
+/// enough free space for the expected image, and whether it sits on the disk being backed up.
+/// `mr_compression` is used for `.mrimg` only: level 0 stores the data uncompressed, so the image
+/// needs as much space as the data in use. `snapshot`: also say why a snapshot may not work.
 pub fn check_backup_for(disk: u32, out: &Path, mr_compression: u8, snapshot: bool) -> BackupCheck {
     let mut c = BackupCheck { refusals: Vec::new(), warnings: Vec::new(), used: 0, free: None, health: Health::Unknown };
-    let dir = match out.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        _ => PathBuf::from("."),
-    };
+    let (dir, why) = image_folder(out);
+    c.refusals.extend(why);
     if !dir.is_dir() {
-        c.refusals.push(format!("the folder {} does not exist", dir.display()));
         return c;
-    }
-    if let Some(fs) = crate::shrink::fs_of(&dir) {
-        if fs.to_ascii_uppercase().starts_with("FAT") {
-            c.refusals.push(format!(
-                "{} is on a {fs} drive, which cannot hold files larger than 4 GiB; save the image on an NTFS or exFAT drive",
-                dir.display()
-            ));
-        }
     }
     // Used space of the disk's volumes; partitions without a volume (MSR, unknown) count whole.
     if let Ok(info) = query_disk(disk) {
@@ -346,18 +350,7 @@ pub fn check_backup_for(disk: u32, out: &Path, mr_compression: u8, snapshot: boo
         let vols: Vec<_> = crate::volume::list_volumes().into_iter().filter(|v| v.disk == disk).collect();
         for p in &info.partitions {
             match vols.iter().find(|v| v.offset == p.offset) {
-                Some(v) => {
-                    let (mut free, mut total) = (0u64, 0u64);
-                    let ok = unsafe {
-                        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
-                            crate::handle::wide(&v.guid_path).as_ptr(),
-                            std::ptr::null_mut(),
-                            &mut total,
-                            &mut free,
-                        )
-                    };
-                    c.used += if ok != 0 { total.saturating_sub(free) } else { p.len };
-                }
+                Some(v) => c.used += crate::volume::used(&v.guid_path).unwrap_or(p.len),
                 None => c.used += p.len,
             }
         }
@@ -419,11 +412,10 @@ fn backup_log(out: &Path) -> Log {
 pub fn backup(disk: u32, out: &Path, opts: &BackupOptions, ui: &dyn JobUi) -> JobResult<BackupReport> {
     let info = crate::disk::query_source(disk).map_err(|e| format!("cannot open disk {disk}: {e}"))?;
     let mut check = check_backup_for(disk, out, opts.mr_compression, opts.snapshot);
-    if is_mrimg(out) {
-        if opts.mr_compression > 2 {
+    if is_mrimg(out)
+        && opts.mr_compression > 2 {
             check.refusals.push(format!("unknown Macrium compression level {}", opts.mr_compression));
         }
-    }
     if !check.refusals.is_empty() {
         return Err(format!("{}; nothing was started", check.refusals.join("; ")));
     }
@@ -751,14 +743,30 @@ pub fn mrimg_summary(img: &imgcore::mrimg::MrImage) -> Vec<String> {
     v
 }
 
+/// Both paths name one existing file.
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
 /// Converts a Macrium Reflect image into a `.cimg` (every block MD5-checked on the way), then
 /// verifies the result. The source file is only read.
 pub fn import_mrimg(input: &Path, out: &Path, preset: Preset, verify_after: bool, ui: &dyn JobUi) -> JobResult<BackupReport> {
     ui.progress(Stage::Plan, 0, 1);
     let img = imgcore::mrimg::MrImage::open(input).map_err(|e| format!("cannot read {}: {e}", input.display()))?;
+    // Putting the finished file in place would replace the image that was read.
+    if same_file(input, out) {
+        return Err(format!("{} is the Macrium image itself; choose another name for the new image", out.display()));
+    }
+    let (dir, why) = image_folder(out);
+    if let Some(why) = why {
+        return Err(format!("{why}; nothing was started"));
+    }
     let plan_lines = mrimg_summary(&img);
     for l in &plan_lines {
         ui.message(l);
+    }
+    if let Some(free) = crate::shrink::free_bytes(&dir).filter(|f| *f < img.stored_bytes()) {
+        ui.message(&format!("warning: only {} free on the destination; up to {} may be needed", fmt_bytes(free), fmt_bytes(img.stored_bytes())));
     }
     let mut o = CreateOptions { sector_size: 512, compression: preset.compression(), pack_bytes: preset.compression().pack_bytes(), cancel: Some(ui.cancel_flag()), ..CreateOptions::default() };
     o.meta_json = format!(
@@ -985,21 +993,21 @@ pub fn clone_disk(prep: &ClonePrep, snapshot: bool, zero_unallocated: bool, read
         let names = report_damage(&damage, &lost, &found, ui, &mut log);
         copy_warnings.extend(unreadable_line(&lost).map(|l| format!("{l}.\n{}", names.join("\n"))));
     }
-    let mut grow_line = None;
-    if let Some(g) = prep.grow {
-        ui.progress(Stage::Grow, 0, 1);
-        let off = a.target_parts.iter().find(|t| t.0 == g).map(|t| t.1).unwrap_or(0);
-        let line = match extend_partition(d, off) {
-            Ok(x) => x,
-            Err(x) => format!("clone is complete, but grow was skipped: {x}"),
-        };
-        log.line(&format!("grow: {line}"));
-        ui.message(&line);
-        ui.progress(Stage::Grow, 1, 1);
-        grow_line = Some(line);
-    }
+    let grow_line = prep.grow.map(|g| grow_after(d, a, g, "clone", &mut log, ui));
     let bootrefs = remap_boot_refs(n, a, ui);
     Ok(RestoreOutcome { data_bytes: data, zero_bytes: zeros, seconds, grow: grow_line, readback: compared, bootrefs, boot: post_boot_check(n, ui), secure_boot: post_secure_boot(n, ui), delta, copy_warnings })
+}
+
+/// Extends partition `number` over the free space behind it after a finished `what` ("restore",
+/// "clone"); returns the line for the report.
+fn grow_after(d: &DiskInfo, plan: &LayoutPlan, number: u32, what: &str, log: &mut Log, ui: &dyn JobUi) -> String {
+    ui.progress(Stage::Grow, 0, 1);
+    let off = plan.target_parts.iter().find(|t| t.0 == number).map_or(0, |t| t.1);
+    let line = extend_partition(d, off).unwrap_or_else(|x| format!("{what} is complete, but grow was skipped: {x}"));
+    log.line(&format!("grow: {line}"));
+    ui.message(&line);
+    ui.progress(Stage::Grow, 1, 1);
+    line
 }
 
 /// Feeds `extents` read from `source` into `sink` (then `finish`): Data copied, Zero as zeros,
@@ -1198,20 +1206,12 @@ fn mr_reader(src: &mut imgcore::mrimg::MrimgSource) -> impl FnMut(u64, usize) ->
     }
 }
 
-/// `(number, offset, len, is_ntfs)` of the partitions in a Macrium image, for the grow choice.
+/// Partitions of a Macrium image.
 pub fn mrimg_partitions(path: &Path) -> JobResult<Vec<(u32, u64, u64, bool)>> {
     let img = imgcore::mrimg::MrImage::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut src = img.source().map_err(s)?;
     let mut read = mr_reader(&mut src);
-    let layout = SourceLayout::parse(512, img.disk_size, &mut read).map_err(s)?;
-    Ok(layout
-        .parts
-        .iter()
-        .map(|p| {
-            let ntfs = read(p.offset, 512).map(|b| &b[3..11] == b"NTFS    ").unwrap_or(false);
-            (p.number, p.offset, p.len, ntfs)
-        })
-        .collect())
+    partition_rows(512, img.disk_size, &mut read)
 }
 
 /// Read-only: opens the Macrium image, checks disk `disk` (same gates as a restore) and plans
@@ -1257,7 +1257,7 @@ pub fn verify_mrimg(img: &imgcore::mrimg::MrImage, ui: &dyn JobUi) -> JobResult<
         let mut at = e.offset;
         while at < e.offset + e.len {
             if ui.cancelled() {
-                return Err("cancelled by the user; nothing was written".into());
+                return Err(CANCELLED.into());
             }
             let k = ((e.offset + e.len - at) as usize).min(buf.len());
             src.read_at(at, &mut buf[..k]).map_err(|e| format!("the Macrium image is damaged: {e}"))?;
@@ -1278,7 +1278,7 @@ pub fn restore_mrimg(prep: &MrRestorePrep, verify_first: bool, zero_unallocated:
         return Err("the target was refused; nothing was written".into());
     }
     if verify_first {
-        verify_mrimg(&prep.image, ui)?;
+        verify_mrimg(&prep.image, ui).map_err(|e| format!("{e}; nothing was written"))?;
     }
     let fresh = prepare_mrimg_restore(&prep.path, prep.check.disk.number, prep.grow, prep.allow_physical)?;
     if fresh.refused() {
@@ -1320,19 +1320,7 @@ pub fn restore_mrimg(prep: &MrRestorePrep, verify_first: bool, zero_unallocated:
         log.line(&format!("read-back OK: {c} bytes identical"));
     }
     log.finished(d);
-    let mut grow_line = None;
-    if let Some(g) = prep.grow {
-        ui.progress(Stage::Grow, 0, 1);
-        let off = a.target_parts.iter().find(|t| t.0 == g).map(|t| t.1).unwrap_or(0);
-        let line = match extend_partition(d, off) {
-            Ok(x) => x,
-            Err(x) => format!("restore is complete, but grow was skipped: {x}"),
-        };
-        log.line(&format!("grow: {line}"));
-        ui.message(&line);
-        ui.progress(Stage::Grow, 1, 1);
-        grow_line = Some(line);
-    }
+    let grow_line = prep.grow.map(|g| grow_after(d, a, g, "restore", &mut log, ui));
     let bootrefs = remap_boot_refs(n, a, ui);
     Ok(RestoreOutcome { data_bytes: data, zero_bytes: zeros, seconds, grow: grow_line, readback: compared, bootrefs, boot: post_boot_check(n, ui), secure_boot: post_secure_boot(n, ui), delta, copy_warnings: Vec::new() })
 }
@@ -1346,16 +1334,16 @@ pub struct ExportReport {
     pub outcome: RestoreOutcome,
 }
 
-/// Restores an image into a new dynamic VHDX (only the image's data is written to the file),
-/// the same gated path as a restore onto a test virtual disk. With `browse`, the VHDX is then
-/// re-attached read-only so the volumes can be opened in Explorer; otherwise it is left
-/// detached (e.g. to boot it in Hyper-V). The only thing written is the new `.vhdx` file.
 /// Restores a confirmed `prep` onto a virtual disk just created (reads as zeros: Zero extents
 /// are skipped), no read-back. Used for temporary copies.
 pub(crate) fn restore_into_new_vhd(prep: &RestorePrep, ui: &dyn JobUi) -> JobResult<RestoreOutcome> {
     restore_impl(prep, true, false, true, false, ui)
 }
 
+/// Restores an image into a new dynamic VHDX (only the image's data is written to the file),
+/// the same gated path as a restore onto a test virtual disk. With `browse`, the VHDX is then
+/// re-attached read-only so the volumes can be opened in Explorer; otherwise it is left
+/// detached (e.g. to boot it in Hyper-V). The only thing written is the new `.vhdx` file.
 pub fn export_vhdx(image: &Path, out: &Path, browse: bool, ui: &dyn JobUi) -> JobResult<ExportReport> {
     if out.exists() {
         return Err(format!("{} already exists; choose a new file name", out.display()));
@@ -1455,8 +1443,6 @@ impl RestorePrep {
     }
 }
 
-/// Confirmation-screen lines shared by restore and clone: target disk, what gets dismounted,
-/// the source line, layout notes, resulting partitions, refusals.
 /// Rescue environment: does the image boot the way this PC started (UEFI vs legacy BIOS)?
 fn boot_compat(sector: u64, disk_size: u64, read: &mut dyn FnMut(u64, usize) -> imgcore::error::Result<Vec<u8>>) -> Vec<String> {
     if !crate::pe::is_winpe() {
@@ -1500,7 +1486,7 @@ fn delta_line(delta: bool, same_layout: bool) -> String {
 /// choosing the wrong disk): ": E: NTFS 'Data', 120 GiB used, holds Windows 11 Pro ..., computer X".
 /// Empty when the partition has no volume. Read-only.
 pub fn volume_detail(vols: &[crate::volume::Volume], disk: u32, offset: u64) -> String {
-    use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetVolumeInformationW};
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
     let Some(vol) = vols.iter().find(|v| v.disk == disk && v.offset == offset) else { return String::new() };
     let w = crate::handle::wide(&vol.guid_path);
     let mut label = [0u16; 64];
@@ -1520,9 +1506,8 @@ pub fn volume_detail(vols: &[crate::volume::Volume], disk: u32, offset: u64) -> 
     let (label, fs) = (z(&label), z(&fs));
     parts.push(if label.is_empty() { fs } else { format!("{fs} '{label}'") });
     let mut line = parts.join(" ");
-    let (mut total, mut free) = (0u64, 0u64);
-    if unsafe { GetDiskFreeSpaceExW(w.as_ptr(), std::ptr::null_mut(), &mut total, &mut free) } != 0 {
-        line.push_str(&format!(", {} used", fmt_bytes(total.saturating_sub(free))));
+    if let Some(used) = crate::volume::used(&vol.guid_path) {
+        line.push_str(&format!(", {} used", fmt_bytes(used)));
     }
     if let Some(win) = crate::wininfo::read(&vol.guid_path) {
         line.push_str(&format!(", holds {}", win.describe()));
@@ -1530,6 +1515,8 @@ pub fn volume_detail(vols: &[crate::volume::Volume], disk: u32, offset: u64) -> 
     format!(": {line}")
 }
 
+/// Confirmation-screen lines shared by restore and clone: target disk, what gets dismounted,
+/// the source line, layout notes, resulting partitions, refusals.
 fn target_summary(check: &TargetCheck, plan: Option<&LayoutPlan>, source_line: String, compat: &[String], delta: bool) -> Vec<String> {
     let d = &check.disk;
     let mut v = vec![format!(
@@ -1630,41 +1617,28 @@ fn plan_layout(
     Ok(plan)
 }
 
-/// Partitions of the image (number, offset, len, is NTFS), for a "grow" chooser.
-/// `(number, offset, len, is_ntfs)` of the partitions of a live disk (read-only), for the
-/// clone dialog's grow choice.
+/// `(number, offset, len, is_ntfs)` of the partitions read through `read`, for a grow choice.
+fn partition_rows(sector: u32, size: u64, read: &mut dyn FnMut(u64, usize) -> imgcore::error::Result<Vec<u8>>) -> JobResult<Vec<(u32, u64, u64, bool)>> {
+    let src = SourceLayout::parse(sector as u64, size, &mut |o, l| read(o, l)).map_err(s)?;
+    // 4096 bytes: also a whole sector of a 4Kn disk.
+    let mut ntfs = |o| read(o, 4096).map(|b| &b[3..11] == b"NTFS    ").unwrap_or(false);
+    Ok(src.parts.iter().map(|p| (p.number, p.offset, p.len, ntfs(p.offset))).collect())
+}
+
+/// Partitions of a live disk (read-only), for the clone dialog.
 pub fn disk_partitions(n: u32) -> JobResult<Vec<(u32, u64, u64, bool)>> {
     let d = query_disk(n).map_err(s)?;
     let mut raw = crate::disk::RawDisk::open_disk(n).map_err(s)?;
-    let mut read = |o: u64, l: usize| -> imgcore::error::Result<Vec<u8>> {
+    partition_rows(d.sector_size, d.size, &mut |o, l| {
         let mut b = vec![0u8; l];
         raw.read_at(o, &mut b)?;
         Ok(b)
-    };
-    let src = SourceLayout::parse(d.sector_size as u64, d.size, &mut read).map_err(s)?;
-    Ok(src
-        .parts
-        .iter()
-        .map(|p| {
-            let ntfs = read(p.offset, 512).map(|b| &b[3..11] == b"NTFS    ").unwrap_or(false);
-            (p.number, p.offset, p.len, ntfs)
-        })
-        .collect())
+    })
 }
 
+/// Partitions of an image.
 pub fn image_partitions(img: &Image) -> JobResult<Vec<(u32, u64, u64, bool)>> {
-    let src = SourceLayout::parse(img.header.sector_size as u64, img.header.disk_size, &mut |o, l| {
-        img.read_disk_range(o, l)
-    })
-    .map_err(s)?;
-    Ok(src
-        .parts
-        .iter()
-        .map(|p| {
-            let ntfs = img.read_disk_range(p.offset, 512).map(|b| &b[3..11] == b"NTFS    ").unwrap_or(false);
-            (p.number, p.offset, p.len, ntfs)
-        })
-        .collect())
+    partition_rows(img.header.sector_size, img.header.disk_size, &mut |o, l| img.read_disk_range(o, l))
 }
 
 /// Read-only: checks disk `disk` as a target and plans the layout. Nothing is written.
@@ -1913,19 +1887,7 @@ fn restore_impl(prep: &RestorePrep, verify_first: bool, zero_unallocated: bool, 
         log.line(&format!("read-back OK: {c} bytes identical"));
     }
     log.finished(d);
-    let mut grow_line = None;
-    if let Some(g) = prep.grow {
-        ui.progress(Stage::Grow, 0, 1);
-        let off = a.target_parts.iter().find(|t| t.0 == g).map(|t| t.1).unwrap_or(0);
-        let line = match extend_partition(d, off) {
-            Ok(x) => x,
-            Err(x) => format!("restore is complete, but grow was skipped: {x}"),
-        };
-        log.line(&format!("grow: {line}"));
-        ui.message(&line);
-        ui.progress(Stage::Grow, 1, 1);
-        grow_line = Some(line);
-    }
+    let grow_line = prep.grow.map(|g| grow_after(d, a, g, "restore", &mut log, ui));
     let bootrefs = remap_boot_refs(n, a, ui);
     Ok(RestoreOutcome { data_bytes: r.data_bytes, zero_bytes: r.zero_bytes, seconds, grow: grow_line, readback: compared, bootrefs, boot: post_boot_check(n, ui), secure_boot: post_secure_boot(n, ui), delta, copy_warnings: Vec::new() })
 }
@@ -1951,7 +1913,10 @@ impl Log {
         Log::open_file(&PathBuf::from(format!("{}.{what}.log", image.display())))
     }
     fn open_file(p: &Path) -> Log {
-        let mut log = Log(std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
+        crate::trace::near(p);
+        let f = std::fs::OpenOptions::new().create(true).append(true).open(p);
+        crate::trace::line("file", &format!("job log {} {}", p.display(), f.as_ref().err().map_or("ok".into(), |e| format!("NOT WRITTEN: {e}"))));
+        let mut log = Log(f.ok());
         let place = if crate::pe::is_winpe() { "the rescue environment (WinPE)" } else { "Windows" };
         log.line(&format!("Image Rescue {} running in {place}", env!("CARGO_PKG_VERSION")));
         log
@@ -1966,6 +1931,7 @@ impl Log {
     }
     fn line(&mut self, text: &str) {
         use std::io::Write;
+        crate::trace::line("log", text);
         if let Some(f) = &mut self.0 {
             let _ = writeln!(f, "[{}] {text}", unix_now());
         }

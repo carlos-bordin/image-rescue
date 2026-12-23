@@ -54,12 +54,12 @@ pub fn valid_unc(unc: &str) -> bool {
 /// credentials (`user` may be `DOMAIN\user`, `server\user` or `user@domain`). Not
 /// remembered across logons. Returns the drive, e.g. "Z:".
 pub fn map(unc: &str, user: Option<&str>, password: Option<&str>, letter: Option<char>) -> Result<String, String> {
-    let unc = unc.trim().trim_end_matches('\\');
-    let unc = unc.replace('/', "\\");
-    if !valid_unc(&unc) {
+    let unc = unc.trim().replace('/', "\\");
+    let unc = unc.trim_end_matches('\\');
+    if !valid_unc(unc) {
         return Err(format!(r"'{unc}' is not a network folder; write it as \\server\share (or \\192.168.1.10\share)"));
     }
-    if let Some((l, _)) = mapped_drives().into_iter().find(|(_, r)| r.eq_ignore_ascii_case(&unc)) {
+    if let Some((l, _)) = mapped_drives().into_iter().find(|(_, r)| r.eq_ignore_ascii_case(unc)) {
         return Ok(l);
     }
     let letter = match letter {
@@ -71,7 +71,7 @@ pub fn map(unc: &str, user: Option<&str>, password: Option<&str>, letter: Option
     }
     let local = format!("{letter}:");
     let mut lw = wide(&local);
-    let mut rw = wide(&unc);
+    let mut rw = wide(unc);
     let res = NETRESOURCEW {
         dwType: RESOURCETYPE_DISK,
         lpLocalName: lw.as_mut_ptr(),
@@ -93,10 +93,11 @@ pub fn map(unc: &str, user: Option<&str>, password: Option<&str>, letter: Option
     // In the rescue environment the network may not be up yet (wpeinit started it in the
     // background, or a driver was loaded later): start it and try once more.
     if matches!(r, 53 | 1231 | 1222) && crate::pe::is_winpe() {
-        let _ = crate::quiet(&mut std::process::Command::new("wpeutil.exe")).arg("InitializeNetwork").status();
-        let _ = crate::quiet(&mut std::process::Command::new("wpeutil.exe")).arg("WaitForNetwork").status();
+        let _ = crate::trace::output(crate::quiet(&mut std::process::Command::new(crate::system32("wpeutil.exe"))).arg("InitializeNetwork"));
+        let _ = crate::trace::output(crate::quiet(&mut std::process::Command::new(crate::system32("wpeutil.exe"))).arg("WaitForNetwork"));
         r = call();
     }
+    crate::trace::line("net", &format!("connect {unc} as {local} code={r}"));
     if r == 0 {
         return Ok(local);
     }

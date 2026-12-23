@@ -56,6 +56,11 @@ pub fn media_disks() -> Vec<u32> {
     out
 }
 
+/// Drive letters that exist.
+pub fn drive_letters() -> Vec<char> {
+    drive_roots().iter().filter_map(|r| r.to_string_lossy().chars().next()).collect()
+}
+
 /// Drive roots (`C:\` ...) that exist.
 pub(crate) fn drive_roots() -> Vec<PathBuf> {
     let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
@@ -95,7 +100,7 @@ pub fn load_drivers() -> Vec<String> {
         let mut infs = Vec::new();
         find_infs(&dir, &mut infs, 0);
         for inf in infs {
-            let r = crate::quiet(&mut std::process::Command::new("drvload.exe")).arg(&inf).output();
+            let r = crate::trace::output(crate::quiet(&mut std::process::Command::new(crate::system32("drvload.exe"))).arg(&inf));
             lines.push(match r {
                 Ok(o) if o.status.success() => format!("driver loaded: {}", inf.display()),
                 Ok(o) => format!(

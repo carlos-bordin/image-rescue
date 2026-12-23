@@ -208,7 +208,7 @@ pub(crate) fn rebuild_index(path: &Path, unique_chunks: Option<u64>) -> Result<I
                 if e.pack_id as usize != out.packs.len() || e.first_chunk_id != out.chunk_lens.len() as u64 {
                     return Err(bad(at));
                 }
-                let lens = t.chunks_exact(PACK_ENTRY_LEN).map(|c| u32::from_le_bytes(c[32..36].try_into().unwrap()));
+                let lens = t.as_chunks::<PACK_ENTRY_LEN>().0.iter().map(|c| u32::from_le_bytes(c[32..36].try_into().unwrap()));
                 if lens.clone().map(|l| l as u64).sum::<u64>() != e.uncompressed_len {
                     return Err(bad(at));
                 }

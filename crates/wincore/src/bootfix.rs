@@ -4,8 +4,8 @@
 //! rewritten from the old offsets to the new ones. GPT disks name partitions by GUID, which a
 //! move keeps (verified on hardware), so nothing is done there.
 //!
-//! The BCD and SYSTEM hives are edited as private application hives (RegLoadAppKey), the
-//! binary device elements byte by byte: no bcdedit, so it is the same in WinPE and on a
+//! The BCD is edited as a private application hive (RegLoadAppKey), SYSTEM as a hive loaded for a
+//! moment under HKLM, the binary device elements byte by byte: no bcdedit, so it is the same in WinPE and on a
 //! desktop (where bcdedit would record a partition on a VHD as a VHD-relative device) and
 //! does not depend on the display language.
 
@@ -254,7 +254,6 @@ pub fn remap_mbr_refs(n: u32, sig: u32, moves: &[(u64, u64)], parts: &[(u32, u64
     let mut mbr = vec![0u8; 512];
     use imgcore::BlockSource;
     raw.read_at(0, &mut mbr).map_err(|e| format!("cannot read disk {n}: {e}"))?;
-    drop(raw);
     let now = u32::from_le_bytes(mbr[440..444].try_into().unwrap());
     if now != sig {
         return Err(format!(
@@ -266,8 +265,18 @@ pub fn remap_mbr_refs(n: u32, sig: u32, moves: &[(u64, u64)], parts: &[(u32, u64
     let mut failed = Vec::new();
     let mut mounted = 0;
     for &(num, off, _) in parts {
-        let Some(vol) = crate::target::volume_at(n, off) else { continue };
-        let Ok(l) = crate::wim::TempLetter::mount(&vol) else { continue };
+        let l = match crate::target::volume_at(n, off).map(|v| crate::wim::TempLetter::mount(&v)) {
+            Some(Ok(l)) => l,
+            r => {
+                // Windows does not mount every partition; one with a file system it knows may hold
+                // the entries.
+                let mut boot = vec![0u8; 4096];
+                if raw.read_at(off, &mut boot).is_ok() && matches!(crate::analyze::detect_fs(&boot), "NTFS" | "FAT32" | "FAT") {
+                    failed.push(format!("partition {num} could not be opened{}", r.and_then(Result::err).map(|e| format!(": {e}")).unwrap_or_default()));
+                }
+                continue;
+            }
+        };
         mounted += 1;
         let root = std::path::PathBuf::from(l.root());
         let bcd = root.join("Boot\\BCD");

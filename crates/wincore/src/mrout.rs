@@ -77,23 +77,7 @@ pub fn mr_disk(info: &DiskInfo, lead: &[u8]) -> io::Result<MrDisk> {
         serial = raw_str(&desc, u32le(&desc, 24));
     }
     let disk_id = match info.style {
-        Style::Gpt if lead.len() >= 1024 && &lead[512..520] == b"EFI PART" => {
-            let g = &lead[512 + 56..512 + 72];
-            format!(
-                "{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
-                u32le(g, 0),
-                u16le(g, 4),
-                u16le(g, 6),
-                g[8],
-                g[9],
-                g[10],
-                g[11],
-                g[12],
-                g[13],
-                g[14],
-                g[15]
-            )
-        }
+        Style::Gpt if lead.len() >= 1024 && &lead[512..520] == b"EFI PART" => crate::disk::guid_text(lead[568..584].try_into().unwrap()),
         _ => format!("{:08X}", u32le(lead, 440)),
     };
     Ok(MrDisk {
@@ -149,22 +133,22 @@ fn used_in(extents: &[Extent], s: u64, e: u64) -> u64 {
 fn ntfs_fs(boot: &[u8], offset: u64, len: u64, extents: &[Extent]) -> Option<MrFs> {
     let bps = u16le(boot, 0x0b);
     let spc_raw = boot[0x0d] as u64;
-    let spc = if spc_raw > 0x80 { 1u64 << (256 - spc_raw) } else { spc_raw };
-    if bps != 512 || spc == 0 {
+    let spc = if spc_raw > 0x80 { 1u64 << (256 - spc_raw).min(16) } else { spc_raw };
+    if bps != 512 || !spc.is_power_of_two() || bps * spc > 2 << 20 {
         return None;
     }
     let cluster = bps * spc;
     let frs = boot[0x40] as i8;
-    let record = if frs < 0 { 1u64 << (-(frs as i32)) } else { frs as u64 * cluster };
+    let record = if frs < 0 { 1u64 << (-(frs as i32)).min(20) } else { frs as u64 * cluster };
     let total = u64::from_le_bytes(boot[0x28..0x30].try_into().unwrap()) / spc;
-    let area = (total * cluster).min(len);
+    let area = total.saturating_mul(cluster).min(len);
     let used = used_in(extents, offset, offset + area);
     let mft_lcn = u64::from_le_bytes(boot[0x30..0x38].try_into().unwrap());
     Some(MrFs::Ntfs {
         cluster: cluster as u32,
         record: record as u32,
         free_clusters: total.saturating_sub(used.div_ceil(cluster)),
-        mft_at: offset + mft_lcn * cluster,
+        mft_at: offset.saturating_add(mft_lcn.saturating_mul(cluster)),
     })
 }
 
@@ -177,7 +161,7 @@ fn fat32_fs(src: &mut dyn BlockSource, boot: &[u8], offset: u64, len: u64) -> io
         return Ok(None);
     }
     let heap_rel = (rsv + nfat * fatsz) * bps;
-    if heap_rel >= len || heap_rel > 256 << 20 || totsec * bps > len {
+    if heap_rel >= len || heap_rel > 256 << 20 || totsec * bps > len || heap_rel / bps >= totsec {
         return Ok(None);
     }
     let clusters = (totsec - heap_rel / bps) / spc;

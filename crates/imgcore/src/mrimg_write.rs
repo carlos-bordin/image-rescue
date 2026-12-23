@@ -58,7 +58,7 @@ pub enum MrFs {
     /// Smart copy of NTFS: cluster size, file record size, free clusters, absolute disk offset
     /// of the first $MFT cluster (Reflect's field equals it on every sample volume).
     Ntfs { cluster: u32, record: u32, free_clusters: u64, mft_at: u64 },
-    /// FAT12/16/32: the area before the cluster heap (boot sector, reserved sectors, FATs) is
+    /// FAT32: the area before the cluster heap (boot sector, reserved sectors, FATs) is
     /// stored raw; the index covers the heap. Offsets are absolute disk offsets.
     Fat { cluster: u32, fat_start: u64, heap: u64, clusters: u64, free_clusters: u64 },
     /// Anything else: every sector stored.
@@ -73,7 +73,7 @@ pub struct MrPartition {
     pub len: u64,
     /// MBR partition entry (MBR disks: the real one; GPT: a made-up entry with `kind`).
     pub entry: [u8; 16],
-    /// MBR type byte (GPT: 0x07 NTFS/exFAT, 0x0C FAT32, 0x0E FAT16, 0x99 other, as Reflect).
+    /// MBR type byte (GPT: 0x07 NTFS/exFAT, 0x0C FAT32, 0x99 other, as Reflect).
     pub kind: u8,
     /// MBR disk signature (0 on GPT).
     pub signature: u32,
@@ -134,7 +134,6 @@ pub struct MrWriteSummary {
     /// Uncompressed bytes of the stored blocks and system areas.
     pub data_bytes: u64,
     pub file_bytes: u64,
-    pub blocks: u64,
 }
 
 /// MFC CArchive string (ANSI): u8 length, or 0xFF + u16, or 0xFF 0xFFFF + u32. Characters
@@ -442,7 +441,6 @@ pub fn write_mrimg(
                     for ((i, _), (h, c)) in raw.iter().zip(enc) {
                         records[k][*i] = (pos, h, c.len() as u32);
                         pos += c.len() as u64;
-                        sum.blocks += 1;
                         sum.data_bytes += plans[k].bs;
                         done += plans[k].bs;
                         out.push(c);

@@ -6,12 +6,14 @@ use imgcore::{
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
+use wincore::jobs::{fmt_bytes, fmt_dur, same_file};
+use wincore::trace;
 
 const USAGE: &str = "\
 cimg - disk image tool (development CLI)
 
 USAGE:
-  cimg create  <source-file> <out.cimg> [--preset max|balanced|fast] [--threads N]
+  cimg create  <source-file> <out.cimg> [--preset fast|balanced|max|ultra] [--threads N] [--level N] [--window-log N]
                                         [--pack-mib N] [--group-mib N] [--cdc MIN,AVG,MAX] [--no-verify]
   cimg info    <image.cimg>
   cimg verify  <image.cimg> [--quick|--structural|--full] [--cached]
@@ -21,6 +23,9 @@ USAGE:
   cimg vhd-detach <path.vhdx>
   cimg rescue-iso <out.iso> [--bootex] [--drivers <folder>] [--no-pc-drivers]   (WinPE rescue ISO; needs the ADK;
                                         this PC's storage/network drivers missing in WinPE are added unless --no-pc-drivers)
+  cimg disks   (the disks of this PC and their partitions)
+  cimg plan <disk#> [--no-vss]   (read-only: what a backup of the disk would store)
+  cimg bitmap <volume>   (read-only: used clusters of an NTFS volume, e.g. \\\\.\\C:)
   cimg backup <disk#> <out.cimg|out.mrimg> [--no-vss] [--preset fast|balanced|max|ultra] [--mr-compression none|medium|high]
                      [--no-verify] [--damaged-minutes N]   (N: how long bad areas of a failing disk are tried once the rest is saved; normally 120)
   cimg read-speed <disk#> [--no-vss]   (read-only: how fast the disk is read with 1, 2 and 8 reads at once)
@@ -52,14 +57,39 @@ USAGE:
                                         [--shrink <PART#|auto> [--work <folder>]]   (disk smaller than the image's layout: the NTFS
                                         partition is shrunk by Windows in a temporary virtual disk, then copied over)
 
-Sources and targets are plain files for now (raw disk support comes with the
-elevated Windows layer). 'create' verifies the written image uncached unless
---no-verify is given; 'restore' runs a full verify first unless --skip-verify.
+The source of 'create' and the target of 'restore' are plain files; 'backup', 'clone' and
+'restore-disk' work on disks and need administrator rights. A written image is verified
+uncached unless --no-verify is given; a restore verifies the image first unless --skip-verify.
 ";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match run(&args) {
+    if args.is_empty() || matches!(args[0].as_str(), "help" | "--help" | "-h") {
+        print!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    // Commands that change a disk, make or check a backup, or touch the network leave a session log.
+    let logged = !matches!(args[0].as_str(), "create" | "restore" | "info" | "disks" | "bitmap" | "wim-info" | "net-list" | "vhd-create") && options(&args[0]).is_some();
+    let job = logged.then(|| {
+        std::panic::set_hook(Box::new(|i| {
+            eprintln!("{i}");
+            trace::last_words("PANIC", &i.to_string());
+        }));
+        trace::begin("cimg");
+        trace::catch_crashes();
+        imgcore::retry::set_notifier(std::sync::Arc::new(|t: &str| {
+            trace::line("retry", t);
+            eprintln!("{t}");
+        }));
+        JOB.get_or_init(|| trace::Job::start(&args[0]))
+    });
+    let r = run(&args);
+    if let Some(job) = job {
+        job.end(&r.as_ref().map(|_| String::new()).map_err(|e| e.to_string()), false);
+        job.after();
+        trace::end(if r.is_ok() { "exit=0" } else { "exit=1" });
+    }
+    match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
@@ -68,19 +98,21 @@ fn main() -> ExitCode {
     }
 }
 
+/// The command as a job of the session log.
+static JOB: std::sync::OnceLock<trace::Job> = std::sync::OnceLock::new();
+
 /// `--shrink <PART#|auto> [--work <folder>]`: shrink a partition in a temporary copy, then
 /// write that onto the smaller disk `n` (image, Macrium image or clone).
 fn run_shrink(src: wincore::shrink::ShrinkSource, n: u32, sv: &str, rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    for f in ["--no-vss", "--grow", "--zero-unallocated", "--skip-verify", "--delta", "--no-delta"] {
+        if flag(rest, f) {
+            return Err(format!("{f} cannot be used together with --shrink").into());
+        }
+    }
     let part = if sv == "auto" { None } else { Some(sv.parse().map_err(|_| "--shrink wants a partition number or auto")?) };
     let work = opt(rest, "--work").map(std::path::PathBuf::from);
     let prep = wincore::shrink::prepare_shrink(&src, n, part, work.as_deref(), flag(rest, "--allow-physical"))?;
-    for l in prep.summary() {
-        if l.starts_with("REFUSED") {
-            eprintln!("{l}");
-        } else {
-            println!("{l}");
-        }
-    }
+    show(&prep.summary());
     if prep.refused() {
         return Err("refused, nothing was written".into());
     }
@@ -104,38 +136,74 @@ fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
         .map(|s| s.as_str())
 }
 
-fn positional(args: &[String]) -> Vec<&String> {
-    let value_flags = ["--disk", "--preset", "--threads", "--pack-mib", "--cdc", "--level", "--window-log", "--target-size", "--grow", "--sector", "--drivers", "--shrink", "--work", "--user", "--password", "--letter", "--mr-compression", "--damaged-minutes", "--group-mib"];
+/// The options of a command: switches, and those followed by a value. None: no such command.
+fn options(cmd: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
+    Some(match cmd {
+        "create" => (&["--no-verify"], &["--preset", "--threads", "--level", "--window-log", "--group-mib", "--pack-mib", "--cdc"]),
+        "verify" => (&["--quick", "--structural", "--full", "--cached"], &[]),
+        "restore" => (&["--zero-unallocated", "--skip-verify"], &["--target-size", "--grow"]),
+        "restore-disk" => (
+            &["--yes", "--allow-physical", "--no-readback", "--zero-unallocated", "--skip-verify", "--delta", "--no-delta"],
+            &["--grow", "--shrink", "--work"],
+        ),
+        "clone" => (
+            &["--yes", "--allow-physical", "--no-readback", "--zero-unallocated", "--no-vss", "--delta", "--no-delta"],
+            &["--grow", "--shrink", "--work"],
+        ),
+        "plan" | "read-speed" => (&["--no-vss"], &[]),
+        "backup" => (&["--no-vss", "--no-verify"], &["--preset", "--mr-compression", "--damaged-minutes"]),
+        "vhd-create" => (&[], &["--sector"]),
+        "mrimg-info" => (&["--verify"], &[]),
+        "export-vhdx" => (&["--browse"], &[]),
+        "import-mrimg" => (&["--no-verify"], &["--preset"]),
+        "secboot-check" => (&[], &["--disk"]),
+        "wim-apply" | "boot-repair" => (&["--yes", "--allow-physical"], &[]),
+        "boot-check" => (&["--allow-physical"], &[]),
+        "usb-write" => (&["--yes", "--allow-physical", "--no-data", "--update", "--build", "--bootex", "--no-pc-drivers", "--winre"], &["--drivers"]),
+        "prepare-hw" => (&["--yes", "--allow-physical"], &["--drivers"]),
+        "net-map" => (&[], &["--user", "--password", "--letter"]),
+        "save-drivers" => (&[], &["--from-disk", "--to"]),
+        "rescue-iso" => (&["--bootex", "--no-pc-drivers"], &["--drivers"]),
+        "info" | "salvage" | "disks" | "bitmap" | "vhd-detach" | "bitlocker-unlock" | "wim-info" | "net-list" | "net-unmap" | "controllers" => (&[], &[]),
+        _ => return None,
+    })
+}
+
+/// The arguments that are not options. An option the command does not know is an error, never
+/// ignored: a misspelt one may be what keeps a disk from being erased.
+fn positional<'a>(cmd: &str, args: &'a [String]) -> Result<Vec<&'a String>, String> {
+    let (switches, values) = options(cmd).ok_or(USAGE)?;
     let mut out = Vec::new();
-    let mut skip = false;
-    for a in args {
-        if skip {
-            skip = false;
-            continue;
-        }
-        if value_flags.contains(&a.as_str()) {
-            skip = true;
-        } else if !a.starts_with("--") {
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if values.contains(&a.as_str()) {
+            // A password may look like an option.
+            if it.next().is_none_or(|v| v.starts_with("--") && a != "--password") {
+                return Err(format!("{a} needs a value"));
+            }
+        } else if a.starts_with('-') && !switches.contains(&a.as_str()) {
+            return Err(format!("'{cmd}' has no option {a} ('cimg help' lists them)"));
+        } else if !a.starts_with('-') {
             out.push(a);
         }
     }
-    out
+    Ok(out)
 }
 
-fn fmt_bytes(n: u64) -> String {
-    let units = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut v = n as f64;
-    let mut u = 0;
-    while v >= 1024.0 && u < units.len() - 1 {
-        v /= 1024.0;
-        u += 1;
+/// Prints what a job is about to do.
+fn show(lines: &[String]) {
+    for l in lines {
+        if l.starts_with("REFUSED") {
+            eprintln!("{l}");
+        } else {
+            println!("{l}");
+        }
     }
-    format!("{v:.2} {}", units[u])
 }
 
-fn fmt_dur(secs: f64) -> String {
-    let s = secs as u64;
-    format!("{:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
+/// Snapshots are taken unless switched off; Windows PE has none.
+fn snapshot(rest: &[String]) -> bool {
+    !flag(rest, "--no-vss") && !wincore::pe::is_winpe()
 }
 
 /// Progress printer with throughput and ETA, rate-limited.
@@ -169,15 +237,18 @@ fn progress_printer(label: &'static str) -> impl FnMut(u64, u64) {
 }
 
 fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let cmd = args.first().map(|s| s.as_str()).unwrap_or("");
-    let rest = if args.is_empty() { &[][..] } else { &args[1..] };
-    let pos = positional(rest);
+    let (cmd, rest) = args.split_first().ok_or(USAGE)?;
+    let cmd = cmd.as_str();
+    let pos = positional(cmd, rest)?;
     match cmd {
         "create" => {
             if pos.len() != 2 {
                 return Err(USAGE.into());
             }
             let (src, out) = (PathBuf::from(pos[0]), PathBuf::from(pos[1]));
+            if same_file(&src, &out) {
+                return Err("the image would replace its own source; choose another name".into());
+            }
             let mut o = CreateOptions::default();
             o.compression = match opt(rest, "--preset").unwrap_or("max") {
                 "ultra" => Compression::ultra(),
@@ -203,7 +274,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 o.pack_bytes = p.parse::<usize>()? << 20;
             }
             if o.group_bytes > 0 && o.group_bytes < 2 * o.pack_bytes {
-                return Err(format!("--group-mib must be 0 or at least twice the pack size ({} MiB)", 2 * o.pack_bytes >> 20).into());
+                return Err(format!("--group-mib must be 0 or at least twice the pack size ({} MiB)", (2 * o.pack_bytes) >> 20).into());
             }
             if let Some(c) = opt(rest, "--cdc") {
                 let v: Vec<u32> = c.split(',').map(|x| x.trim().parse()).collect::<Result<_, _>>()?;
@@ -250,7 +321,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             let img = Image::open(&PathBuf::from(pos[0]))?;
             let h = &img.header;
             let f = &img.footer;
-            println!("format        {}", "cimg 1.x");
+            println!("format        cimg 1.x");
             println!("tool          {}", h.tool);
             println!("disk          {}  (sector {})", fmt_bytes(h.disk_size), h.sector_size);
             println!("used data     {}", fmt_bytes(f.used_bytes));
@@ -293,12 +364,15 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             if pos.len() != 2 {
                 return Err(USAGE.into());
             }
+            let target = PathBuf::from(pos[1]);
+            if same_file(&PathBuf::from(pos[0]), &target) {
+                return Err("the restored disk would replace the image itself; choose another name".into());
+            }
             let img = Image::open(&PathBuf::from(pos[0]))?;
             if !flag(rest, "--skip-verify") {
                 let mut p = progress_printer("pre-check");
                 img.verify(VerifyLevel::Full, true, &mut p)?;
             }
-            let target = PathBuf::from(pos[1]);
             let size = match opt(rest, "--target-size") {
                 Some(v) => v.parse::<u64>().map_err(|_| "--target-size wants bytes")?,
                 None => img.header.disk_size,
@@ -346,13 +420,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 // Macrium image straight onto the disk (no .cimg in between).
                 let mut prep = wincore::jobs::prepare_mrimg_restore(&img_path, n, grow_opt(rest)?, flag(rest, "--allow-physical"))?;
                 prep.delta = delta_opt(rest, prep.delta);
-                for l in prep.summary() {
-                    if l.starts_with("REFUSED") {
-                        eprintln!("{l}");
-                    } else {
-                        println!("{l}");
-                    }
-                }
+                show(&prep.summary());
                 if prep.refused() {
                     return Err("target refused, nothing written".into());
                 }
@@ -369,13 +437,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             let mut prep = wincore::jobs::prepare_restore(&img_path, n, grow_opt(rest)?, flag(rest, "--allow-physical"))?;
             prep.delta = delta_opt(rest, prep.delta);
-            for l in prep.summary() {
-                if l.starts_with("REFUSED") {
-                    eprintln!("{l}");
-                } else {
-                    println!("{l}");
-                }
-            }
+            show(&prep.summary());
             if prep.refused() {
                 return Err("target refused, nothing was written".into());
             }
@@ -387,9 +449,6 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         "disks" => {
-            if let Err(e) = wincore::disk::query_disk(0) {
-                eprintln!("query_disk(0): {e}");
-            }
             for d in wincore::disk::list_disks() {
                 println!(
                     "Disk {}: {} {} [{}] {}  {} sector {}  {:?}  serial {}",
@@ -405,13 +464,12 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 );
                 for p in &d.partitions {
                     println!(
-                        "   #{} offset {:>14} len {:>12}  {} {}{}",
+                        "   #{} offset {:>14} len {:>12}  {} {}",
                         p.number,
                         p.offset,
                         fmt_bytes(p.len),
                         if p.type_guid.is_empty() { format!("type {:#04x}", p.mbr_type) } else { p.type_guid.clone() },
-                        p.name,
-                        ""
+                        p.name
                     );
                 }
             }
@@ -435,7 +493,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     &out,
                     &wincore::jobs::BackupOptions {
                         preset,
-                        snapshot: !flag(rest, "--no-vss"),
+                        snapshot: snapshot(rest),
                         verify: !flag(rest, "--no-verify"),
                         mr_compression: match opt(rest, "--mr-compression").unwrap_or("high") {
                             "none" => 0,
@@ -451,7 +509,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             let disk = wincore::disk::query_source(n)?;
             let popts = wincore::analyze::PlanOptions {
-                snapshot: !flag(rest, "--no-vss"),
+                snapshot: snapshot(rest),
                 ..Default::default()
             };
             eprintln!("planning disk {n} ({})...", if popts.snapshot { "VSS snapshot" } else { "live read" });
@@ -490,7 +548,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             if pos.len() != 1 {
                 return Err(USAGE.into());
             }
-            read_speed(pos[0].parse().map_err(|_| "disk number expected")?, !flag(rest, "--no-vss"))
+            read_speed(pos[0].parse().map_err(|_| "disk number expected")?, snapshot(rest))
         }
         "vhd-create" => {
             // cimg vhd-create <path.vhdx> <bytes> [--sector 512|4096]
@@ -512,24 +570,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 println!("{l}");
             }
             if flag(rest, "--verify") {
-                // Read every stored byte through the source: decodes and MD5-checks each block.
-                let mut src = img.source()?;
-                let ext = img.extents();
-                let total: u64 = ext.iter().filter(|e| e.kind == imgcore::ExtentKind::Data).map(|e| e.len).sum();
-                let mut p = progress_printer("check");
-                let mut done = 0u64;
-                let mut buf = vec![0u8; 1 << 20];
-                for e in ext.iter().filter(|e| e.kind == imgcore::ExtentKind::Data) {
-                    let mut at = e.offset;
-                    while at < e.offset + e.len {
-                        let n = ((e.offset + e.len - at) as usize).min(buf.len());
-                        imgcore::BlockSource::read_at(&mut src, at, &mut buf[..n])?;
-                        at += n as u64;
-                        done += n as u64;
-                        p(done, total);
-                    }
-                }
-                println!("\nall blocks decoded, MD5 matches ({} bytes)", total);
+                wincore::jobs::verify_mrimg(&img, &CliUi::new())?;
             }
             Ok(())
         }
@@ -545,13 +586,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             let mut prep = wincore::jobs::prepare_clone(src, dst, grow_opt(rest)?, flag(rest, "--allow-physical"))?;
             prep.delta = delta_opt(rest, prep.delta);
-            for l in prep.summary() {
-                if l.starts_with("REFUSED") {
-                    eprintln!("{l}");
-                } else {
-                    println!("{l}");
-                }
-            }
+            show(&prep.summary());
             if prep.refused() {
                 return Err("clone refused, nothing written".into());
             }
@@ -560,7 +595,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             let ui = CliUi::new();
-            wincore::jobs::clone_disk(&prep, !flag(rest, "--no-vss") && !wincore::pe::is_winpe(), flag(rest, "--zero-unallocated"), !flag(rest, "--no-readback"), &ui)?;
+            wincore::jobs::clone_disk(&prep, snapshot(rest), flag(rest, "--zero-unallocated"), !flag(rest, "--no-readback"), &ui)?;
             Ok(())
         }
         "export-vhdx" => {
@@ -645,7 +680,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 return Err(USAGE.into());
             }
             for i in wincore::wim::list_images(std::path::Path::new(pos[0]))? {
-                println!("  index {}: {} ({})  {}", i.index, i.name, wincore::jobs::fmt_bytes(i.size), i.description);
+                println!("  index {}: {} ({})  {}", i.index, i.name, fmt_bytes(i.size), i.description);
             }
             Ok(())
         }
@@ -656,9 +691,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             let index: u32 = pos[1].parse().map_err(|_| "index must be a number")?;
             let n: u32 = pos[2].parse().map_err(|_| "disk number expected")?;
             let prep = wincore::wim::prepare_apply(std::path::Path::new(pos[0]), index, n, flag(rest, "--allow-physical"))?;
-            for l in prep.summary() {
-                println!("{l}");
-            }
+            show(&prep.summary());
             if prep.refused() {
                 return Err("target refused; nothing was written".into());
             }
@@ -695,9 +728,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 wincore::usb::prepare_usb(&source, n, !flag(rest, "--no-data"), flag(rest, "--allow-physical"))?
             };
-            for l in prep.summary() {
-                println!("{l}");
-            }
+            show(&prep.summary());
             if prep.refused() {
                 return Err("disk refused; nothing was written".into());
             }
@@ -719,9 +750,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             let n: u32 = pos[0].parse().map_err(|_| "disk number expected")?;
             let drivers = opt(rest, "--drivers").map(std::path::PathBuf::from).or_else(wincore::redeploy::default_drivers_folder);
             let prep = wincore::redeploy::prepare_hw(n, drivers.as_deref(), flag(rest, "--allow-physical"))?;
-            for l in prep.summary() {
-                println!("{l}");
-            }
+            show(&prep.summary());
             if prep.refused() {
                 return Err("disk refused; nothing was written".into());
             }
@@ -733,12 +762,12 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         "net-map" => {
-            let unc = args.get(1).ok_or("net-map needs \\\\server\\share")?;
-            let letter = match opt(args, "--letter") {
+            let unc = pos.first().ok_or("net-map needs \\\\server\\share")?;
+            let letter = match opt(rest, "--letter") {
                 Some(l) => Some(l.chars().next().ok_or("bad --letter")?),
                 None => None,
             };
-            let d = wincore::net::map(unc, opt(args, "--user"), opt(args, "--password"), letter)?;
+            let d = wincore::net::map(unc, opt(rest, "--user"), opt(rest, "--password"), letter)?;
             println!("{d} = {unc}");
             Ok(())
         }
@@ -753,7 +782,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         "net-unmap" => {
-            wincore::net::unmap(args.get(1).ok_or("net-unmap needs a drive letter")?)?;
+            wincore::net::unmap(pos.first().ok_or("net-unmap needs a drive letter")?)?;
             println!("disconnected");
             Ok(())
         }
@@ -789,7 +818,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             println!("driver packages for the rescue media (storage, network, USB):");
             let (pkgs, notes) = wincore::harvest::this_pc_packages(&|_| false);
             for p in pkgs {
-                println!("  {} [{}] {} ({}): {}", p.inf, p.class, p.folder.display(), wincore::jobs::fmt_bytes(p.bytes), p.devices.join(", "));
+                println!("  {} [{}] {} ({}): {}", p.inf, p.class, p.folder.display(), fmt_bytes(p.bytes), p.devices.join(", "));
             }
             for n in notes {
                 println!("  note: {n}");
@@ -802,9 +831,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             let n: u32 = pos[0].parse().map_err(|_| "disk number expected")?;
             let prep = wincore::wim::prepare_boot_repair(n, flag(rest, "--allow-physical"))?;
-            for l in prep.summary() {
-                println!("{l}");
-            }
+            show(&prep.summary());
             if prep.refused() {
                 return Err("disk refused; nothing was written".into());
             }
@@ -833,7 +860,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             for l in &r.summary {
                 println!("  {l}");
             }
-            println!("rescue ISO written: {} ({}) in {}", opts.out.display(), wincore::jobs::fmt_bytes(r.iso_bytes), wincore::jobs::fmt_dur(r.seconds));
+            println!("rescue ISO written: {} ({}) in {}", opts.out.display(), fmt_bytes(r.iso_bytes), fmt_dur(r.seconds));
             Ok(())
         }
         "vhd-detach" => {
@@ -890,7 +917,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     println!("part of the disk's data is damaged: a restore stops at the first damaged pack")
                 }
                 Ok(_) => println!("the image can still be restored (skip the verification before the restore)"),
-                Err(e) => println!("the image cannot be restored: {e}"),
+                Err(e) => return Err(format!("the image cannot be restored: {e}").into()),
             }
             Ok(())
         }
@@ -898,7 +925,6 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-/// Layout plan for restoring `img` onto `target_size` bytes (identity when the size matches).
 /// `--delta` forces delta write on, `--no-delta` off; else the job's choice (on when the
 /// target already has the same partition layout).
 fn delta_opt(rest: &[String], default: bool) -> bool {
@@ -977,6 +1003,9 @@ impl CliUi {
 
 impl wincore::jobs::JobUi for CliUi {
     fn progress(&self, stage: wincore::jobs::Stage, done: u64, total: u64) {
+        if let Some(j) = JOB.get() {
+            j.progress(stage, done, total);
+        }
         if matches!(stage, wincore::jobs::Stage::Plan | wincore::jobs::Stage::Grow | wincore::jobs::Stage::Rescue | wincore::jobs::Stage::Apply) {
             return;
         }
@@ -987,9 +1016,13 @@ impl wincore::jobs::JobUi for CliUi {
         (g.1)(done, total);
     }
     fn message(&self, text: &str) {
+        trace::line("msg", text);
         println!("{text}");
     }
     fn damage(&self, st: &imgcore::DamageStatus, _: &std::sync::Arc<imgcore::Damage>) {
+        if let Some(j) = JOB.get() {
+            j.damage(st);
+        }
         let mut g = self.told.lock().unwrap();
         if g.is_none_or(|t| t.elapsed().as_secs() >= 15) {
             *g = Some(std::time::Instant::now());
@@ -998,5 +1031,62 @@ impl wincore::jobs::JobUi for CliUi {
     }
     fn cancel_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
         self.cancel.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(line: &str) -> Result<Vec<String>, String> {
+        let a: Vec<String> = line.split(' ').map(String::from).collect();
+        positional(&a[0], &a[1..]).map(|v| v.into_iter().cloned().collect())
+    }
+
+    #[test]
+    fn unknown_options_and_missing_values_are_errors() {
+        assert_eq!(parse("usb-write x.iso 3 --update --yes").unwrap(), ["x.iso", "3"]);
+        assert!(parse("usb-write x.iso 3 --updat --yes").unwrap_err().contains("--updat"));
+        assert!(parse("usb-write x.iso 3 -yes").is_err());
+        assert_eq!(parse("restore-disk --grow 3 a.cimg 5").unwrap(), ["a.cimg", "5"]);
+        assert!(parse("restore-disk a.cimg 5 --grow --yes").unwrap_err().contains("needs a value"));
+        assert!(parse("restore-disk a.cimg 5 --grow").is_err());
+        assert!(parse("clone 1 2 --skip-verify").is_err());
+        assert_eq!(parse("net-map x --password --odd --user u").unwrap(), ["x"]);
+        assert!(parse("no-such-command").is_err());
+    }
+
+    /// Every option the usage text names for a command is known to it, and the other way round.
+    #[test]
+    fn the_usage_text_matches_the_options() {
+        let mut named: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
+        let mut cmd = "";
+        for line in USAGE.lines() {
+            for piece in line.split("cimg ").skip(usize::from(line.trim_start().starts_with("cimg "))) {
+                let first = piece.split([' ', '|']).next().unwrap_or("");
+                if options(first).is_some() {
+                    cmd = first;
+                    named.entry(cmd).or_default();
+                }
+            }
+            if cmd.is_empty() || line.is_empty() {
+                continue;
+            }
+            for w in line.split(|c: char| !c.is_ascii_alphanumeric() && c != '-').filter(|w| w.starts_with("--") && w.len() > 2) {
+                named.entry(cmd).or_default().push(w);
+            }
+            if line.starts_with("The source of") {
+                break;
+            }
+        }
+        for (cmd, words) in named {
+            let (s, v) = options(cmd).unwrap();
+            for w in words {
+                assert!(s.contains(&w) || v.contains(&w), "{cmd}: {w} is in the usage text only");
+            }
+            for o in s.iter().chain(v) {
+                assert!(USAGE.contains(o), "{cmd}: {o} is not in the usage text");
+            }
+        }
     }
 }

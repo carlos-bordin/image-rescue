@@ -178,7 +178,7 @@ pub fn find_images() -> Vec<ImageEntry> {
         scan(&root, 0, &mut budget, &mut paths);
     }
     let mut v: Vec<ImageEntry> = paths.iter().map(|p| describe(p)).collect();
-    v.sort_by(|a, b| b.taken_unix.cmp(&a.taken_unix));
+    v.sort_by_key(|e| std::cmp::Reverse(e.taken_unix));
     v
 }
 

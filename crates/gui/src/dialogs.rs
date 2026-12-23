@@ -48,6 +48,22 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
     if let Some(r) = theme::paint_message(msg, wp, lp) {
         return r;
     }
+    if msg == WM_DPICHANGED {
+        // Moved to a monitor with another scale: new fonts; the new size (WM_SIZE) lays it out.
+        let s = dpi_scale(h);
+        set_font_all(h, ui_font(s));
+        DLG.with(|d| {
+            if let Some(dl) = d.try_borrow_mut().ok().as_mut().and_then(|g| g.as_mut()) {
+                dl.fonts(s);
+            }
+        });
+        let r = &*(lp as *const RECT);
+        SetWindowPos(h, std::ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        return 0;
+    }
+    if msg == WM_COMMAND {
+        trace_control(h, wp, lp);
+    }
     let handled = DLG.with(|d| {
         let Ok(mut g) = d.try_borrow_mut() else { return None };
         let dlg = g.as_mut()?;
@@ -633,14 +649,14 @@ impl Dialog for NewDisk {
                 let size = match &self.exact {
                     Some((b, t)) if *t == text => *b,
                     _ => match text.replace(',', ".").parse::<f64>() {
-                        Ok(g) if g >= 0.1 && g <= 65536.0 => (g * (1u64 << 30) as f64) as u64,
+                        Ok(g) if (0.1..=65536.0).contains(&g) => (g * (1u64 << 30) as f64) as u64,
                         _ => {
                             error(h, "Enter a size in GiB, for example 64 or 237.5.");
                             return false;
                         }
                     },
                 };
-                if path.extension().map(|e| e.to_ascii_lowercase() != "vhdx").unwrap_or(true) {
+                if path.extension().map(|e| !e.eq_ignore_ascii_case("vhdx")).unwrap_or(true) {
                     error(h, "The file name must end in .vhdx.");
                     return false;
                 }
@@ -2019,7 +2035,6 @@ pub fn image_cells(e: &wincore::images::ImageEntry) -> [String; 6] {
 }
 
 struct ImagePicker {
-    mrimg: bool,
     title: String,
     intro: HWND,
     list: HWND,
@@ -2032,10 +2047,12 @@ struct ImagePicker {
 }
 
 impl ImagePicker {
-    fn fill(&mut self) {
+    /// Lists the backups the main window knows already, else (or with `search`) looks for them.
+    fn fill(&mut self, search: bool) {
+        let known = super::with_app(|a| a.images_loaded.then(|| a.images.clone())).flatten();
         let old = unsafe { SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_WAIT)) };
         set_text(self.intro, "Searching the drives for backups...");
-        self.entries = wincore::images::find_images().into_iter().filter(|e| self.mrimg || !e.mrimg).collect();
+        self.entries = known.filter(|_| !search).unwrap_or_else(wincore::images::find_images);
         lv_clear(self.list);
         for e in &self.entries {
             lv_add(self.list, &image_cells(e));
@@ -2069,7 +2086,7 @@ impl Dialog for ImagePicker {
         self.rescan = button(h, "Search again", ID_PICK_RESCAN);
         self.ok = button(h, "Use this backup", ID_OK);
         self.cancel = button(h, "Cancel", ID_CANCEL);
-        self.fill();
+        self.fill(false);
     }
 
     fn layout(&self, w: i32, h: i32, s: f32) {
@@ -2101,11 +2118,7 @@ impl Dialog for ImagePicker {
                 }
             },
             ID_PICK_OTHER => {
-                let filter: &[(&str, &str)] = if self.mrimg {
-                    &[("Backups (*.cimg; *.mrimg)", "*.cimg;*.mrimg"), ("Image Rescue backups (*.cimg)", "*.cimg"), ("Macrium Reflect backups (*.mrimg)", "*.mrimg"), ("All files", "*.*")]
-                } else {
-                    &[("Disk images (*.cimg)", "*.cimg"), ("All files", "*.*")]
-                };
+                let filter = &[("Backups (*.cimg; *.mrimg)", "*.cimg;*.mrimg"), ("Image Rescue backups (*.cimg)", "*.cimg"), ("Macrium Reflect backups (*.mrimg)", "*.mrimg"), ("All files", "*.*")];
                 match file_dialog(h, false, &self.title, filter, "cimg", "") {
                     Some(p) => {
                         self.result = Some(p);
@@ -2115,7 +2128,7 @@ impl Dialog for ImagePicker {
                 }
             }
             ID_PICK_RESCAN => {
-                self.fill();
+                self.fill(true);
                 false
             }
             ID_CANCEL => true,
@@ -2128,10 +2141,10 @@ impl Dialog for ImagePicker {
     }
 }
 
-/// Image chooser: images found on the drives, or any file. `mrimg` = Macrium images allowed.
-pub fn pick_image(owner: HWND, title: &str, mrimg: bool) -> Option<PathBuf> {
+/// Image chooser: images found on the drives, or any file.
+pub fn pick_image(owner: HWND, title: &str) -> Option<PathBuf> {
     let n = null_hwnd();
-    let d = ImagePicker { mrimg, title: title.to_string(), intro: n, list: n, other: n, rescan: n, ok: n, cancel: n, entries: Vec::new(), result: None };
+    let d = ImagePicker { title: title.to_string(), intro: n, list: n, other: n, rescan: n, ok: n, cancel: n, entries: Vec::new(), result: None };
     let any = run_modal(owner, title, 1100.0, 480.0, Box::new(d));
     any.downcast::<ImagePicker>().ok().and_then(|c| c.result)
 }

@@ -36,7 +36,7 @@ fn le32(b: &[u8], p: usize) -> usize {
 fn le64(b: &[u8], p: usize) -> u64 {
     u64::from_le_bytes(b[p..p + 8].try_into().unwrap())
 }
-fn get<'a>(b: &'a [u8], p: usize, n: usize) -> Result<&'a [u8]> {
+fn get(b: &[u8], p: usize, n: usize) -> Result<&[u8]> {
     b.get(p..p.checked_add(n).ok_or_else(|| fmt_err("offset overflow"))?).ok_or_else(|| fmt_err("truncated metadata"))
 }
 
@@ -119,9 +119,12 @@ pub fn decompress(src: &[u8], dlen: usize) -> Result<Vec<u8>> {
                 return Err(bad("copy outside the block"));
             }
             let from = out.len() - dist;
-            for i in 0..len {
-                let c = out[from + i];
-                out.push(c);
+            // A copy may reach into what it writes: then the piece that is there repeats.
+            let mut left = len;
+            while left > 0 {
+                let n = left.min(out.len() - from);
+                out.extend_from_within(from..from + n);
+                left -= n;
             }
             p += n;
         }
@@ -200,7 +203,7 @@ impl MrImage {
             return Err(unsup(format!("footer version {} (only 7, Reflect 8.0, is known)", le16(&tail, 30))));
         }
         let ptr = le64(&tail, 0);
-        if ptr < 512 || ptr >= n {
+        if ptr < 512 || ptr > n - 48 {
             return Err(fmt_err("bad metadata pointer"));
         }
         let meta_at = ptr - 512;
@@ -208,11 +211,18 @@ impl MrImage {
         if meta_len > 4 << 30 {
             return Err(fmt_err("metadata too large"));
         }
+        let mut magic = [0u8; 4];
+        f.seek(SeekFrom::Start(meta_at))?;
+        f.read_exact(&mut magic)?;
+        if &magic != b"mrbm" {
+            return Err(fmt_err("metadata magic missing"));
+        }
         let mut m = vec![0u8; meta_len as usize];
         f.seek(SeekFrom::Start(meta_at))?;
         f.read_exact(&mut m)?;
-        if &m[0..4] != b"mrbm" {
-            return Err(fmt_err("metadata magic missing"));
+        // Without this a damaged index entry can pass for a block that was not stored.
+        if md5(&m[512..m.len() - 16])[..] != m[m.len() - 16..] {
+            return Err(Error::Corrupt("Macrium image: its index is damaged (MD5 mismatch)".into()));
         }
         let image_id: String = get(&m, 512, 8)?.iter().map(|b| format!("{b:02X}")).collect();
         let plen = *get(&m, 524, 1)?.first().unwrap() as usize;
@@ -283,7 +293,7 @@ impl MrImage {
                 return Err(Error::Corrupt("Macrium image: stored GPT header CRC mismatch".into()));
             }
             let (alt, ent_lba, ne, es) = (le64(&h, 32), le64(&h, 72), le32(&h, 80), le32(&h, 84));
-            if le64(&h, 24) != 1 || ent_lba < 2 || es < 128 || ne == 0 || ne * es > 1 << 20 {
+            if le64(&h, 24) != 1 || ent_lba < 2 || es < 128 || ne == 0 || ne * es > 1 << 20 || alt >= 1 << 48 || ent_lba >= alt || alt <= (ne * es) as u64 / SECTOR + 1 {
                 return Err(unsup("unusual GPT geometry"));
             }
             let entries = get(&m, p + 1024, ne * es)?.to_vec();
@@ -297,8 +307,8 @@ impl MrImage {
                     continue;
                 }
                 let (s, l) = (le64(e, 32), le64(e, 40));
-                if l < s {
-                    return Err(fmt_err("GPT entry ends before it starts"));
+                if l < s || l >= alt {
+                    return Err(fmt_err("a GPT entry has an impossible place"));
                 }
                 table.push((s * SECTOR, (l - s + 1) * SECTOR));
             }
@@ -328,7 +338,11 @@ impl MrImage {
                 table.push((le32(e, 8) as u64 * SECTOR, le32(e, 12) as u64 * SECTOR));
             }
             let end = table.iter().map(|&(o, l)| o + l).max().unwrap_or(0);
-            disk_size = (cyl * tpc * spt * SECTOR).max(end).div_ceil(1 << 20) * (1 << 20);
+            let geometry = cyl.saturating_mul(tpc * spt).saturating_mul(SECTOR);
+            if geometry > 1 << 50 {
+                return Err(fmt_err("impossible disk geometry"));
+            }
+            disk_size = geometry.max(end).div_ceil(1 << 20) * (1 << 20);
         }
         if table.iter().any(|&(o, l)| o + l > disk_size || o % SECTOR != 0) {
             return Err(fmt_err("a partition lies outside the disk"));
@@ -349,7 +363,8 @@ impl MrImage {
             let cnt = le32(get(&m, after + 38, 4)?, 0);
             // Block size of this partition (64 KiB usually; larger on big volumes, e.g. 68 KiB).
             let bs = le32(get(&m, a - 10, 4)?, 0) as u64;
-            if bs < 4096 || bs > 1 << 20 || bs % SECTOR != 0 {
+            // Our own images of partitions over 3.5 TiB have blocks over 1 MiB.
+            if !(4096..=8 << 20).contains(&bs) || !bs.is_multiple_of(SECTOR) {
                 return Err(unsup(format!("block size {bs}")));
             }
             let rec0 = after + 42;
@@ -360,7 +375,7 @@ impl MrImage {
             if le16(sa, 0) != 0 {
                 return Err(unsup("split image sets (more than one file) are not supported yet"));
             }
-            let region = &m[prev_end..a];
+            let region = m.get(prev_end..a).ok_or_else(|| fmt_err("partition descriptor layout"))?;
             let hits: Vec<usize> = table
                 .iter()
                 .enumerate()
@@ -457,10 +472,7 @@ impl MrImage {
             if &bs[3..11] != b"NTFS    " || bs[510] != 0x55 || bs[511] != 0xAA {
                 continue;
             }
-            let at = le64(&bs, 0x28) * SECTOR;
-            if at + SECTOR > p.len {
-                continue;
-            }
+            let Some(at) = le64(&bs, 0x28).checked_mul(SECTOR).filter(|a| a.checked_add(SECTOR).is_some_and(|e| e <= p.len)) else { continue };
             let blk = (at / p.block) as usize;
             if p.records.get(blk).is_none_or(|r| r.clen == 0) {
                 add.push((p.offset + at, bs));
@@ -771,6 +783,12 @@ pub fn compress_block(src: &[u8], depth: usize) -> Vec<u8> {
                     tries -= 1;
                     continue;
                 }
+                // Longer than the best so far only if it also matches there.
+                if best > 0 && src[cp + best] != src[i + best] {
+                    c = prev[cp];
+                    tries -= 1;
+                    continue;
+                }
                 let mut l = 0;
                 while l < room && src[cp + l] == src[i + l] {
                     l += 1;
@@ -890,7 +908,7 @@ fn md5_chunk(st: &mut [u32; 4], chunk: &[u8]) {
 pub fn md5(data: &[u8]) -> [u8; 16] {
     let mut st = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476];
     let full = data.len() / 64 * 64;
-    for chunk in data[..full].chunks_exact(64) {
+    for chunk in data[..full].as_chunks::<64>().0 {
         md5_chunk(&mut st, chunk);
     }
     let mut tail = data[full..].to_vec();
@@ -899,7 +917,7 @@ pub fn md5(data: &[u8]) -> [u8; 16] {
         tail.push(0);
     }
     tail.extend_from_slice(&((data.len() as u64).wrapping_mul(8)).to_le_bytes());
-    for chunk in tail.chunks_exact(64) {
+    for chunk in tail.as_chunks::<64>().0 {
         md5_chunk(&mut st, chunk);
     }
     let mut out = [0u8; 16];

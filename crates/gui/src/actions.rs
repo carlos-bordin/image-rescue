@@ -60,7 +60,6 @@ pub fn act_backup(hwnd: HWND) {
         return;
     }
     let preset = with_app(|a| combo_sel(a.c.preset)).unwrap_or(2);
-    let presets = [wincore::jobs::Preset::Fast, wincore::jobs::Preset::Balanced, wincore::jobs::Preset::Max, wincore::jobs::Preset::Ultra];
     let names = ["Fast", "Balanced", "Maximum", "Ultra"];
     let want_mr = with_app(|a| combo_sel(a.c.format)).unwrap_or(0) == 1;
     let ext = if want_mr { "mrimg" } else { "cimg" };
@@ -108,7 +107,7 @@ pub fn act_backup(hwnd: HWND) {
     if !ask(hwnd, &Ask { title: &format!("Back up disk {}?", d.number), body: msg.trim(), warnings: &warnings, yes: "Back up", no: "Cancel", danger: false }) {
         return;
     }
-    start_backup(d.number, out, presets[preset.min(3)], mr_compression);
+    start_backup(d.number, out, wincore::jobs::Preset::ALL[preset.min(3)], mr_compression);
 }
 
 fn start_backup(n: u32, out: PathBuf, p: wincore::jobs::Preset, mr_compression: u8) {
@@ -303,7 +302,6 @@ pub fn act_import(hwnd: HWND, input: PathBuf) {
         }
     };
     let preset = with_app(|a| combo_sel(a.c.preset)).unwrap_or(2);
-    let presets = [wincore::jobs::Preset::Fast, wincore::jobs::Preset::Balanced, wincore::jobs::Preset::Max, wincore::jobs::Preset::Ultra];
     let stem = input.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "macrium".into());
     let Some(out) = file_dialog(hwnd, true, "Choose where to save the converted backup", IMG_FILTER, "cimg", &format!("{stem}.cimg")) else { return };
     let mut msg = format!("{}\n\n", wincore::jobs::mrimg_summary(&img).join("\n"));
@@ -315,7 +313,7 @@ pub fn act_import(hwnd: HWND, input: PathBuf) {
     if !ask(hwnd, &Ask { title: "Convert this Macrium backup to .cimg?", body: &msg, warnings: &[], yes: "Convert", no: "Cancel", danger: false }) {
         return;
     }
-    let p = presets[preset.min(3)];
+    let p = wincore::jobs::Preset::ALL[preset.min(3)];
     start_job(
         JobKind::Import,
         &format!("Convert {} to {}", input.display(), out.display()),
@@ -506,7 +504,8 @@ pub fn stop_question(kind: JobKind) -> (&'static str, &'static str, &'static str
         JobKind::Backup => ("Stop the backup?", "The unfinished file is deleted; if it is complete and only being checked, it stays, with a name that ends in .partial. The disk itself is not affected.", "Stop the backup"),
         JobKind::Browse => ("Stop unpacking the backup?", "The unfinished virtual disk file is not usable.", "Stop"),
         JobKind::SaveDrivers => ("Stop copying the drivers?", "The rescue stick keeps the drivers copied so far.", "Stop"),
-        JobKind::Verify | JobKind::Drivers => ("Please wait", "This task cannot be interrupted; it finishes on its own.", "OK"),
+        JobKind::Verify => ("Stop checking the backup?", "Nothing is changed. Whether the backup is damaged stays unknown until a check runs to its end.", "Stop"),
+        JobKind::Drivers => ("Please wait", "This task cannot be interrupted; it finishes on its own.", "OK"),
     }
 }
 

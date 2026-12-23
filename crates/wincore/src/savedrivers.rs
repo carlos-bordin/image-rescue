@@ -71,7 +71,7 @@ pub fn stick_folder(name: &str) -> Option<PathBuf> {
     stick_roots().into_iter().next().map(|r| r.join("drivers").join("saved").join(safe_name(name)))
 }
 
-fn safe_name(s: &str) -> String {
+pub(crate) fn safe_name(s: &str) -> String {
     let t: String = s.trim().chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
     if t.is_empty() {
         "unknown-pc".into()
@@ -137,20 +137,6 @@ fn matching_packages(repo: &Path, devices: &[PciDevice], notes: &mut Vec<String>
     out
 }
 
-fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
-    for e in std::fs::read_dir(from)? {
-        let e = e?;
-        let t = to.join(e.file_name());
-        if e.file_type()?.is_dir() {
-            copy_dir(&e.path(), &t)?;
-        } else {
-            std::fs::copy(e.path(), &t)?;
-        }
-    }
-    Ok(())
-}
-
 /// Copies each package folder into `dest` unless a complete copy is there already (a package
 /// folder is written under a temporary name and renamed when complete).
 fn save(pkgs: Vec<Candidate>, dest: &Path, notes: Vec<String>) -> Result<SaveReport, String> {
@@ -162,9 +148,12 @@ fn save(pkgs: Vec<Candidate>, dest: &Path, notes: Vec<String>) -> Result<SaveRep
         if copied {
             let tmp = dest.join(format!("{name}.partial"));
             let _ = std::fs::remove_dir_all(&tmp);
-            copy_dir(&folder, &tmp)
+            crate::harvest::copy_dir(&folder, &tmp)
                 .and_then(|_| std::fs::rename(&tmp, &to))
-                .map_err(|e| format!("saving driver package {} to {}: {e}", folder.display(), dest.display()))?;
+                .map_err(|e| {
+                    let _ = std::fs::remove_dir_all(&tmp);
+                    format!("saving driver package {} to {}: {e}", folder.display(), dest.display())
+                })?;
         }
         r.packages.push(SavedPackage { name, devices, bytes, copied });
     }

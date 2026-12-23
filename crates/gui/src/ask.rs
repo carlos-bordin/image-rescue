@@ -172,5 +172,13 @@ fn question(owner: HWND, a: &Ask, open: bool) -> Option<bool> {
         EnableWindow(owner, 1);
         SetForegroundWindow(owner);
     }
-    answer.get()
+    let r = answer.get();
+    let text = if a.danger || !a.warnings.is_empty() { format!(" body: {}", a.body) } else { String::new() };
+    let warn = if a.warnings.is_empty() { String::new() } else { format!(" warnings: {}", a.warnings.join(" | ")) };
+    wincore::trace::line("ask", &format!("\"{}\" -> {}{text}{warn}", a.title, match r {
+        Some(true) => a.yes,
+        Some(false) => a.no,
+        None => "(closed)",
+    }));
+    r
 }

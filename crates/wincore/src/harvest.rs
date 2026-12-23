@@ -100,7 +100,7 @@ pub fn this_pc_packages(skip_inf: &dyn Fn(&str) -> bool) -> (Vec<Package>, Vec<S
         if ok == 0 {
             return String::new();
         }
-        let w: Vec<u16> = buf.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let w: Vec<u16> = buf.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         String::from_utf16_lossy(&w[..w.iter().position(|&c| c == 0).unwrap_or(0)])
     };
     let mut i = 0;
@@ -158,7 +158,7 @@ pub fn this_pc_packages(skip_inf: &dyn Fn(&str) -> bool) -> (Vec<Package>, Vec<S
     (out, notes)
 }
 
-fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for e in std::fs::read_dir(from)? {
         let e = e?;
@@ -172,13 +172,11 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Copies the packages into `dest` (one subfolder each). Returns the packages copied.
-pub fn copy_packages(pkgs: &[Package], dest: &Path) -> Result<Vec<Package>, String> {
-    let mut done = Vec::new();
+/// Copies the packages into `dest` (one subfolder each).
+pub fn copy_packages(pkgs: &[Package], dest: &Path) -> Result<(), String> {
     for (k, p) in pkgs.iter().enumerate() {
         let name = p.folder.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| format!("pkg{k}"));
         copy_dir(&p.folder, &dest.join(&name)).map_err(|e| format!("copying driver package {}: {e}", p.folder.display()))?;
-        done.push(p.clone());
     }
-    Ok(done)
+    Ok(())
 }

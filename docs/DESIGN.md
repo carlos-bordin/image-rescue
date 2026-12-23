@@ -165,7 +165,6 @@ UI overhaul (2026-12-21, owner: "overhaul the UI/UX"): sidebar with a page per t
 
 UI names and grouping (2026-12-21, owner: "a little more literal with the labelling, and more intuitive"): sidebar in groups, Backups (Back up a disk, Restore a backup, Backup files), Disks (Clone a disk, Fix Windows startup, Install Windows), Tools (Rescue USB stick, Other tools), then Progress and log. Clone and Install Windows (.wim) got their own pages. Rules: buttons say what they do ("Check for damage", "Rebuild boot files...", "Add drivers for this PC..."); the user's file is a "backup", not an "image"; steps are numbered where there are several; the line beside the main button says what comes next or why it is grey (`hint` in the GUI's `main.rs`). Names and page texts: `PAGES`, `page_text`, `disk_step`. A backup whose files changed while being read (no snapshot) now ends as "Done, with warnings".
 
-Next: restore layout engine (target larger/smaller, backup GPT relocation, GPT/MBR, boot repair, driver injection); boot test of a restored system image in a Hyper-V VM; ISO builder; GUI. Macrium runtime pass in VM before GUI.
 
 Safety batch (2026-12-21, from `docs/future-improvements/`; disk and VSS tests on virtual disks passed, results in `docs/SAFETY-BATCH-TEST.md`; its part B on real hardware is open):
 - An image is written as `<name>.partial`, verified, then renamed: an older image of that name survives a failed, cancelled or bad backup.
@@ -198,6 +197,27 @@ Safety batch (2026-12-21, from `docs/future-improvements/`; disk and VSS tests o
   - Not known: SATA, USB, hard disks. `cimg read-speed <disk#>` compares 1, 2 and 8 reads on any disk (only reads).
 - Speed: parallel verify, read-ahead, parallel `.mrimg` reading; worker count follows free RAM. The Fast preset is level 3 with long matching.
 - Clones write `ImageRescue-clone.log`.
+
+Whole-code review (2026-12-22). Same image format; what changed in behaviour:
+- Backup: the packs between reader and file are limited (`mem::Gate`, `pack_room`: what the workers need plus 1/8 of the free memory, at most 2 GiB). Before, a destination slower than the source let them pile up in memory without limit.
+- Macrium images: the MD5 of the metadata is checked on opening. A damaged index entry could pass for free space before, and the restore then left that block out without an error. Our own images of partitions over 3.5 TiB (blocks over 1 MiB) can be read back. Password tags with attributes are recognized. Impossible sizes are refused.
+- `cimg`: an unknown option, or one without its value, is an error (`--updat` erased a stick that was to be updated). Input and output may not be the same file. `--shrink` refuses options it does not use. `salvage` fails when nothing can be restored.
+- Import: refuses a missing folder, FAT32 and the source file itself.
+- Boot repair: the letter Windows gives the EFI partition is removed after a failure too. MBR moves: a partition that cannot be opened is reported.
+- Rescue ISO: a failed save of the WinPE image is discarded, so no mounted image stays behind; a partial ISO is deleted. "Add drivers for this PC" only takes a `drivers` folder from Image Rescue media, not `C:\Drivers`.
+- Programs and DLLs of Windows are started by their full path (this program runs elevated); their output is read in the console's code page.
+- Growing on an MBR disk stops at 2^32 sectors.
+- Window: a check can be stopped; the log is not cut off at 30,000 characters; the backup chooser uses the list that is already known; dialogs follow a monitor with another scale.
+Tested on throwaway virtual disks: backup, restore and clone in both formats, grow, export, USB write and update, boot repair on GPT and MBR. Not tested: BitLocker unlock on a 4Kn disk, a damaged ISO build, the rescue environment.
+
+Session log (2026-12-22, owner request; `wincore::trace`, `wincore::sysinfo`): one text file per run, for finding out afterwards what worked.
+- Place: `ImageRescue-logs\` on the rescue stick in the rescue environment (no stick: beside the backup in use; never on X:, which is lost), next to the program in Windows (not writable: `%ProgramData%\ImageRescue-logs`, then `%TEMP%`). `<date>-<time>-<win|pe>-<computer or model>.log`; `cimg` uses one file a day. A stick update keeps the folder; before a stick is erased its logs are copied to `from-stick\`.
+- Line: `MM-DD hh:mm:ss.mmm Jn tag text`, `Jn` = job number. Written and flushed at once by its own thread; the file is not kept open (locks, pulling the stick). When the drive goes away the log goes on in memory and is written completely to the next place. No `end` line = the session was cut off.
+- Computer: `pc bios cpu fw os tz svc boot power ctrl` (controllers with driver) `dev` (devices with a problem code) `disk part vol free net share smart bitlk winre`. Complete at the start, later only changes (`+` new, `~` changed, `-` gone), looked at before and after every job and when the disks are read again. During a job only disk numbers and drive letters are counted (`plug`).
+- Jobs: `start stage prog` (once a minute) `gap` (15 s without progress) `damage msg log vss target cmd` (helper programs with exit code) `retry result event` (disk, NTFS, VSS, power... events of Windows during the job).
+- Window: `click choose dialog` (what it showed when a button was pressed) `ask box`. `PANIC` and `CRASH` with place.
+- Never in it: what is typed into a field, passwords, recovery keys. It does hold serial numbers, the computer name, IP addresses and paths.
+- Tested in Windows (backup, restore, refusal, window, forced crash). Not tested in the rescue environment; every DLL needed is on the existing media.
 
 ## 11. Build order
 

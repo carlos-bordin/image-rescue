@@ -13,3 +13,7 @@ dist/
 *.mrimg
 *.mrbak
 docs/dism.log
+# Session logs (serial numbers, computer names)
+ImageRescue-logs/
+*.backup.log
+*.restore.log

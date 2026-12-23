@@ -442,7 +442,7 @@ fn read_together(
             lanes[k % lanes.len()].0.send((at, n, Vec::new())).map_err(|_| ended(()))?;
         }
         let mut k = 0;
-        while let Some((at, n)) = blocks.next() {
+        for (at, n) in blocks.by_ref() {
             let lane = &lanes[k % lanes.len()];
             let get = || lane.1.recv();
             let (buf, r) = match damage {

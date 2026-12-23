@@ -48,7 +48,7 @@ pub fn button(parent: HWND, text: &str, id: i32) -> HWND {
 }
 
 pub fn label(parent: HWND, text: &str) -> HWND {
-    child(parent, "STATIC", text, SS_LEFT as u32 | SS_NOPREFIX as u32, 0, 0)
+    child(parent, "STATIC", text, SS_LEFT | SS_NOPREFIX, 0, 0)
 }
 
 pub fn set_text(h: HWND, s: &str) {
@@ -133,7 +133,13 @@ pub fn ui_font(scale: f32) -> HFONT {
     crate::theme::fonts(scale).body
 }
 
+/// Fixed width, for logs and summaries. Kept: do not delete it.
 pub fn mono_font(scale: f32) -> HFONT {
+    crate::theme::fonts(scale).mono
+}
+
+/// Makes the font of `mono_font`.
+pub fn make_mono(scale: f32) -> HFONT {
     unsafe {
         let mut lf: LOGFONTW = std::mem::zeroed();
         lf.lfHeight = (-13.0 * scale) as i32;
@@ -154,7 +160,68 @@ pub fn set_font_all(parent: HWND, font: HFONT) {
 pub fn msgbox(parent: HWND, text: &str, title: &str, flags: u32) -> i32 {
     let t = wide(text);
     let c = wide(title);
-    unsafe { MessageBoxW(parent, t.as_ptr(), c.as_ptr(), flags) }
+    let r = unsafe { MessageBoxW(parent, t.as_ptr(), c.as_ptr(), flags) };
+    wincore::trace::line("box", &format!("{} -> {}", text, if r == IDOK { "OK" } else { "cancel" }));
+    r
+}
+
+/// For the session log: which control was used, and with a button of a dialog everything the dialog
+/// shows then (plan, warnings, check boxes, lists). What is typed into it is left out (passwords,
+/// recovery keys).
+pub fn trace_control(parent: HWND, wp: WPARAM, lp: LPARAM) {
+    let (c, code) = (lp as HWND, (wp >> 16 & 0xFFFF) as u32);
+    if c.is_null() {
+        return;
+    }
+    let class = class_name(c);
+    let one_line = |t: String| t.replace("\r\n", " | ").replace(['\n', '\t'], " ");
+    if class == "Button" && code == BN_CLICKED {
+        let tick = is_tick(c);
+        let state = if tick { format!(" = {}", send(c, BM_GETCHECK, 0, 0)) } else { String::new() };
+        wincore::trace::line("click", &format!("\"{}\" id={}{state}", one_line(get_text(c)), wp & 0xFFFF));
+        if !tick && class_name(parent) == "ImageRescueDialog" {
+            let mut v: Vec<HWND> = Vec::new();
+            unsafe extern "system" fn add(h: HWND, v: LPARAM) -> BOOL {
+                (*(v as *mut Vec<HWND>)).push(h);
+                1
+            }
+            unsafe { EnumChildWindows(parent, Some(add), &mut v as *mut _ as LPARAM) };
+            let shown = |h: HWND| -> Option<String> {
+                let style = unsafe { GetWindowLongPtrW(h, GWL_STYLE) } as u32;
+                match class_name(h).as_str() {
+                    "Button" if is_tick(h) => Some(format!("[{}] {}", if send(h, BM_GETCHECK, 0, 0) != 0 { "x" } else { " " }, get_text(h))),
+                    "ComboBox" => Some(format!("<{}>", get_text(h))),
+                    "Edit" if style & ES_READONLY as u32 != 0 => Some(get_text(h)),
+                    _ => None,
+                }
+                .filter(|_| style & WS_VISIBLE != 0)
+            };
+            let all: Vec<String> = v.into_iter().filter_map(shown).filter(|t| !t.trim().is_empty()).collect();
+            wincore::trace::line("dialog", &format!("\"{}\" {}", get_text(parent), all.join(" | ")));
+        }
+    } else if class == "ComboBox" && code == CBN_SELCHANGE {
+        // The text of the box itself changes only after this message.
+        let i = send(c, CB_GETCURSEL, 0, 0);
+        let mut b = [0u16; 512];
+        if i >= 0 && (0..500).contains(&send(c, CB_GETLBTEXTLEN, i as usize, 0)) {
+            let n = send(c, CB_GETLBTEXT, i as usize, b.as_mut_ptr() as isize).max(0) as usize;
+            wincore::trace::line("choose", &one_line(String::from_utf16_lossy(&b[..n.min(512)])));
+        }
+    } else if class == "ListBox" && code == LBN_SELCHANGE {
+        wincore::trace::line("choose", &format!("row {}", send(c, LB_GETCURSEL, 0, 0)));
+    }
+}
+
+fn class_name(h: HWND) -> String {
+    let mut b = [0u16; 64];
+    let n = unsafe { GetClassNameW(h, b.as_mut_ptr(), 64) };
+    String::from_utf16_lossy(&b[..n.max(0) as usize])
+}
+
+/// A check box or radio button.
+fn is_tick(h: HWND) -> bool {
+    let kind = unsafe { GetWindowLongPtrW(h, GWL_STYLE) } & 0xF;
+    [BS_CHECKBOX, BS_AUTOCHECKBOX, BS_RADIOBUTTON, BS_AUTORADIOBUTTON].iter().any(|&k| k as isize == kind)
 }
 
 pub fn info(parent: HWND, text: &str) {
@@ -204,7 +271,9 @@ pub fn file_dialog_ex(parent: HWND, save: bool, title: &str, filter: &[(&str, &s
         return None;
     }
     let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
-    Some((PathBuf::from(String::from_utf16_lossy(&buf[..n])), o.nFilterIndex))
+    let p = PathBuf::from(String::from_utf16_lossy(&buf[..n]));
+    wincore::trace::line("choose", &format!("\"{title}\" {}", p.display()));
+    Some((p, o.nFilterIndex))
 }
 
 // ---------------------------------------------------------------- list view
@@ -214,7 +283,7 @@ pub fn lv_create(parent: HWND, id: i32) -> HWND {
         parent,
         "SysListView32",
         "",
-        WS_TABSTOP | WS_BORDER | LVS_REPORT as u32 | LVS_SINGLESEL as u32 | LVS_SHOWSELALWAYS as u32,
+        WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
         0,
         id,
     );
@@ -306,7 +375,12 @@ pub fn edit(parent: HWND, text: &str, id: i32, multiline: bool) -> HWND {
     } else {
         WS_TABSTOP | ES_AUTOHSCROLL as u32
     };
-    child(parent, "EDIT", text, style, WS_EX_CLIENTEDGE, id)
+    let h = child(parent, "EDIT", text, style, WS_EX_CLIENTEDGE, id);
+    if multiline {
+        // Without this a log stops growing after 30000 characters.
+        send(h, windows_sys::Win32::UI::Controls::EM_SETLIMITTEXT, 0x7FFF_FFFE, 0);
+    }
+    h
 }
 
 /// Appends a line to a read-only multi-line edit and scrolls to it.

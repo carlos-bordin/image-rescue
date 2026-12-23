@@ -173,7 +173,7 @@ impl Finder<'_> {
                 let (first, last) = (le64(e, 32), le64(e, 40));
                 let len = last.checked_sub(first)?.checked_add(1)?.checked_mul(s)?;
                 let off = first.checked_mul(s)?;
-                let name: Vec<u16> = e[56..128].chunks_exact(2).map(|c| le16(c, 0) as u16).take_while(|&c| c != 0).collect();
+                let name: Vec<u16> = e[56..128].as_chunks::<2>().0.iter().map(|c| le16(c, 0) as u16).take_while(|&c| c != 0).collect();
                 (off.checked_add(len)? <= self.size).then(|| (i as u32 + 1, off, len, e[..16].try_into().unwrap(), String::from_utf16_lossy(&name)))
             })
             .collect();
@@ -314,7 +314,7 @@ impl Finder<'_> {
                 return None;
             }
             let sum = v[..11 * s as usize].iter().enumerate().filter(|(i, _)| !matches!(i, 106 | 107 | 112)).fold(0u32, |c, (_, &b)| c.rotate_right(1).wrapping_add(b as u32));
-            v[11 * s as usize..].chunks_exact(4).all(|c| le32(c, 0) == sum).then_some(v)
+            v[11 * s as usize..].as_chunks::<4>().0.iter().all(|c| le32(c, 0) == sum).then_some(v)
         };
         let other = b0.as_ref().is_some_and(|b| &b[3..11] != b"EXFAT   ");
         if other {

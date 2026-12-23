@@ -19,7 +19,7 @@ but not independently confirmed. All integers little-endian.
 - Footer (last 48 bytes): `u64 ptr` (metadata start + 512), `"__79241006_2651_11D4_"` (21 bytes),
   `00`, `u16 7` (version; only 7 seen), 16 bytes = MD5 of the file from `ptr` (the header after
   the `mrbm` block) up to and including the `u16 7` (observed 2026-12-14 on every sample; the
-  reader still does not check it, the writer computes it).
+  writer computes it, the reader refuses an image where it does not match, since 2026-12-22).
 - Metadata starts at `ptr - 512` with ASCII `mrbm`.
 
 ## Metadata (observed)

@@ -3,7 +3,7 @@
 use crate::handle::*;
 use std::io;
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-use windows_sys::Win32::Storage::FileSystem::{FindFirstVolumeW, FindNextVolumeW, FindVolumeClose};
+use windows_sys::Win32::Storage::FileSystem::{FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetDiskFreeSpaceExW};
 
 /// CTL_CODE(IOCTL_VOLUME_BASE 'V', 0, METHOD_BUFFERED, FILE_ANY_ACCESS); not in windows-sys.
 const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
@@ -17,47 +17,27 @@ pub struct Volume {
     pub len: u64,
 }
 
-fn disk_extent(path_no_slash: &str) -> io::Result<(u32, u64, u64)> {
-    let h = open(path_no_slash, 0, 0)?;
-    let mut b = vec![0u8; 1024];
-    ioctl(&h, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &[], &mut b)?;
-    let n = u32::from_le_bytes(b[0..4].try_into().unwrap());
-    if n != 1 {
-        return Err(io::Error::new(io::ErrorKind::Unsupported, "volume spans several disks"));
-    }
-    let disk = u32::from_le_bytes(b[8..12].try_into().unwrap());
-    let off = i64::from_le_bytes(b[16..24].try_into().unwrap()) as u64;
-    let len = i64::from_le_bytes(b[24..32].try_into().unwrap()) as u64;
-    Ok((disk, off, len))
+/// The volumes that lie on one disk in one piece.
+pub fn list_volumes() -> Vec<Volume> {
+    all_volumes()
+        .into_iter()
+        .filter_map(|(guid_path, ext)| match ext.ok()?[..] {
+            [e] => Some(Volume { guid_path, disk: e.disk, offset: e.offset, len: e.len }),
+            _ => None,
+        })
+        .collect()
 }
 
-pub fn list_volumes() -> Vec<Volume> {
-    let mut out = Vec::new();
-    let mut buf = [0u16; 260];
-    unsafe {
-        let h = FindFirstVolumeW(buf.as_mut_ptr(), buf.len() as u32);
-        if h == INVALID_HANDLE_VALUE {
-            return out;
-        }
-        loop {
-            let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
-            let guid_path = String::from_utf16_lossy(&buf[..n]); // ends with backslash
-            let trimmed = guid_path.trim_end_matches('\\');
-            if let Ok((disk, offset, len)) = disk_extent(trimmed) {
-                out.push(Volume {
-                    guid_path: guid_path.clone(),
-                    disk,
-                    offset,
-                    len,
-                });
-            }
-            if FindNextVolumeW(h, buf.as_mut_ptr(), buf.len() as u32) == 0 {
-                break;
-            }
-        }
-        FindVolumeClose(h);
-    }
-    out
+/// `(total, free)` bytes of the volume mounted at `root` (a path ending with a backslash).
+pub fn sizes(root: &str) -> Option<(u64, u64)> {
+    let (mut total, mut free) = (0u64, 0u64);
+    let ok = unsafe { GetDiskFreeSpaceExW(wide(root).as_ptr(), std::ptr::null_mut(), &mut total, &mut free) };
+    (ok != 0).then_some((total, free))
+}
+
+/// Used bytes of a volume.
+pub fn used(root: &str) -> Option<u64> {
+    sizes(root).map(|(total, free)| total.saturating_sub(free))
 }
 
 /// One piece of a volume on a physical disk.
@@ -74,10 +54,8 @@ pub fn volume_extents(path: &str) -> io::Result<Vec<VolExtent>> {
     let h = open(path, 0, 0)?;
     let mut b = vec![0u8; 8 + 24 * 64];
     ioctl(&h, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &[], &mut b)?;
-    let n = u32::from_le_bytes(b[0..4].try_into().unwrap()) as usize;
-    if n > 64 {
-        return Err(io::Error::new(io::ErrorKind::Unsupported, "volume has too many extents"));
-    }
+    // More than fit are an error of the call above.
+    let n = (u32::from_le_bytes(b[0..4].try_into().unwrap()) as usize).min(64);
     Ok((0..n)
         .map(|i| {
             let o = 8 + 24 * i;

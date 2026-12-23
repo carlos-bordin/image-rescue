@@ -16,7 +16,7 @@ use windows::Win32::System::Com::{
     RPC_C_AUTHN_LEVEL_PKT_PRIVACY, RPC_C_IMP_LEVEL_IMPERSONATE,
 };
 use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 
 type Hr = i32;
 
@@ -284,7 +284,7 @@ impl SnapshotSet {
     pub fn create(volumes: &[String], must: &[String], writers: bool, cancelled: &dyn Fn() -> bool) -> Result<(SnapshotSet, Vec<String>), Fail> {
         com_init();
         unsafe {
-            let dll = LoadLibraryW(wide("vssapi.dll").as_ptr());
+            let dll = LoadLibraryExW(wide("vssapi.dll").as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
             if dll.is_null() {
                 return Err(hr_err("load vssapi.dll", 0x8007_007Eu32 as i32));
             }
@@ -546,12 +546,24 @@ pub fn take_snapshots(must: &[String], may: &[String], ui: &dyn JobUi) -> io::Re
         ui.progress(Stage::Plan, 0, 1);
         Ok(())
     };
-    let mut take = |v: &[String], w: bool| if ui.cancelled() { Err(Fail { step: "start", hr: E_ABORTED }) } else { SnapshotSet::create(v, must, w, &cancelled) };
+    let mut take = |v: &[String], w: bool| if ui.cancelled() { Err(Fail { step: "start", hr: E_ABORTED }) } else { traced(v, w, || SnapshotSet::create(v, must, w, &cancelled)) };
     let mut r = ladder(must, &may, &mut take, &|s| (s.failed_writers.len(), s.retry_may_help), &mut say)?;
     r.skipped.extend(never);
     // Volumes VSS refused one by one can leave an empty set.
     let set = r.set.filter(|s| !s.snaps.is_empty());
     Ok(Snapshots { crash: r.crash.filter(|_| set.is_some()), set, skipped: r.skipped, steps })
+}
+
+/// One try at a snapshot, for the session log.
+fn traced(volumes: &[String], writers: bool, take: impl FnOnce() -> Result<(SnapshotSet, Vec<String>), Fail>) -> Result<(SnapshotSet, Vec<String>), Fail> {
+    let t = std::time::Instant::now();
+    let r = take();
+    let what = match &r {
+        Ok((s, skipped)) => format!("ok snapshots={} skipped={} writers_failed=[{}] retry_may_help={}", s.snaps.len(), skipped.len(), s.failed_writers.join("; "), s.retry_may_help as u8),
+        Err(e) => format!("FAILED step=\"{}\" hr={:#010x}", e.step, e.hr),
+    };
+    crate::trace::line("vss", &format!("volumes={} writers={} ms={} {what}", volumes.len(), writers as u8, t.elapsed().as_millis()));
+    r
 }
 
 const RETRY_SECONDS: u64 = 30;

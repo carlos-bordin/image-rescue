@@ -4,7 +4,7 @@
 //! disk (refuse if any lock fails, never force) -> write -> flush -> IOCTL_DISK_UPDATE_PROPERTIES
 //! -> only then release the volume locks (else a volume could remount on the stale layout).
 
-use crate::disk::{disk_path, query_disk, query_handle, DiskInfo};
+use crate::disk::{disk_path, query_disk, query_handle, DiskInfo, Style};
 use crate::handle::*;
 use crate::volume::{all_volumes, volume_extents};
 use imgcore::SectorDevice;
@@ -255,6 +255,7 @@ impl Drop for DiskTarget {
                 unsafe { FlushFileBuffers(h.0) };
                 let _ = ioctl(&h, IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut []);
                 eprintln!("warning: restore did not finish; the target disk is now inconsistent");
+                crate::trace::line("target", "closed unfinished: the disk is inconsistent");
             } else if self.defer_update {
                 let _ = ioctl(&h, IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut []);
             }
@@ -285,7 +286,8 @@ impl DiskTarget {
             loop {
                 match ioctl(&h, FSCTL_LOCK_VOLUME, &[], &mut []) {
                     Ok(_) => break,
-                    Err(_) if tries < 4 => {
+                    Err(e) if tries < 4 => {
+                        crate::trace::line("target", &format!("lock {v} try={} err={}", tries + 1, e.raw_os_error().unwrap_or(-1)));
                         tries += 1;
                         std::thread::sleep(std::time::Duration::from_secs(1));
                     }
@@ -306,6 +308,7 @@ impl DiskTarget {
                 "disk {n} is not the disk that was checked (identity or layout changed); nothing was written"
             )));
         }
+        crate::trace::line("target", &format!("open disk={n} volumes_locked={}", locks.len()));
         Ok(DiskTarget {
             dev: Some(dev),
             locks,
@@ -413,9 +416,6 @@ impl DiskTarget {
         self.flush()
     }
 
-    /// Replaces the partition table with a new MBR holding `parts` (offset, length, type byte,
-    /// active), all 1 MiB-aligned, below 2 TiB. Zeroes the first MiB of every new partition and
-    /// the last MiB of the disk (a stale backup GPT there would make tools see a GPT disk).
     /// Erases the partition table and writes a new MBR one with `parts` (offset, length, type,
     /// active). Order matters on removable media: while the old volumes are locked, Windows'
     /// offline / read-only marks are cleared and the partition starts and the end of the disk
@@ -591,21 +591,28 @@ impl SectorDevice for DiskTarget {
 
 const IOCTL_DISK_GET_DRIVE_LAYOUT_EX: u32 = 0x0007_0050;
 
+/// The disk with the number of `expected` now; an error when that number names another disk.
+fn still_there(expected: &DiskInfo) -> Result<DiskInfo, String> {
+    let n = expected.number;
+    let now = query_disk(n).map_err(|e| format!("cannot re-check disk {n}: {e}"))?;
+    if !now.same_device(expected) {
+        return Err(format!("disk {n} is no longer the target disk; not changing it"));
+    }
+    Ok(now)
+}
+
 /// Changes the GPT type of the partition at `offset` on disk `expected.number` (identity
 /// re-checked first). Used to turn a freshly prepared FAT32 partition into the EFI system
 /// partition after it was formatted and given boot files (Windows does not mount ESPs).
 pub fn set_gpt_type(expected: &DiskInfo, offset: u64, ty: GUID) -> Result<(), String> {
     use windows_sys::Win32::System::Ioctl::*;
     let n = expected.number;
-    let now = query_disk(n).map_err(|e| format!("cannot re-check disk {n}: {e}"))?;
-    if now.size != expected.size || now.bus_type != expected.bus_type || now.model != expected.model || now.serial != expected.serial {
-        return Err(format!("disk {n} is no longer the target disk; not changing it"));
-    }
+    still_there(expected)?;
     let h = open(&disk_path(n), GENERIC_READ | GENERIC_WRITE, 0).map_err(|e| format!("cannot open disk {n}: {e}"))?;
     let mut cur = vec![0u8; 64 * 1024];
     ioctl(&h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut cur).map_err(|e| e.to_string())?;
     let li = unsafe { &*(cur.as_ptr() as *const DRIVE_LAYOUT_INFORMATION_EX) };
-    if li.PartitionStyle as i32 != PARTITION_STYLE_GPT as i32 {
+    if li.PartitionStyle as i32 != PARTITION_STYLE_GPT {
         return Err(format!("disk {n} is not GPT"));
     }
     let hdr = std::mem::offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry);
@@ -655,7 +662,7 @@ fn gpt_usable_end(h: &Handle) -> Option<u64> {
     let mut buf = vec![0u8; 64 * 1024];
     ioctl(h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut buf).ok()?;
     let li = unsafe { &*(buf.as_ptr() as *const DRIVE_LAYOUT_INFORMATION_EX) };
-    if li.PartitionStyle as i32 != PARTITION_STYLE_GPT as i32 {
+    if li.PartitionStyle as i32 != PARTITION_STYLE_GPT {
         return None;
     }
     let g = unsafe { &li.Anonymous.Gpt };
@@ -685,11 +692,7 @@ pub fn volume_at(n: u32, offset: u64) -> Option<String> {
 /// Returns a one-line result; `Err` explains why it was skipped.
 pub fn extend_partition(expected: &DiskInfo, offset: u64) -> Result<String, String> {
     let n = expected.number;
-    // Same guard as the restore: the number must still name the checked disk.
-    let now = query_disk(n).map_err(|e| format!("cannot re-check disk {n}: {e}"))?;
-    if now.size != expected.size || now.bus_type != expected.bus_type || now.model != expected.model || now.serial != expected.serial {
-        return Err(format!("disk {n} is no longer the restored disk; not extending"));
-    }
+    let now = still_there(expected)?;
     let manual = format!("extend it later in Disk Management (Extend Volume) or with diskpart (disk {n}, partition at {offset})");
     let part = now
         .partitions
@@ -707,6 +710,8 @@ pub fn extend_partition(expected: &DiskInfo, offset: u64) -> Result<String, Stri
         .min()
         .or_else(|| gpt_usable_end(&h))
         .unwrap_or(now.size);
+    // An MBR counts sectors in 32 bits.
+    let limit = if now.style == Style::Mbr { limit.min((1 << 32) * now.sector_size as u64) } else { limit };
     let new_end = limit / MIB * MIB;
     if new_end <= cur_end {
         return Ok(format!("partition at {offset} already uses all free space"));
@@ -824,7 +829,7 @@ pub fn mbr_active(n: u32) -> io::Result<Option<u64>> {
     let mut cur = vec![0u8; 64 * 1024];
     ioctl(&h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut cur)?;
     let li = unsafe { &*(cur.as_ptr() as *const DRIVE_LAYOUT_INFORMATION_EX) };
-    if li.PartitionStyle as i32 != PARTITION_STYLE_MBR as i32 {
+    if li.PartitionStyle as i32 != PARTITION_STYLE_MBR {
         return Ok(None);
     }
     let first = li.PartitionEntry.as_ptr();
@@ -842,15 +847,12 @@ pub fn mbr_active(n: u32) -> io::Result<Option<u64>> {
 pub fn set_mbr_active(expected: &DiskInfo, offset: u64) -> Result<(), String> {
     use windows_sys::Win32::System::Ioctl::*;
     let n = expected.number;
-    let now = query_disk(n).map_err(|e| format!("cannot re-check disk {n}: {e}"))?;
-    if now.size != expected.size || now.bus_type != expected.bus_type || now.model != expected.model || now.serial != expected.serial {
-        return Err(format!("disk {n} is no longer the target disk; not changing it"));
-    }
+    still_there(expected)?;
     let h = open(&disk_path(n), GENERIC_READ | GENERIC_WRITE, 0).map_err(|e| format!("cannot open disk {n}: {e}"))?;
     let mut cur = vec![0u8; 64 * 1024];
     ioctl(&h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut cur).map_err(|e| e.to_string())?;
     let li = unsafe { &*(cur.as_ptr() as *const DRIVE_LAYOUT_INFORMATION_EX) };
-    if li.PartitionStyle as i32 != PARTITION_STYLE_MBR as i32 {
+    if li.PartitionStyle as i32 != PARTITION_STYLE_MBR {
         return Err(format!("disk {n} is not MBR"));
     }
     let hdr = std::mem::offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry);

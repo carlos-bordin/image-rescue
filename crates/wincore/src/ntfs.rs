@@ -54,11 +54,11 @@ pub fn used_cluster_runs(h: &Handle, total_clusters: u64) -> io::Result<Vec<(u64
                 break;
             }
             let byte = bitmap[(i / 8) as usize];
-            if i % 8 == 0 && byte == 0 {
+            if i.is_multiple_of(8) && byte == 0 {
                 i += 8;
                 continue;
             }
-            if i % 8 == 0 && byte == 0xFF && i + 8 <= avail_bits {
+            if i.is_multiple_of(8) && byte == 0xFF && i + 8 <= avail_bits {
                 push_run(&mut runs, cl, 8.min(total_clusters - cl));
                 i += 8;
                 continue;

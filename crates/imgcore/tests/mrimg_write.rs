@@ -52,7 +52,7 @@ fn disk() -> Disk {
     bs[3..11].copy_from_slice(b"NTFS    ");
     bs[0x0b..0x0d].copy_from_slice(&512u16.to_le_bytes());
     bs[0x0d] = 8;
-    bs[0x28..0x30].copy_from_slice(&((p2.1 / 512 - 1) as u64).to_le_bytes());
+    bs[0x28..0x30].copy_from_slice(&(p2.1 / 512 - 1).to_le_bytes());
     bs[510] = 0x55;
     bs[511] = 0xaa;
     b[p2.0 as usize..p2.0 as usize + 512].copy_from_slice(&bs);
@@ -166,6 +166,21 @@ fn check(compression: u8) {
     let ptr = u64::from_le_bytes(f[f.len() - 48..f.len() - 40].try_into().unwrap()) as usize;
     assert_eq!(&f[ptr - 512..ptr - 508], b"mrbm");
     assert_eq!(imgcore::mrimg::md5(&f[ptr..f.len() - 16]), f[f.len() - 16..]);
+    // Any damage in the metadata is noticed: a wrong index entry would leave a block out.
+    let bad = dir.path().join("bad.mrimg");
+    for at in [ptr + 12, ptr + 5000, f.len() - 100, f.len() - 5] {
+        let mut b = f.clone();
+        b[at] ^= 0x10;
+        std::fs::write(&bad, b).unwrap();
+        assert!(MrImage::open(&bad).is_err(), "damage at {at}");
+    }
+}
+
+#[test]
+fn blocks_of_huge_partitions_can_be_read_back() {
+    for tib in [1u64, 4, 16, 24] {
+        assert!(imgcore::mrimg_write::block_size(tib << 40) <= 8 << 20, "{tib} TiB");
+    }
 }
 
 #[test]

@@ -1,6 +1,6 @@
 param([string]$Sample,[string]$OutDir,[string[]]$Runs)
 # Each run: "name|args". Reports wall time, peak working set, image size, ratio.
-$exe = "C:\projects\image_cloning_software\target\release\cimg.exe"
+$exe = Join-Path $PSScriptRoot "..\..\target\release\cimg.exe"
 $srcLen = (Get-Item $Sample).Length
 "{0,-26} {1,9} {2,10} {3,8} {4,9} {5,9}" -f 'run','image MiB','ratio','time s','MB/s','peakRAM MiB'
 foreach ($r in $Runs) {

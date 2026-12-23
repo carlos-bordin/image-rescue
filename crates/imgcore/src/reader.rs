@@ -3,6 +3,7 @@
 use crate::codec;
 use crate::error::{Error, Result};
 use crate::format::*;
+use crate::mem::Gate;
 use crate::random::{ImageReader, Maps};
 use crate::source::validate_extents;
 use crate::uncached;
@@ -53,7 +54,9 @@ impl Image {
         f.seek(SeekFrom::End(-(FOOTER_TOTAL_LEN as i64)))?;
         let mut fb = vec![0u8; FOOTER_TOTAL_LEN];
         f.read_exact(&mut fb)?;
-        let rec = RecordReader::new(Cursor::new(fb))
+        let mut rr = RecordReader::new(Cursor::new(fb));
+        rr.set_limit(FOOTER_TOTAL_LEN as u64);
+        let rec = rr
             .next_record()
             .map_err(|e| match e {
                 Error::Corrupt(m) => Error::Corrupt(format!("footer: {m}")),
@@ -422,7 +425,7 @@ impl Image {
         }
 
         let workers = self.decode_workers();
-        let gate = Gate::new(workers + 2);
+        let gate = Gate::new(workers as u64 + 2); // packs between the reader and the writer (memory)
         let reader = uncached::open_reader(&self.path, false)?;
         let total = self.footer.used_bytes;
         let file_len = self.file_len;
@@ -450,7 +453,7 @@ impl Image {
                             Ok(Some(r)) => r,
                             Ok(None) => return,
                             Err(e) => {
-                                if gate.acquire() {
+                                if gate.acquire(1) {
                                     let _ = done_tx.send((seq, Err(e)));
                                 }
                                 return;
@@ -461,7 +464,7 @@ impl Image {
                             KIND_PACK => {}
                             _ => return,
                         }
-                        if !gate.acquire() || job_tx.send((seq, rec.payload)).is_err() {
+                        if !gate.acquire(1) || job_tx.send((seq, rec.payload)).is_err() {
                             return;
                         }
                         seq += 1;
@@ -514,7 +517,7 @@ impl Image {
                         }
                         progress(report.data_bytes, total);
                         next_seq += 1;
-                        gate.release();
+                        gate.release(1);
                     }
                 }
                 if !pending.is_empty() {
@@ -565,39 +568,6 @@ fn decode_checked(payload: &[u8]) -> Result<Decoded> {
         at = end;
     }
     Ok(Decoded { first_chunk_id: pv.head.first_chunk_id, lens, data })
-}
-
-/// Counting gate bounding the packs between the reader and the writer (memory). `close`
-/// wakes and refuses every waiter (the writer stopped).
-struct Gate {
-    state: std::sync::Mutex<(usize, bool)>,
-    cv: std::sync::Condvar,
-}
-
-impl Gate {
-    fn new(n: usize) -> Gate {
-        Gate { state: std::sync::Mutex::new((n, false)), cv: std::sync::Condvar::new() }
-    }
-    /// Takes a slot; false once closed.
-    fn acquire(&self) -> bool {
-        let mut g = self.state.lock().unwrap();
-        while g.0 == 0 && !g.1 {
-            g = self.cv.wait(g).unwrap();
-        }
-        if g.1 {
-            return false;
-        }
-        g.0 -= 1;
-        true
-    }
-    fn release(&self) {
-        self.state.lock().unwrap().0 += 1;
-        self.cv.notify_one();
-    }
-    fn close(&self) {
-        self.state.lock().unwrap().1 = true;
-        self.cv.notify_all();
-    }
 }
 
 // ---------------------------------------------------------------- placements

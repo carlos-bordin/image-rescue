@@ -239,7 +239,7 @@ impl Volume {
                     let mut c = Vec::new();
                     for (_, lcn, n) in l.runs().unwrap_or_default() {
                         let at = c.len();
-                        if let (Some(lcn), true) = (lcn, at as u64 + n * cluster <= 1 << 20) {
+                        if let (Some(lcn), true) = (lcn, (at as u64).saturating_add(n.saturating_mul(cluster)) <= 1 << 20) {
                             c.resize(at + (n * cluster) as usize, 0);
                             read(lcn * cluster, &mut c[at..])?;
                         }
@@ -330,7 +330,7 @@ impl Volume {
 /// Where the file table of the NTFS volume lies: `(volume offset, length)`.
 pub fn table_ranges(read: &mut ReadVolume) -> Result<Vec<(u64, u64)>> {
     let v = Volume::open(read)?;
-    Ok(v.mft.iter().filter_map(|m| Some((m.1? * v.cluster, m.2 * v.cluster))).collect())
+    Ok(v.mft.iter().filter_map(|m| Some((m.1?.checked_mul(v.cluster)?, m.2.checked_mul(v.cluster)?))).collect())
 }
 
 /// The files that own the bytes in `holes` (volume offset, length; sorted, not overlapping).

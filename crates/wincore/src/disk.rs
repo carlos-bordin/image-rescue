@@ -39,6 +39,11 @@ pub struct DiskInfo {
 }
 
 impl DiskInfo {
+    /// The same drive, whatever its partitions are now.
+    pub(crate) fn same_device(&self, o: &DiskInfo) -> bool {
+        self.size == o.size && self.sector_size == o.sector_size && self.bus_type == o.bus_type && self.model == o.model && self.serial == o.serial
+    }
+
     pub fn bus_name(&self) -> &'static str {
         match self.bus_type {
             1 => "SCSI",
@@ -110,11 +115,11 @@ pub fn query_source(n: u32) -> io::Result<DiskInfo> {
 /// Queries an already open disk handle (used to re-check identity on the write handle).
 pub fn query_handle(h: &Handle, n: u32) -> io::Result<DiskInfo> {
     let mut len = [0u8; 8];
-    ioctl(&h, IOCTL_DISK_GET_LENGTH_INFO, &[], &mut len)?;
+    ioctl(h, IOCTL_DISK_GET_LENGTH_INFO, &[], &mut len)?;
     let size = u64::from_le_bytes(len);
 
     let mut geo = vec![0u8; 256];
-    ioctl(&h, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, &[], &mut geo)?;
+    ioctl(h, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, &[], &mut geo)?;
     let sector_size = u32le(&geo, 20);
 
     // Storage descriptor (vendor/model/serial/bus).
@@ -122,7 +127,7 @@ pub fn query_handle(h: &Handle, n: u32) -> io::Result<DiskInfo> {
     let mut desc = vec![0u8; 1024];
     let (mut vendor, mut model, mut serial, mut bus, mut removable) =
         (String::new(), String::new(), String::new(), 0u32, false);
-    if ioctl(&h, IOCTL_STORAGE_QUERY_PROPERTY, &query, &mut desc).is_ok() {
+    if ioctl(h, IOCTL_STORAGE_QUERY_PROPERTY, &query, &mut desc).is_ok() {
         vendor = cstr_at(&desc, u32le(&desc, 12));
         model = cstr_at(&desc, u32le(&desc, 16));
         serial = cstr_at(&desc, u32le(&desc, 24));
@@ -136,12 +141,12 @@ pub fn query_handle(h: &Handle, n: u32) -> io::Result<DiskInfo> {
     let mut cap = 16 * 1024;
     loop {
         let mut buf = vec![0u8; cap];
-        match ioctl(&h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut buf) {
+        match ioctl(h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut buf) {
             Ok(_) => {
                 let li = unsafe { &*(buf.as_ptr() as *const DRIVE_LAYOUT_INFORMATION_EX) };
                 style = match li.PartitionStyle as i32 {
-                    x if x == PARTITION_STYLE_MBR as i32 => Style::Mbr,
-                    x if x == PARTITION_STYLE_GPT as i32 => Style::Gpt,
+                    x if x == PARTITION_STYLE_MBR => Style::Mbr,
+                    x if x == PARTITION_STYLE_GPT => Style::Gpt,
                     _ => Style::Raw,
                 };
                 let first = li.PartitionEntry.as_ptr();
@@ -204,7 +209,7 @@ pub fn query_handle(h: &Handle, n: u32) -> io::Result<DiskInfo> {
 }
 
 /// GUID bytes as on disk -> text.
-fn guid_text(b: &[u8; 16]) -> String {
+pub(crate) fn guid_text(b: &[u8; 16]) -> String {
     let h = |i: &[usize]| i.iter().map(|&i| format!("{:02X}", b[i])).collect::<String>();
     format!("{}-{}-{}-{}-{}", h(&[3, 2, 1, 0]), h(&[5, 4]), h(&[7, 6]), h(&[8, 9]), h(&[10, 11, 12, 13, 14, 15]))
 }
@@ -216,7 +221,7 @@ fn known_mbr(d: &DiskInfo) -> Option<Vec<u8>> {
     let mut buf = vec![0u8; 64 * 1024];
     ioctl(&h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut buf).ok()?;
     let li = unsafe { &*(buf.as_ptr() as *const DRIVE_LAYOUT_INFORMATION_EX) };
-    if li.PartitionStyle as i32 != PARTITION_STYLE_MBR as i32 {
+    if li.PartitionStyle as i32 != PARTITION_STYLE_MBR {
         return None;
     }
     let mut v = Vec::new();
@@ -296,6 +301,11 @@ pub fn reads_at_once(d: &DiskInfo) -> usize {
         Ok(n >= 9 && b[8] == 0)
     };
     if matches!(d.bus_type, 14 | 15 | 17) && no_seek().unwrap_or(false) { 8 } else { 1 }
+}
+
+/// Numbers of the disks there are; opens them without access and asks nothing.
+pub fn numbers() -> Vec<u32> {
+    (0..64).filter(|&n| open(&disk_path(n), 0, 0).is_ok()).collect()
 }
 
 pub fn list_disks() -> Vec<DiskInfo> {
@@ -393,7 +403,7 @@ impl BlockSource for RawDisk {
         let mut out = 0usize;
         while at < end {
             let a_start = at / s * s;
-            let want = ((end - a_start).min(self.bounce.as_slice().len() as u64) + s - 1) / s * s;
+            let want = (end - a_start).min(self.bounce.as_slice().len() as u64).div_ceil(s) * s;
             let want = want.min(self.size - a_start); // disk size is a sector multiple
             let slice = &mut self.bounce.as_mut_slice()[..want as usize];
             let got = read_at(&self.h, a_start, slice)?;

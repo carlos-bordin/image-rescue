@@ -441,7 +441,7 @@ fn cancel_flag_stops_create_image() {
             }
         },
     );
-    let e = res.err().expect("cancel must fail the backup");
+    let e = res.expect_err("cancel must fail the backup");
     assert!(e.to_string().contains("cancelled"), "{e}");
     assert!(Image::open(&img).is_err(), "a cancelled image must not look finished");
 }
@@ -506,7 +506,7 @@ fn similar_data_far_apart_is_stored_together() {
     let mut size = Vec::new();
     for group_bytes in [0, 6 * MIB, 256 * MIB] {
         let p = dir.path().join(format!("g{group_bytes}.cimg"));
-        let o = CreateOptions { group_bytes, pack_bytes: 1 * MIB, ..small_opts() };
+        let o = CreateOptions { group_bytes, pack_bytes: MIB, ..small_opts() };
         size.push(make(&d, e.clone(), &p, &o).file_bytes);
         let img = Image::open(&p).unwrap();
         img.verify(VerifyLevel::Full, false, &mut |_, _| {}).unwrap();
@@ -537,7 +537,7 @@ fn dense_data_is_kept_apart() {
     for (split_dense, group_bytes) in [(false, 256 * MIB), (true, 256 * MIB), (true, 0)] {
         let p = dir.path().join(format!("d{split_dense}{group_bytes}.cimg"));
         let compression = Compression { level: 13, ..Compression::fast() };
-        let o = CreateOptions { compression, split_dense, group_bytes, pack_bytes: 1 * MIB, ..small_opts() };
+        let o = CreateOptions { compression, split_dense, group_bytes, pack_bytes: MIB, ..small_opts() };
         size.push(make(&d, e.clone(), &p, &o).file_bytes);
         let img = Image::open(&p).unwrap();
         img.verify(VerifyLevel::Full, false, &mut |_, _| {}).unwrap();

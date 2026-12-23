@@ -87,7 +87,7 @@ pub fn lines(d: &[PartDamage], max: usize) -> Vec<String> {
         }
         let Some(r) = &p.report else {
             let fs = if p.fs == "unknown" { "unknown file system" } else { &p.fs };
-            v.push(format!("partition {} ({fs}): {} could not be read; which files this damages is not known", p.number(), fmt_bytes(p.lost)));
+            v.push(format!("partition {} ({fs}): {} could not be read; which files this damages is not known", p.partition, fmt_bytes(p.lost)));
             continue;
         };
         ntfs = true;
@@ -101,7 +101,7 @@ pub fn lines(d: &[PartDamage], max: usize) -> Vec<String> {
             let rest = (all.len() - shown.len()) as u64 + more;
             v.push(format!(
                 "partition {}: {what}: {}{}",
-                p.number(),
+                p.partition,
                 shown.join("; "),
                 if rest > 0 { format!("; and {rest} more") } else { String::new() }
             ));
@@ -113,12 +113,12 @@ pub fn lines(d: &[PartDamage], max: usize) -> Vec<String> {
         names(Kind::Gone, "files or folders are lost completely (their entry in the file table cannot be read)", 0);
         names(Kind::Folder, "folders whose list of files is damaged", 0);
         if r.lost_records > 0 {
-            v.push(format!("partition {}: up to {} more files or folders are lost together with their names", p.number(), r.lost_records));
+            v.push(format!("partition {}: up to {} more files or folders are lost together with their names", p.partition, r.lost_records));
         }
         if r.elsewhere > 0 {
-            v.push(format!("partition {}: {} of the unreadable data belongs to no file that is known", p.number(), fmt_bytes(r.elsewhere)));
+            v.push(format!("partition {}: {} of the unreadable data belongs to no file that is known", p.partition, fmt_bytes(r.elsewhere)));
         } else if v.len() == before {
-            v.push(format!("partition {}: no file is damaged", p.number()));
+            v.push(format!("partition {}: no file is damaged", p.partition));
         }
     }
     if ntfs {
@@ -128,12 +128,6 @@ pub fn lines(d: &[PartDamage], max: usize) -> Vec<String> {
         ));
     }
     v
-}
-
-impl PartDamage {
-    fn number(&self) -> u32 {
-        self.partition
-    }
 }
 
 const KINDS: [(Kind, &str); 5] = [(Kind::Table, "table"), (Kind::Windows, "windows"), (Kind::File, "file"), (Kind::Folder, "folder"), (Kind::Gone, "gone")];
@@ -340,13 +334,56 @@ pub fn health(disk: &DiskInfo) -> Health {
     rx.recv_timeout(Duration::from_secs(4)).unwrap_or(Health::Unknown)
 }
 
+/// The numbers behind `health`, for the session log.
+pub(crate) fn raw_health(disk: &DiskInfo) -> String {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let d = disk.clone();
+    std::thread::spawn(move || tx.send(raw_numbers(&d).unwrap_or_else(|e| format!("not reported ({e})"))));
+    rx.recv_timeout(Duration::from_secs(4)).unwrap_or_else(|_| "no answer within 4 s".into())
+}
+
+fn raw_numbers(disk: &DiskInfo) -> io::Result<String> {
+    if disk.bus_type == crate::target::BUS_FILE_BACKED_VIRTUAL {
+        return Ok("virtual".into());
+    }
+    let h = open(&crate::disk::disk_path(disk.number), GENERIC_READ, 0)?;
+    if disk.bus_type == 17 {
+        let l = nvme_log(&h)?;
+        let n = |at: usize| u128::from_le_bytes(l[at..at + 16].try_into().unwrap());
+        // Units of 1000 x 512 bytes.
+        let gb = |at| n(at) * 512 / 1_000_000;
+        return Ok(format!(
+            "critical={:#04x} temp={}C spare={}% used={}% read={}GB written={}GB cycles={} hours={} unsafe_off={} media_errors={} log_entries={}",
+            l[0],
+            u16::from_le_bytes([l[1], l[2]]) as i32 - 273,
+            l[3],
+            l[5],
+            gb(32),
+            gb(48),
+            n(112),
+            n(128),
+            n(144),
+            n(160),
+            n(176)
+        ));
+    }
+    let mut b = vec![0u8; 516];
+    ioctl(&h, IOCTL_STORAGE_PREDICT_FAILURE, &[], &mut b)?;
+    let mut s = format!("predict_failure={}", (b[..4] != [0; 4]) as u8);
+    for a in b[6..366].chunks(12).filter(|a| [5, 9, 187, 188, 190, 194, 196, 197, 198, 199].contains(&a[0])) {
+        s.push_str(&format!(" a{}={}/{}", a[0], a[3], u32::from_le_bytes(a[5..9].try_into().unwrap())));
+    }
+    Ok(s)
+}
+
+const IOCTL_STORAGE_PREDICT_FAILURE: u32 = 0x002D_1100;
+
 fn ask_health(disk: &DiskInfo) -> Health {
     let Ok(h) = open(&crate::disk::disk_path(disk.number), GENERIC_READ, 0) else { return Health::Unknown };
     match disk.bus_type {
         17 => nvme_log(&h).map_or(Health::Unknown, |l| nvme_health(&l)),
         crate::target::BUS_FILE_BACKED_VIRTUAL => Health::Unknown,
         _ => {
-            const IOCTL_STORAGE_PREDICT_FAILURE: u32 = 0x002D_1100;
             let mut b = vec![0u8; 516];
             match ioctl(&h, IOCTL_STORAGE_PREDICT_FAILURE, &[], &mut b) {
                 Ok(n) if n >= 4 => ata_health(&b),

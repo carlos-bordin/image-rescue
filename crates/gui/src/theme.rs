@@ -87,6 +87,7 @@ pub struct Fonts {
     pub bold: HFONT,
     pub small: HFONT,
     pub title: HFONT,
+    pub mono: HFONT,
     pub scale: f32,
 }
 
@@ -107,6 +108,7 @@ pub fn fonts(scale: f32) -> Fonts {
             bold: font(scale, 13.0, 600),
             small: font(scale, 11.0, 400),
             title: font(scale, 21.0, 600),
+            mono: make_mono(scale),
             scale,
         };
         v.push(f);

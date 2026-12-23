@@ -25,6 +25,7 @@ use wincore::disk::DiskInfo;
 use wincore::diskview::PartView;
 use wincore::images::ImageEntry;
 use wincore::jobs::{fmt_bytes, fmt_dur, JobUi, Stage};
+use wincore::trace;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, HDC};
 use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED};
@@ -202,7 +203,7 @@ fn clone_target(rows: &[DiskRow], n: u32) -> bool {
     rows.iter().any(|r| r.restorable && r.info.number != n)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobKind {
     Backup,
     Verify,
@@ -218,9 +219,9 @@ pub enum JobKind {
     SaveDrivers,
 }
 
-/// Jobs that only read or finish by themselves have no way to stop early.
+/// Loading drivers is over quickly and has no way to stop early.
 pub fn can_stop(k: JobKind) -> bool {
-    !matches!(k, JobKind::Verify | JobKind::Drivers)
+    k != JobKind::Drivers
 }
 
 pub struct DiskRow {
@@ -339,6 +340,11 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 }
 
 pub fn log_line(text: &str) {
+    trace::line("ui", text);
+    show_line(text);
+}
+
+fn show_line(text: &str) {
     with_app(|a| append_line(a.c.log, text));
 }
 
@@ -360,10 +366,12 @@ struct GuiUi {
     hwnd: isize,
     cancel: Arc<AtomicBool>,
     last: Mutex<(Option<Stage>, Instant)>,
+    job: Arc<trace::Job>,
 }
 
 impl JobUi for GuiUi {
     fn progress(&self, stage: Stage, done: u64, total: u64) {
+        self.job.progress(stage, done, total);
         {
             let mut l = self.last.lock().unwrap();
             if l.0 == Some(stage) && l.1.elapsed().as_millis() < 150 && done != total {
@@ -375,6 +383,7 @@ impl JobUi for GuiUi {
         unsafe { PostMessageW(self.hwnd as HWND, WM_JOB_PROGRESS, 0, Box::into_raw(b) as isize) };
     }
     fn message(&self, text: &str) {
+        trace::line("msg", text);
         let b = Box::new(text.to_string());
         unsafe { PostMessageW(self.hwnd as HWND, WM_JOB_MESSAGE, 0, Box::into_raw(b) as isize) };
     }
@@ -382,6 +391,7 @@ impl JobUi for GuiUi {
         self.cancel.clone()
     }
     fn damage(&self, status: &imgcore::DamageStatus, damage: &Arc<imgcore::Damage>) {
+        self.job.damage(status);
         let b = Box::new((status.clone(), damage.clone()));
         unsafe { PostMessageW(self.hwnd as HWND, WM_JOB_DAMAGE, 0, Box::into_raw(b) as isize) };
     }
@@ -415,13 +425,17 @@ fn start_job(kind: JobKind, what: &str, f: JobFn) {
         set_page(Page::Activity);
     }
     update_buttons();
+    let what = what.to_string();
     std::thread::spawn(move || {
         unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
-        let ui = GuiUi { hwnd, cancel, last: Mutex::new((None, Instant::now())) };
+        let job = Arc::new(trace::Job::start(&format!("{kind:?} \"{what}\"")));
+        let ui = GuiUi { hwnd, cancel, last: Mutex::new((None, Instant::now())), job: job.clone() };
         let r = f(&ui);
         unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+        job.end(&r, ui.cancelled());
         let b = Box::new((kind, r));
         unsafe { PostMessageW(hwnd as HWND, WM_JOB_DONE, 0, Box::into_raw(b) as isize) };
+        job.after();
     });
 }
 
@@ -611,9 +625,9 @@ static HW_OFFER: Mutex<Option<u32>> = Mutex::new(None);
 
 // ---------------------------------------------------------------- disks
 
-#[cfg_attr(feature = "demo", allow(dead_code))]
 /// Status text and whether the disk may be offered as a restore target. Physical disks only
 /// in the rescue environment (WinPE); on a running Windows only virtual disks.
+#[cfg_attr(feature = "demo", allow(dead_code))]
 fn disk_status(d: &DiskInfo, protected: &std::collections::BTreeMap<u32, Vec<String>>) -> (String, bool) {
     if let Some(why) = protected.get(&d.number) {
         return (format!("Cannot be changed now: it holds the {}", why.join(", ")), false);
@@ -714,6 +728,14 @@ fn refresh_disks() {
         unsafe { InvalidateRect(a.c.list, std::ptr::null(), 1) };
     });
     update_buttons();
+    trace_state("disks-read");
+}
+
+/// Not for the made-up disks of the demo build.
+fn trace_state(when: &'static str) {
+    if !cfg!(feature = "demo") {
+        wincore::sysinfo::log_state_later(when);
+    }
 }
 
 fn selected_row() -> Option<usize> {
@@ -779,7 +801,7 @@ fn show_images(found: Vec<ImageEntry>) {
         let extra: Vec<ImageEntry> = a.images.drain(..).filter(|e| !found.iter().any(|f| f.path == e.path) && e.path.is_file()).collect();
         a.images = found;
         a.images.extend(extra);
-        a.images.sort_by(|x, y| y.taken_unix.cmp(&x.taken_unix));
+        a.images.sort_by_key(|e| std::cmp::Reverse(e.taken_unix));
         a.images_loaded = true;
         a.images_loading = false;
         fill_images(a, 0);
@@ -853,7 +875,7 @@ fn set_image(e: ImageEntry) {
 }
 
 fn choose_image(hwnd: HWND) -> Option<PathBuf> {
-    let p = dialogs::pick_image(hwnd, "Choose the backup to restore", true)?;
+    let p = dialogs::pick_image(hwnd, "Choose the backup to restore")?;
     set_image(wincore::images::describe(&p));
     Some(p)
 }
@@ -1267,6 +1289,9 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
             dialogs::network_folder(hwnd);
             // Images on a newly connected folder should show up.
             with_app(|a| a.images_loaded = false);
+            if PAGE.get() == Page::Images {
+                load_images(false);
+            }
         }
         ID_SAVEDRV => act_savedrv(hwnd),
         ID_CHOOSE => {
@@ -1308,7 +1333,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_STARTED => {
+            let h = hwnd as isize;
             refresh_disks();
+            if !cfg!(feature = "demo") {
+                std::thread::spawn(move || {
+                    let text = trace::path().map_or("no session log: no place to write it (rescue stick not found)".into(), |p| format!("session log: {}", p.display()));
+                    let b = Box::new(text);
+                    PostMessageW(h as HWND, WM_JOB_MESSAGE, 0, Box::into_raw(b) as isize);
+                });
+            }
             if wincore::pe::is_winpe() {
                 start_driver_load();
             }
@@ -1358,6 +1391,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_COMMAND => {
+            trace_control(hwnd, wp, lp);
             on_command(hwnd, (wp & 0xFFFF) as i32, ((wp >> 16) & 0xFFFF) as u32);
             0
         }
@@ -1375,7 +1409,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 WM_JOB_MESSAGE => {
                     let b = Box::from_raw(lp as *mut String);
-                    log_line(&b);
+                    show_line(&b);
                 }
                 WM_JOB_DAMAGE => {
                     let b = Box::from_raw(lp as *mut (imgcore::DamageStatus, Arc<imgcore::Damage>));
@@ -1430,8 +1464,39 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             PostQuitMessage(0);
             0
         }
+        WM_DEVICECHANGE => {
+            devices_changed(wp);
+            1
+        }
+        WM_POWERBROADCAST => {
+            // 4: going to sleep, 7 and 18: back, 10: battery or mains.
+            trace::line("power", &format!("event={wp}"));
+            1
+        }
+        WM_ENDSESSION => {
+            if wp != 0 {
+                trace::end(&format!("Windows shuts down or signs out, job_running={}", trace::job_runs() as u8));
+            }
+            0
+        }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
+}
+
+/// Disks and drive letters after something was plugged in or out, or a volume came or went. Only
+/// counts them: a closer look could disturb a job that locks volumes.
+fn devices_changed(event: usize) {
+    thread_local! {
+        static SEEN: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    }
+    let letters: String = wincore::pe::drive_letters().into_iter().collect();
+    let now = format!("letters={letters} disks={}", wincore::disk::numbers().iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","));
+    SEEN.with(|s| {
+        if *s.borrow() != now {
+            trace::line("plug", &format!("event={event:#x} {now}"));
+            *s.borrow_mut() = now;
+        }
+    });
 }
 
 /// A panic ends the program (panic = "abort"); in the rescue environment that also restarts the
@@ -1439,6 +1504,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 fn crash_hook() {
     std::panic::set_hook(Box::new(|info| {
         let msg = format!("Image Rescue stopped because of a program error:\n{info}\n\nPlease report this text.");
+        trace::last_words("PANIC", &info.to_string());
         let file = std::env::temp_dir().join("ImageRescue-crash.txt");
         let _ = std::fs::write(&file, &msg);
         if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
@@ -1452,6 +1518,10 @@ fn crash_hook() {
 
 fn main() {
     crash_hook();
+    if !cfg!(feature = "demo") {
+        trace::begin("gui");
+        trace::catch_crashes();
+    }
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let icc = INITCOMMONCONTROLSEX {
@@ -1490,6 +1560,7 @@ fn main() {
         // "Network/drive lost, retrying" notes from image file I/O go to the log.
         let h = hwnd as isize;
         imgcore::retry::set_notifier(Arc::new(move |t: &str| {
+            trace::line("retry", t);
             let b = Box::new(format!("warning: {t}"));
             PostMessageW(h as HWND, WM_JOB_MESSAGE, 0, Box::into_raw(b) as isize);
         }));
@@ -1518,4 +1589,5 @@ fn main() {
             }
         }
     }
+    trace::end("closed by the user");
 }

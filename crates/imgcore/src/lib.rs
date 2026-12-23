@@ -32,6 +32,6 @@ pub use reader::{
 };
 pub use random::ImageReader;
 pub use recover::{salvage, SalvageReport};
-pub use sector::{verify_written, AlignedBuf, AlignedSink, CompareSink, DeltaDevice, HashLog, RangeSet, ReadBackStats, SectorDevice, TableLast, WriteRec, DELTA_GRANULE};
+pub use sector::{verify_written, AlignedBuf, AlignedSink, DeltaDevice, HashLog, RangeSet, ReadBackStats, SectorDevice, TableLast, WriteRec, DELTA_GRANULE};
 pub use source::{is_bad_sector, BadSector, BlockSource, FileSource, MemSource};
 pub use writer::{create_image, CreateOptions, CreateSummary};

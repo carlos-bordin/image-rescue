@@ -98,7 +98,7 @@ fn disk() -> Vec<u8> {
     b[3..11].copy_from_slice(b"EXFAT   ");
     b[108] = 9;
     b[510..512].copy_from_slice(&[0x55, 0xAA]);
-    let sum = b.iter().enumerate().filter(|(i, _)| ![106, 107, 112].contains(i)).fold(0u32, |c, (_, &x)| (c >> 1 | c << 31).wrapping_add(x as u32));
+    let sum = b.iter().enumerate().filter(|(i, _)| ![106, 107, 112].contains(i)).fold(0u32, |c, (_, &x)| c.rotate_right(1).wrapping_add(x as u32));
     b.extend(sum.to_le_bytes().repeat(S / 4));
     d[EXFAT..EXFAT + 12 * S].copy_from_slice(&b);
     d[EXFAT + 12 * S..EXFAT + 24 * S].copy_from_slice(&b);

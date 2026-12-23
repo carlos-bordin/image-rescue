@@ -122,7 +122,7 @@ impl SourceLayout {
         disk_size: u64,
         read: &mut dyn FnMut(u64, usize) -> Result<Vec<u8>>,
     ) -> Result<SourceLayout> {
-        if !(512..=4096).contains(&sector) || !sector.is_power_of_two() || disk_size % sector != 0 {
+        if !(512..=4096).contains(&sector) || !sector.is_power_of_two() || !disk_size.is_multiple_of(sector) {
             return Err(bad("unsupported sector size / disk size"));
         }
         let mbr = read(0, sector as usize)?;
@@ -166,7 +166,7 @@ impl SourceLayout {
         let entry_lba = le64(&h, 72);
         let n = le32(&h, 80) as u64;
         let esz = le32(&h, 84) as u64;
-        if esz < 128 || esz % 8 != 0 || n == 0 || n > 4096 {
+        if !(128..=4096).contains(&esz) || !esz.is_multiple_of(8) || n == 0 || n > 4096 {
             return Err(bad("unsupported GPT entry geometry"));
         }
         let es = (n * esz).div_ceil(sector);
@@ -256,7 +256,7 @@ impl SourceLayout {
     pub fn plan_with(&self, target_size: u64, grow: Option<u32>) -> Result<LayoutPlan> {
         const ALIGN: u64 = 1 << 20;
         let s = self.sector;
-        if target_size % s != 0 {
+        if !target_size.is_multiple_of(s) {
             return Err(bad("target size is not a whole number of sectors"));
         }
         if target_size == self.disk_size && grow.is_none() {
@@ -432,8 +432,7 @@ impl SourceLayout {
     }
 }
 
-/// Independent-of-the-planner sanity check of a GPT disk image in memory (used by tests and
-/// by the CLI on file targets): both headers valid, consistent, entries identical.
+/// Independent-of-the-planner sanity check of a GPT disk image in memory (used by tests): both headers valid, consistent, entries identical.
 pub fn check_gpt(disk: &[u8], sector: usize) -> std::result::Result<(), String> {
     let last = disk.len() / sector - 1;
     let ph = &disk[sector..2 * sector];

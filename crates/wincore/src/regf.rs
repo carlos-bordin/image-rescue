@@ -38,7 +38,7 @@ fn name_of(raw: &[u8], ascii: bool) -> String {
     if ascii {
         raw.iter().map(|&c| c as char).collect()
     } else {
-        let w: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let w: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         String::from_utf16_lossy(&w)
     }
 }
@@ -199,7 +199,7 @@ impl Hive {
         if ty != 1 && ty != 2 {
             return None;
         }
-        let w: Vec<u16> = d.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
+        let w: Vec<u16> = d.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
         Some(String::from_utf16_lossy(&w))
     }
 

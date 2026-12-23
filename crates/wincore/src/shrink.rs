@@ -162,13 +162,6 @@ pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
     (ok != 0).then_some(free)
 }
 
-/// Used bytes of a volume (total - free).
-fn used_bytes(vol: &str) -> Option<u64> {
-    let (mut total, mut free) = (0u64, 0u64);
-    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide(vol).as_ptr(), std::ptr::null_mut(), &mut total, &mut free) };
-    (ok != 0).then(|| total.saturating_sub(free))
-}
-
 /// What planning needs to know about a source.
 struct Facts {
     size: u64,
@@ -226,7 +219,7 @@ fn facts(src: &ShrinkSource) -> JobResult<Facts> {
             let used = layout
                 .parts
                 .iter()
-                .map(|p| (p.offset, crate::target::volume_at(*n, p.offset).and_then(|v| used_bytes(&format!("{}\\", v.trim_end_matches('\\')))).unwrap_or(p.len)))
+                .map(|p| (p.offset, crate::target::volume_at(*n, p.offset).and_then(|v| crate::volume::used(&format!("{}\\", v.trim_end_matches('\\')))).unwrap_or(p.len)))
                 .collect();
             Ok(Facts { size: d.size, sector: d.sector_size, layout, ntfs, data: None, used })
         }
@@ -266,10 +259,6 @@ pub fn pick_work_dir(prefer: Option<&Path>, avoid: &[u32], need: u64) -> Option<
         .filter(|p| matches!(unsafe { GetDriveTypeW(wide(&p.to_string_lossy()).as_ptr()) }, 2 | 3))
         .filter(|p| ok(p))
         .max_by_key(|p| free_bytes(p).unwrap_or(0))
-}
-
-pub fn prepare_shrink_restore(image: &Path, disk: u32, part: Option<u32>, work: Option<&Path>, allow_physical: bool) -> JobResult<ShrinkPrep> {
-    prepare_shrink(&ShrinkSource::Image(image.to_path_buf()), disk, part, work, allow_physical)
 }
 
 /// Read-only: checks target disk `disk`, picks the partition to shrink (`part`, or the largest
@@ -502,14 +491,14 @@ pub fn restore_shrink(prep: &ShrinkPrep, readback: bool, ui: &dyn JobUi) -> JobR
     let script = prep.work.join(format!("ImageRescue-shrink-{}.txt", std::process::id()));
     std::fs::write(&script, format!("select volume {}\r\nshrink desired={cut_mib} minimum={cut_mib}\r\n", letter.drive().trim_end_matches(':')))
         .map_err(|e| format!("cannot write {}: {e}", script.display()))?;
-    let out = crate::quiet(&mut std::process::Command::new("diskpart.exe")).arg("/s").arg(&script).output();
+    let out = crate::trace::output(crate::quiet(&mut std::process::Command::new(crate::system32("diskpart.exe"))).arg("/s").arg(&script));
     let _ = std::fs::remove_file(&script);
     drop(letter);
     let out = out.map_err(|e| format!("cannot run diskpart: {e}"))?;
     let now = query_disk(vn).map_err(|e| format!("cannot re-read the temporary virtual disk: {e}"))?;
     let len = now.partitions.iter().find(|p| p.offset == prep.part_offset).map(|p| p.len).unwrap_or(u64::MAX);
     if !out.status.success() || len > prep.new_len {
-        let text = String::from_utf8_lossy(&out.stdout);
+        let text = crate::console_text(&out.stdout);
         let tail: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
         return Err(format!(
             "Windows could not shrink partition {} to {} (it is {} now; files that cannot be moved, e.g. a large MFT, may be in the way). The target was not touched.\ndiskpart: {}",
@@ -548,7 +537,6 @@ pub fn restore_shrink(prep: &ShrinkPrep, readback: bool, ui: &dyn JobUi) -> JobR
     if outcome.bootrefs.as_deref().is_some_and(|b| b.contains("boot entries were not updated")) {
         if let Some(plan) = cp.plan.as_ref() {
             let _ = crate::target::clear_offline_readonly(n);
-            let _ = crate::disk::query_disk(n);
             outcome.bootrefs = crate::jobs::remap_boot_refs(n, plan, ui);
         }
     }

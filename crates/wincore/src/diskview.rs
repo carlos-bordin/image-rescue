@@ -3,7 +3,7 @@
 
 use crate::disk::DiskInfo;
 use crate::volume::Volume;
-use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetVolumeInformationW};
+use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PartKind {
@@ -144,10 +144,7 @@ fn read_volume(guid_path: &str, v: &mut PartView) {
     let z = |b: &[u16]| String::from_utf16_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]);
     v.label = z(&label);
     v.fs = z(&fs);
-    let (mut total, mut free) = (0u64, 0u64);
-    if unsafe { GetDiskFreeSpaceExW(w.as_ptr(), std::ptr::null_mut(), &mut total, &mut free) } != 0 {
-        v.used = Some(total.saturating_sub(free));
-    }
+    v.used = crate::volume::used(guid_path);
     if let Some(win) = crate::wininfo::read(guid_path) {
         v.windows = win.describe();
     }

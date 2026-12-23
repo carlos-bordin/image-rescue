@@ -4,6 +4,7 @@ use crate::codec::{self, Compression};
 use crate::error::{Error, Result};
 use crate::format::*;
 use crate::group::{Grouper, Pack, Waiting};
+use crate::mem::Gate;
 use crate::random::{ImageReader, Maps};
 use crate::reader::Image;
 use crate::damaged::Damage;
@@ -173,6 +174,13 @@ fn plan_memory(opts: &CreateOptions, cpus: usize, free: Option<u64>) -> (usize, 
     (threads, opts.pack_bytes, split && spare(3 * opts.pack_bytes as u64))
 }
 
+/// Bytes of packs that may be between the reader and the file at once. Packs are written in order,
+/// so quick ones pile up behind a slow one, and all of them in front of a slow destination. What
+/// the workers need is always there; some more keeps them busy meanwhile.
+fn pack_room(threads: usize, pack_bytes: usize, free: Option<u64>) -> u64 {
+    4 * threads as u64 * pack_bytes as u64 + free.map_or(256 << 20, |f| (f / 8).min(2 << 30))
+}
+
 /// Creates `out_path` from `source` using the extent list. Returns a summary.
 /// `progress(done, total)` is called with used-stream bytes processed.
 pub fn create_image(
@@ -196,7 +204,8 @@ pub fn create_image(
         .map(|e| e.len)
         .sum();
 
-    let (threads, window, split) = plan_memory(opts, thread::available_parallelism().map(|n| n.get()).unwrap_or(2), crate::mem::available());
+    let free = crate::mem::available();
+    let (threads, window, split) = plan_memory(opts, thread::available_parallelism().map(|n| n.get()).unwrap_or(2), free);
 
     // Survives short network drops / a replugged USB drive (waits, reopens, continues).
     let file = RetryFile::create(out_path)?;
@@ -228,8 +237,12 @@ pub fn create_image(
     let (job_tx, job_rx) = sync_channel::<Job>(threads * 2);
     let job_rx = Arc::new(Mutex::new(job_rx));
     let (done_tx, done_rx) = channel::<Result<Done>>();
+    #[cfg(test)]
+    let free = if opts.tool == "slow" { Some(0) } else { free };
+    let room = Arc::new(Gate::new(pack_room(threads, opts.pack_bytes, free)));
     let mut workers = Vec::new();
     for _ in 0..threads {
+        let room = room.clone();
         let rx = job_rx.clone();
         let tx = done_tx.clone();
         let comp = opts.compression.clone();
@@ -244,7 +257,13 @@ pub fn create_image(
                     if cancel_k.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
                         break;
                     }
-                    if tx.send(compress_job(j, &comp)).is_err() {
+                    let raw = j.data.len() as u64;
+                    let done = compress_job(j, &comp);
+                    // From here on only the compressed bytes are held.
+                    if let Ok(d) = &done {
+                        room.release(raw - (d.compressed.len() as u64).min(raw));
+                    }
+                    if tx.send(done).is_err() {
                         break;
                     }
                 }
@@ -262,6 +281,7 @@ pub fn create_image(
     let written_w = written.clone();
     let cancel_w = opts.cancel.clone();
     let damage_w = opts.damage.clone();
+    let room_w = room.clone();
     #[cfg(test)]
     let tool = opts.tool.clone();
     let write_packs = move || -> Result<(Writer, Vec<PackDirEntry>)> {
@@ -282,6 +302,10 @@ pub fn create_image(
             if tool == "full" && d.pack_id == 3 {
                 return Err(Error::Io(std::io::Error::from_raw_os_error(112)));
             }
+            #[cfg(test)]
+            if tool == "slow" && d.pack_id == 0 {
+                thread::sleep(std::time::Duration::from_millis(1500));
+            }
             pending.insert(d.pack_id, d);
             while let Some(d) = pending.remove(&next) {
                 let off = rw.write_record(KIND_PACK, 0, &[&d.head_and_table, &d.compressed])?;
@@ -294,6 +318,7 @@ pub fn create_image(
                 });
                 written_w.store(d.processed_end, std::sync::atomic::Ordering::Relaxed);
                 next += 1;
+                room_w.release((d.compressed.len() as u64).min(d.uncompressed_len));
             }
         }
         if !pending.is_empty() {
@@ -301,14 +326,20 @@ pub fn create_image(
         }
         Ok((rw, dir))
     };
+    let room_p = room.clone();
     let writer_thread = thread::spawn(move || {
         let r = write_packs();
+        // However it ended: nobody may go on waiting for it.
+        room.close();
         // The image cannot be written: do not go on wearing out a damaged disk for it.
         if let (Err(_), Some(d)) = (&r, &damage_w) {
             d.abort();
         }
         r
     });
+
+    // False when a worker or the writer failed; their error is collected at the end.
+    let send = |job: Job| room_p.acquire(job.data.len() as u64) && job_tx.send(job).is_ok();
 
     // Producer: chunk S, dedup, build packs.
     // Reads the source ahead on its own thread, so reading and chunking overlap.
@@ -383,8 +414,8 @@ pub fn create_image(
             while let Some(pack) = waiting.next_pack(false) {
                 let job = make_job(pack, next_pack_id, processed - waiting.waiting() as u64, &mut final_id);
                 next_pack_id += 1;
-                if job_tx.send(job).is_err() {
-                    break 'outer; // a worker or the writer failed; the error is collected below
+                if !send(job) {
+                    break 'outer;
                 }
                 progress((processed + written.load(std::sync::atomic::Ordering::Relaxed)) / 2, total_data);
             }
@@ -399,7 +430,7 @@ pub fn create_image(
         let Some(pack) = waiting.next_pack(true) else { break };
         let job = make_job(pack, next_pack_id, processed - waiting.waiting() as u64, &mut final_id);
         next_pack_id += 1;
-        if job_tx.send(job).is_err() {
+        if !send(job) {
             break;
         }
         progress((processed + written.load(std::sync::atomic::Ordering::Relaxed)) / 2, total_data);
@@ -420,10 +451,14 @@ pub fn create_image(
     let writer_result = writer_thread
         .join()
         .map_err(|_| Error::Invalid("writer thread panicked".into()))?;
+    if opts.cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+        return Err(Error::Invalid("cancelled".into()));
+    }
+    // First: when the image cannot be written, reading is stopped too, which can fail in turn.
+    let (mut rw, dir) = writer_result?;
     if let Some(e) = produce_err {
         return Err(e);
     }
-    let (mut rw, dir) = writer_result?;
     progress(processed, total_data);
 
     // Trailing records.
@@ -523,6 +558,36 @@ mod tests {
             let r = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the job hangs");
             assert!(r.unwrap().contains("112"));
         }
+    }
+
+    /// While the destination is slow, only so much is read ahead.
+    #[test]
+    fn a_slow_destination_holds_the_reading_back() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        struct Counted(Vec<u8>, Arc<AtomicU64>);
+        impl BlockSource for Counted {
+            fn size(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read_at(&mut self, at: u64, b: &mut [u8]) -> std::io::Result<()> {
+                self.1.fetch_max(at + b.len() as u64, Ordering::Relaxed);
+                b.copy_from_slice(&self.0[at as usize..at as usize + b.len()]);
+                Ok(())
+            }
+        }
+        const SIZE: usize = 192 << 20;
+        let mut d = vec![0u8; SIZE];
+        blake3::Hasher::new().finalize_xof().fill(&mut d);
+        let e = vec![Extent::new(0, SIZE as u64, ExtentKind::Data)];
+        let dir = tempfile::tempdir().unwrap();
+        let o = CreateOptions { compression: Compression::fast(), pack_bytes: 512 << 10, group_bytes: 0, threads: 2, tool: "slow".into(), ..Default::default() };
+        let read = Arc::new(AtomicU64::new(0));
+        let (seen, path) = (read.clone(), dir.path().join("x.cimg"));
+        let job = thread::spawn(move || create_image(Box::new(Counted(d, seen)), e, &path, &o, &mut |_, _| {}));
+        thread::sleep(std::time::Duration::from_millis(1000));
+        let ahead = read.load(Ordering::Relaxed);
+        assert!(ahead < SIZE as u64 / 2, "{ahead} bytes read while the first pack was being written");
+        assert_eq!(job.join().unwrap().unwrap().data_bytes, SIZE as u64);
     }
 
     #[test]

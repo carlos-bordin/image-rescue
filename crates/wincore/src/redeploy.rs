@@ -167,7 +167,7 @@ pub(crate) fn pci_devices(classes: &[&str]) -> Vec<PciDevice> {
         if ok == 0 {
             return Vec::new();
         }
-        let w: Vec<u16> = buf.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let w: Vec<u16> = buf.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         w.split(|&c| c == 0).take_while(|s| !s.is_empty()).map(String::from_utf16_lossy).collect()
     };
     for i in 0.. {
@@ -211,7 +211,7 @@ fn inbox_service(c: &Controller) -> Option<&'static str> {
 pub(crate) fn read_inf(p: &Path) -> Option<String> {
     let b = std::fs::read(p).ok()?;
     let s = if b.starts_with(&[0xFF, 0xFE]) {
-        let w: Vec<u16> = b[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let w: Vec<u16> = b[2..].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         String::from_utf16_lossy(&w)
     } else {
         String::from_utf8_lossy(&b).into_owned()
@@ -269,7 +269,8 @@ pub fn default_drivers_folder() -> Option<PathBuf> {
     }
     crate::pe::drive_roots()
         .into_iter()
-        .filter(|r| !r.to_string_lossy().eq_ignore_ascii_case("X:\\"))
+        // Not X:, and not the `C:\\Drivers` some PC makers leave on the disk.
+        .filter(|r| !r.to_string_lossy().eq_ignore_ascii_case("X:\\") && r.join(crate::pe::MEDIA_MARKER).is_file())
         .map(|r| r.join("drivers"))
         .find(|d| {
             let mut v = Vec::new();

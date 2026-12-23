@@ -329,7 +329,7 @@ fn gpt_compaction_onto_smaller_target() {
     check_gpt(&out, 512).unwrap_or_else(|e| panic!("target GPT: {e}"));
     same_parts(&disk, &out, &[(MIB, 4 * MIB), (5 * MIB, 10 * MIB)]);
     let moved = plan.target_parts.iter().find(|t| t.0 == 3).unwrap().1;
-    assert!(moved < 25 * MIB && moved >= 15 * MIB && moved % MIB == 0, "recovery moved to {moved}");
+    assert!((15 * MIB..25 * MIB).contains(&moved) && moved % MIB == 0, "recovery moved to {moved}");
     assert!(moved + 3 * MIB <= 24 * MIB - 33 * 512);
     assert!(disk[25 * MIB as usize..28 * MIB as usize] == out[moved as usize..(moved + 3 * MIB) as usize], "recovery data moved intact");
     // Entry 3 of the new table points at the new place.

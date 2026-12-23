@@ -66,6 +66,25 @@ impl Compression {
     }
 }
 
+/// Finds data that hardly compresses (photos, video, archives) with a quick level 1 try.
+pub struct Probe {
+    z: zstd::bulk::Compressor<'static>,
+    out: Vec<u8>,
+}
+
+impl Probe {
+    pub fn new() -> Result<Probe> {
+        Ok(Probe { z: zstd::bulk::Compressor::new(1)?, out: Vec::new() })
+    }
+
+    /// True when `d` gets less than 2 % smaller. (At 3 % images grew by 0.1 % more, for 3 % less work.)
+    pub fn dense(&mut self, d: &[u8]) -> bool {
+        self.out.clear();
+        self.out.reserve(zstd::zstd_safe::compress_bound(d.len()));
+        self.z.compress_to_buffer(d, &mut self.out).is_ok_and(|n| n as u64 * 100 > d.len() as u64 * 98)
+    }
+}
+
 /// Compresses one pack. Falls back to stored when compression does not help.
 pub fn compress(data: &[u8], c: &Compression) -> Result<(Codec, Vec<u8>)> {
     use zstd::zstd_safe::CParameter;

@@ -26,13 +26,35 @@ struct Sick {
     /// Every successful read (offset, length) with the number of failures before it.
     log: Arc<Mutex<Vec<(u64, u64, u64)>>>,
     pause: Duration,
+    /// Reads at once that it offers.
+    many: usize,
+    busy: Arc<AtomicU64>,
+    /// Reads that began while another one was under way.
+    together: Arc<AtomicU64>,
 }
 
 impl BlockSource for Sick {
     fn size(&self) -> u64 {
         self.data.len() as u64
     }
+    fn readers(&self) -> Vec<Box<dyn BlockSource>> {
+        (0..self.many).map(|_| Box::new(self.clone()) as Box<dyn BlockSource>).collect()
+    }
     fn read_at(&mut self, o: u64, b: &mut [u8]) -> io::Result<()> {
+        if self.busy.fetch_add(1, Relaxed) > 0 {
+            self.together.fetch_add(1, Relaxed);
+        }
+        let r = self.try_read(o, b);
+        self.busy.fetch_sub(1, Relaxed);
+        r
+    }
+    fn reopen(&mut self) -> io::Result<()> {
+        if self.vanish.is_some_and(|v| self.opens.fetch_add(1, Relaxed) + 1 >= v.1) { Ok(()) } else { Err(io::ErrorKind::NotFound.into()) }
+    }
+}
+
+impl Sick {
+    fn try_read(&self, o: u64, b: &mut [u8]) -> io::Result<()> {
         let n = self.reads.fetch_add(1, Relaxed);
         if let Some((after, tries)) = self.vanish {
             if n >= after && self.opens.load(Relaxed) < tries {
@@ -54,10 +76,7 @@ impl BlockSource for Sick {
         self.log.lock().unwrap().push((o, b.len() as u64, self.fails.load(Relaxed)));
         Ok(())
     }
-    fn reopen(&mut self) -> io::Result<()> {
-        if self.vanish.is_some_and(|v| self.opens.fetch_add(1, Relaxed) + 1 >= v.1) { Ok(()) } else { Err(io::ErrorKind::NotFound.into()) }
     }
-}
 
 struct Rng(u64);
 impl Rng {
@@ -84,8 +103,13 @@ fn disk(len: usize, seed: u64) -> Vec<u8> {
     d
 }
 
+thread_local! {
+    /// Reads at once that new disks offer.
+    static MANY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn sick(data: Vec<u8>, bad: Vec<(u64, u64)>) -> Sick {
-    Sick { data: Arc::new(data), bad, code: 23, ..Default::default() }
+    Sick { data: Arc::new(data), bad, code: 23, many: MANY.get(), ..Default::default() }
 }
 
 fn damage(limit_ms: u64, physical: u32) -> Damage {
@@ -151,7 +175,6 @@ fn truth(s: &Sick, extents: &[Extent], lost: &[(u64, u64)]) -> Vec<u8> {
     want
 }
 
-#[test]
 fn exactly_the_bad_sectors_are_lost() {
     for seed in 1..=24u64 {
         let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
@@ -200,7 +223,6 @@ fn exactly_the_bad_sectors_are_lost() {
     }
 }
 
-#[test]
 fn healthy_areas_come_first() {
     // 256 MiB with one badly damaged area and a few single bad sectors.
     let len = 256 * MIB;
@@ -230,7 +252,6 @@ fn healthy_areas_come_first() {
     assert!(at_99.unwrap().2 <= 25, "{:?}", at_99);
 }
 
-#[test]
 fn a_healthy_disk_is_read_in_order() {
     let s = sick(disk(9 * MIB, 5), vec![]);
     let d = damage(0, 4096);
@@ -246,7 +267,6 @@ fn a_healthy_disk_is_read_in_order() {
     assert!(d.lost().is_empty() && d.status().errors == 0);
 }
 
-#[test]
 fn time_limit_and_finish_keep_everything_healthy() {
     let bad = vec![(8 * MIB as u64, 12 * MIB as u64), (20 * MIB as u64, 20 * MIB as u64 + 4096)];
     let extents = vec![Extent::new(0, 32 * MIB as u64, ExtentKind::Data)];
@@ -267,7 +287,6 @@ fn time_limit_and_finish_keep_everything_healthy() {
     }
 }
 
-#[test]
 fn a_disk_that_went_away_is_waited_for() {
     let extents = vec![Extent::new(0, 32 * MIB as u64, ExtentKind::Data)];
     // While it reads well, and among the damaged places.
@@ -313,7 +332,6 @@ fn a_disk_that_went_away_is_waited_for() {
     assert!(is_gone(&e));
 }
 
-#[test]
 fn a_full_target_ends_the_wait_for_a_vanished_disk() {
     let mut s = sick(vec![1; 8 * MIB], vec![]);
     s.vanish = Some((2, u64::MAX));
@@ -345,7 +363,6 @@ fn a_full_target_ends_the_wait_for_a_vanished_disk() {
     t.join().unwrap();
 }
 
-#[test]
 fn the_metadata_can_be_made_from_the_unfinished_image() {
     let bad = vec![(5 * MIB as u64, 5 * MIB as u64 + 9000)];
     let s = sick(disk(16 * MIB, 21), bad);
@@ -366,7 +383,6 @@ fn the_metadata_can_be_made_from_the_unfinished_image() {
     assert_eq!(img.meta_json().unwrap(), "{\"same\":true}");
 }
 
-#[test]
 fn a_place_that_reads_on_the_second_try_is_kept() {
     let mut s = sick(disk(16 * MIB, 3), vec![(5 * MIB as u64, 5 * MIB as u64 + 4096)]);
     s.heals_after = Some(1);
@@ -376,7 +392,6 @@ fn a_place_that_reads_on_the_second_try_is_kept() {
     assert!(d.lost().is_empty() && got == *s.data);
 }
 
-#[test]
 fn a_marginal_sector_is_tried_again() {
     // Fails in the big block and twice on its own.
     let mut s = sick(disk(16 * MIB, 3), vec![(5 * MIB as u64 + 8192, 5 * MIB as u64 + 12288)]);
@@ -393,7 +408,6 @@ fn a_marginal_sector_is_tried_again() {
     assert!(d.lost().is_empty() && b == s.data[5 * MIB..6 * MIB]);
 }
 
-#[test]
 fn a_failed_write_ends_the_tries_on_damaged_places() {
     // Every place of the second half is bad and slow: minutes, unless it stops.
     let mut s = sick(disk(64 * MIB, 13), vec![(32 * MIB as u64, 64 * MIB as u64)]);
@@ -416,7 +430,6 @@ fn a_failed_write_ends_the_tries_on_damaged_places() {
     assert!(t.join().unwrap().elapsed() < Duration::from_secs(5));
 }
 
-#[test]
 fn the_job_may_refuse_at_the_first_bad_sector() {
     let s = sick(vec![1; 4 * MIB], vec![(MIB as u64, MIB as u64 + 512)]);
     let mut d = damage(600_000, 4096);
@@ -428,7 +441,6 @@ fn the_job_may_refuse_at_the_first_bad_sector() {
     assert!(is_bad_sector(&e));
 }
 
-#[test]
 fn in_place_reading_loses_only_the_bad_sectors() {
     let bad = vec![(5120, 6144), (100_000 / 512 * 512, 100_000 / 512 * 512 + 512), (3 * MIB as u64, 3 * MIB as u64 + 70_000 / 512 * 512)];
     let s = sick(disk(4 * MIB, 3), bad.clone());
@@ -444,4 +456,88 @@ fn in_place_reading_loses_only_the_bad_sectors() {
         assert_eq!(d.lost(), lost);
         assert!(got == truth(&s, &whole, &lost));
     }
+}
+
+#[test]
+fn several_reads_at_once_until_the_first_bad_sector() {
+    MANY.set(8);
+    let m = MIB as u64;
+    let bad = vec![(40 * m + 8192, 40 * m + 12288), (43 * m, 43 * m + 4096)];
+    let mut s = sick(disk(64 * MIB, 17), bad.clone());
+    s.pause = Duration::from_millis(3);
+    let d = damage(600_000, 4096);
+    let (mut at, mut serial_from) = (0, None);
+    let mut got = vec![0u8; 64 * MIB];
+    read_ranges(&mut s.clone(), &[(0, 64 * m)], MIB, Some(&d), &mut |o, b| {
+        if d.status().phase == Phase::Healthy {
+            assert_eq!(o, at, "in order");
+            at += b.len() as u64;
+        } else if serial_from.is_none() {
+            serial_from = Some(s.together.load(Relaxed));
+        }
+        got[o as usize..o as usize + b.len()].copy_from_slice(b);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(at, 40 * m, "nothing behind the bad block is passed on before it");
+    assert!(serial_from.unwrap() > 0, "never two reads at once");
+    assert_eq!(serial_from.unwrap(), s.together.load(Relaxed), "one read at a time after the first bad sector");
+    let whole = [Extent::new(0, 64 * m, ExtentKind::Data)];
+    assert_eq!(d.lost(), expected(&bad, &whole, 4096));
+    assert!(got == truth(&s, &whole, &d.lost()));
+}
+
+/// An error that only comes from reading too much at once does not end the job.
+#[test]
+fn a_disk_that_cannot_take_many_reads_is_read_one_by_one() {
+    struct Weak(Arc<Vec<u8>>, bool);
+    impl BlockSource for Weak {
+        fn size(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read_at(&mut self, o: u64, b: &mut [u8]) -> io::Result<()> {
+            if self.1 && o >= 5 * MIB as u64 {
+                return Err(io::Error::from_raw_os_error(1450)); // no system resources
+            }
+            b.copy_from_slice(&self.0[o as usize..o as usize + b.len()]);
+            Ok(())
+        }
+        fn readers(&self) -> Vec<Box<dyn BlockSource>> {
+            (0..4).map(|_| Box::new(Weak(self.0.clone(), true)) as Box<dyn BlockSource>).collect()
+        }
+    }
+    let data = Arc::new(disk(16 * MIB, 5));
+    let mut got = Vec::new();
+    read_ranges(&mut Weak(data.clone(), false), &[(0, 16 * MIB as u64)], MIB, None, &mut |_, b| {
+        got.extend_from_slice(b);
+        Ok(())
+    })
+    .unwrap();
+    assert!(got == *data);
+}
+
+/// Every test with one read at a time and with eight.
+macro_rules! one_and_many {
+    ($($t:ident)*) => {
+        mod one {
+            $(#[test] fn $t() { super::MANY.set(0); super::$t() })*
+        }
+        mod many {
+            $(#[test] fn $t() { super::MANY.set(8); super::$t() })*
+        }
+    };
+}
+one_and_many! {
+    exactly_the_bad_sectors_are_lost
+    healthy_areas_come_first
+    a_healthy_disk_is_read_in_order
+    time_limit_and_finish_keep_everything_healthy
+    a_disk_that_went_away_is_waited_for
+    a_full_target_ends_the_wait_for_a_vanished_disk
+    the_metadata_can_be_made_from_the_unfinished_image
+    a_place_that_reads_on_the_second_try_is_kept
+    a_marginal_sector_is_tried_again
+    a_failed_write_ends_the_tries_on_damaged_places
+    the_job_may_refuse_at_the_first_bad_sector
+    in_place_reading_loses_only_the_bad_sectors
 }

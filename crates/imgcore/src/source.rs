@@ -18,6 +18,26 @@ pub trait BlockSource: Send {
     fn reopen(&mut self) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
+    /// More readers of the same source, to have several reads under way (`damaged::read_ranges`).
+    /// Empty = one read at a time, which suits hard disks.
+    fn readers(&self) -> Vec<Box<dyn BlockSource>> {
+        Vec::new()
+    }
+}
+
+impl BlockSource for Box<dyn BlockSource> {
+    fn size(&self) -> u64 {
+        (**self).size()
+    }
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        (**self).read_at(offset, buf)
+    }
+    fn reopen(&mut self) -> io::Result<()> {
+        (**self).reopen()
+    }
+    fn readers(&self) -> Vec<Box<dyn BlockSource>> {
+        (**self).readers()
+    }
 }
 
 /// A plain file (raw image, VHD-style flat file) used as a source.

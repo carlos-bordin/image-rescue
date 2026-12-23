@@ -1,7 +1,9 @@
 //! Puts similar chunks next to each other, so that they share a pack and compress against each
 //! other (several versions of one program, for example). Unique chunks wait in a window; a pack
-//! takes the oldest group first, whole where it fits.
+//! takes the oldest group first, whole where it fits. Groups that hardly compress get packs of
+//! their own, so that no time is spent on trying hard.
 
+use crate::codec::Probe;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 const FEATURES: usize = 12;
@@ -53,12 +55,26 @@ pub struct Waiting {
 struct Member {
     w: Waiting,
     sketch: Sketch,
+    dense: bool,
+}
+
+/// Chunks of one pack, in order.
+#[derive(Default)]
+pub struct Pack {
+    pub chunks: Vec<Waiting>,
+    pub bytes: usize,
+    /// Everything in it hardly compresses.
+    pub dense: bool,
 }
 
 pub struct Grouper {
     pack: usize,
     window: usize,
     threads: usize,
+    /// Whether dense chunks get their own packs.
+    split: bool,
+    /// The packs being filled: normal, dense.
+    open: [Pack; 2],
     /// Arrived since the last pack; their sketches are made together, on several threads.
     fresh: Vec<Waiting>,
     /// Groups by the number of their first chunk.
@@ -72,8 +88,11 @@ pub struct Grouper {
 
 impl Grouper {
     /// `window`: bytes that may wait. Without room for more than a pack the order stays as it is.
-    pub fn new(pack: usize, window: usize, threads: usize) -> Grouper {
-        Grouper { pack, window: window.max(pack), threads: threads.max(1), fresh: Vec::new(), groups: BTreeMap::new(), owner: HashMap::new(), bytes: 0, joined: 0 }
+    /// `split`: dense chunks get their own packs; up to about two packs may then wait even if
+    /// `window` is smaller.
+    pub fn new(pack: usize, window: usize, threads: usize, split: bool) -> Grouper {
+        let open = [Pack::default(), Pack { dense: true, ..Pack::default() }];
+        Grouper { pack, window: window.max(pack), threads: threads.max(1), split, open, fresh: Vec::new(), groups: BTreeMap::new(), owner: HashMap::new(), bytes: 0, joined: 0 }
     }
 
     /// Bytes waiting.
@@ -87,17 +106,18 @@ impl Grouper {
     }
 
     /// The next pack once the window is full (`end`: also when it is not).
-    pub fn next_pack(&mut self, end: bool) -> Option<Vec<Waiting>> {
-        if self.bytes == 0 || (!end && self.bytes < self.window) {
+    pub fn next_pack(&mut self, end: bool) -> Option<Pack> {
+        let held = self.open[0].bytes + self.open[1].bytes;
+        // Not for every single chunk when the window is hardly larger than the open packs.
+        if self.bytes == 0 || (!end && self.bytes - held < (self.window.saturating_sub(held)).max(self.pack / 4)) {
             return None;
         }
         self.sort_in();
-        let mut out = Vec::new();
-        let mut n = 0;
-        while n < self.pack {
-            let Some(mut g) = self.groups.first_entry() else { break };
+        while let Some(mut g) = self.groups.first_entry() {
             let id = *g.key();
-            while n < self.pack {
+            let dense = g.get().iter().all(|m| m.dense);
+            let out = &mut self.open[dense as usize];
+            while out.bytes < self.pack {
                 let Some(m) = g.get_mut().pop_front() else { break };
                 // Only what still waits can be joined; this also keeps the table small.
                 for (j, &f) in m.sketch.iter().enumerate() {
@@ -105,8 +125,8 @@ impl Grouper {
                         self.owner.remove(&(j as u8, f));
                     }
                 }
-                n += m.w.data.len();
-                out.push(m.w);
+                out.bytes += m.w.data.len();
+                out.chunks.push(m.w);
             }
             if g.get().is_empty() {
                 g.remove();
@@ -118,29 +138,44 @@ impl Grouper {
                     }
                 }
             }
+            if self.open[dense as usize].bytes >= self.pack {
+                return Some(self.take(dense));
+            }
         }
-        self.bytes -= n;
-        Some(out)
+        // What is left at the end: one pack of each kind, not full.
+        let dense = self.open[0].chunks.is_empty();
+        (end && !self.open[dense as usize].chunks.is_empty()).then(|| self.take(dense))
+    }
+
+    fn take(&mut self, dense: bool) -> Pack {
+        let p = std::mem::replace(&mut self.open[dense as usize], Pack { dense, ..Pack::default() });
+        self.bytes -= p.bytes;
+        p
     }
 
     fn sort_in(&mut self) {
         let fresh = std::mem::take(&mut self.fresh);
         // More would never find a partner: everything leaves with the next pack.
         let useful = self.window > self.pack;
-        let mut sketches = vec![[u64::MAX; FEATURES]; fresh.len()];
-        if useful && !fresh.is_empty() {
+        let split = self.split;
+        let mut found = vec![([u64::MAX; FEATURES], false); fresh.len()];
+        if (useful || split) && !fresh.is_empty() {
             let part = fresh.len().div_ceil(self.threads);
             std::thread::scope(|s| {
-                for (f, o) in fresh.chunks(part).zip(sketches.chunks_mut(part)) {
+                for (f, o) in fresh.chunks(part).zip(found.chunks_mut(part)) {
                     s.spawn(move || {
-                        for (w, k) in f.iter().zip(o) {
-                            *k = sketch(&w.data);
+                        let mut probe = if split { Probe::new().ok() } else { None };
+                        for (w, (k, dense)) in f.iter().zip(o) {
+                            if useful {
+                                *k = sketch(&w.data);
+                            }
+                            *dense = probe.as_mut().is_some_and(|p| p.dense(&w.data));
                         }
                     });
                 }
             });
         }
-        for (w, sketch) in fresh.into_iter().zip(sketches) {
+        for (w, (sketch, dense)) in fresh.into_iter().zip(found) {
             let known = |(j, f): (usize, &u64)| if *f == u64::MAX { None } else { self.owner.get(&(j as u8, *f)).copied() };
             let owners: Vec<u64> = sketch.iter().enumerate().filter_map(known).collect();
             // Most votes; the older group when equal.
@@ -152,7 +187,7 @@ impl Grouper {
                     self.owner.insert((j as u8, f), g);
                 }
             }
-            self.groups.entry(g).or_default().push_back(Member { w, sketch });
+            self.groups.entry(g).or_default().push_back(Member { w, sketch, dense });
         }
     }
 }
@@ -187,17 +222,17 @@ mod tests {
     }
 
     fn run(pack: usize, window: usize, n: u64) -> (Vec<Vec<Waiting>>, Grouper) {
-        let mut g = Grouper::new(pack, window, 3);
+        let mut g = Grouper::new(pack, window, 3, false);
         let mut out = Vec::new();
         for w in chunks(n) {
             g.push(w);
             while let Some(p) = g.next_pack(false) {
-                out.push(p);
+                out.push(p.chunks);
             }
             assert!(g.waiting() < window.max(pack));
         }
         while let Some(p) = g.next_pack(true) {
-            out.push(p);
+            out.push(p.chunks);
         }
         (out, g)
     }
@@ -227,7 +262,7 @@ mod tests {
 
     #[test]
     fn a_group_larger_than_a_pack_is_split() {
-        let mut g = Grouper::new(200_000, 2_000_000, 2);
+        let mut g = Grouper::new(200_000, 2_000_000, 2, false);
         for id in 0..10 {
             let mut data = noise(5, 90_000);
             data[id as usize * 100] ^= 1;
@@ -235,7 +270,7 @@ mod tests {
         }
         let mut n = Vec::new();
         while let Some(p) = g.next_pack(true) {
-            n.push(p.len());
+            n.push(p.chunks.len());
         }
         assert_eq!(n, [3, 3, 3, 1]);
         assert!(g.owner.is_empty());
@@ -248,5 +283,43 @@ mod tests {
         g.push(Waiting { id: 16, hash: [0; 32], data: noise(6, 90_000) });
         g.sort_in();
         assert_eq!(g.groups.values().map(|v| v.len()).collect::<Vec<_>>(), [3, 1]);
+    }
+
+    /// Text-like chunks between chunks of noise; also with a window of one pack.
+    #[test]
+    fn dense_chunks_get_packs_of_their_own() {
+        for window in [0, 4 << 20] {
+            let mut g = Grouper::new(1 << 20, window, 3, true);
+            let mut out = Vec::new();
+            let mut most = 0;
+            for id in 0..300u64 {
+                let mut data = noise(id + 1, 60_000);
+                if id % 3 == 0 {
+                    data.iter_mut().for_each(|b| *b &= 15);
+                }
+                // Two versions of one dense chunk.
+                if id == 100 || id == 101 {
+                    data = noise(5, 60_000);
+                    data[id as usize] ^= 1;
+                }
+                g.push(Waiting { id, hash: [0; 32], data });
+                while let Some(p) = g.next_pack(false) {
+                    out.push(p);
+                }
+                most = most.max(g.waiting());
+            }
+            assert!(most < window.max(9 << 18) + 60_000, "{most}");
+            while let Some(p) = g.next_pack(true) {
+                out.push(p);
+            }
+            assert!(out.iter().all(|p| p.chunks.iter().all(|w| (w.id % 3 != 0) == p.dense)));
+            assert!(out.iter().all(|p| p.bytes == p.chunks.iter().map(|w| w.data.len()).sum::<usize>()));
+            // Only the last one of each kind is not full.
+            assert!(out.iter().filter(|p| p.bytes < 1 << 20).count() <= 2);
+            let mut ids: Vec<u64> = out.iter().flat_map(|p| &p.chunks).map(|w| w.id).collect();
+            ids.sort_unstable();
+            assert_eq!(ids, (0..300).collect::<Vec<_>>());
+            assert!(g.owner.is_empty() && g.groups.is_empty() && g.waiting() == 0);
+        }
     }
 }

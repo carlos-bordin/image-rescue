@@ -227,6 +227,10 @@ impl<S: BlockSource> BlockSource for CancelSource<S> {
         }
         self.inner.reopen()
     }
+    fn readers(&self) -> Vec<Box<dyn BlockSource>> {
+        let mine = |inner| Box::new(CancelSource { inner, cancel: self.cancel.clone() }) as Box<dyn BlockSource>;
+        self.inner.readers().into_iter().map(mine).collect()
+    }
 }
 
 /// How disk `info` is read when it has bad sectors. `same_disk`: the copy is written to that

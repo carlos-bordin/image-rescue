@@ -100,6 +100,7 @@ impl Plan {
 
 // ---------------------------------------------------------------- composite source
 
+#[derive(Clone)]
 struct Range {
     start: u64,
     len: u64,
@@ -113,10 +114,18 @@ enum Backend {
     /// A VSS snapshot device.
     Snapshot(RawDisk),
     /// Synthesized bytes: zeros except the given patches (offset, bytes), backend-local.
-    Mem(Vec<(u64, Vec<u8>)>),
+    Mem(std::sync::Arc<Vec<(u64, Vec<u8>)>>),
 }
 
 impl Backend {
+    fn twin(&self) -> io::Result<Backend> {
+        Ok(match self {
+            Backend::Disk(d) => Backend::Disk(d.twin()?),
+            Backend::Snapshot(d) => Backend::Snapshot(d.twin()?),
+            Backend::Mem(p) => Backend::Mem(p.clone()),
+        })
+    }
+
     /// After a read error: why nothing can be read any more, or None when only that place failed.
     /// Checked at the start, middle and end, since any one of them can be damaged itself.
     fn gone(&mut self) -> Option<&'static str> {
@@ -176,12 +185,19 @@ pub struct CompositeSource {
     size: u64,
     ranges: Vec<Range>,
     backends: Vec<Backend>,
+    /// Reads under way at once.
+    reads: usize,
 }
 
 impl CompositeSource {
     /// A placeholder with no backends (used after the real source has been moved out).
     pub fn empty() -> CompositeSource {
-        CompositeSource { size: 0, ranges: Vec::new(), backends: Vec::new() }
+        CompositeSource { size: 0, ranges: Vec::new(), backends: Vec::new(), reads: 1 }
+    }
+
+    /// Reads under way at once (`cimg read-speed` compares them); normally `disk::reads_at_once`.
+    pub fn set_reads(&mut self, n: usize) {
+        self.reads = n;
     }
 }
 
@@ -231,6 +247,19 @@ impl BlockSource for CompositeSource {
         Ok(())
     }
 
+    fn readers(&self) -> Vec<Box<dyn BlockSource>> {
+        // Each one has buffers of its own: not when memory is short (Windows PE has no page file).
+        if self.reads < 2 || imgcore::mem::available().is_some_and(|f| f < 1 << 30) {
+            return Vec::new();
+        }
+        let one = |_| -> io::Result<Box<dyn BlockSource>> {
+            let backends = self.backends.iter().map(Backend::twin).collect::<io::Result<_>>()?;
+            Ok(Box::new(CompositeSource { size: self.size, ranges: self.ranges.clone(), backends, reads: 1 }))
+        };
+        // When one cannot be opened, this one reads alone.
+        (0..self.reads).map(one).collect::<io::Result<_>>().unwrap_or_default()
+    }
+
     /// The disk was connected again. A deleted snapshot never comes back: files read from a new
     /// one would not fit those already copied.
     fn reopen(&mut self) -> io::Result<()> {
@@ -274,7 +303,7 @@ fn bitlocker_tail(vol: &mut RawDisk, vol_bytes: u64, part_len: u64, sector: u32)
     if bps == sector as u64 && backup_at >= vol_bytes && backup_at + bps <= part_len {
         patches.push((backup_at - vol_bytes, boot));
     }
-    Ok(Backend::Mem(patches))
+    Ok(Backend::Mem(patches.into()))
 }
 
 // ---------------------------------------------------------------- extent list helpers
@@ -387,7 +416,7 @@ fn frozen_ranges(start: u64, len: u64, frozen: Vec<(u64, Vec<u8>)>, ranges: &mut
             ranges.push(Range { start: start + at, len: off - at, backend: 0, base: 0 });
         }
         let n = bytes.len() as u64;
-        backends.push(Backend::Mem(vec![(0, bytes)]));
+        backends.push(Backend::Mem(vec![(0, bytes)].into()));
         ranges.push(Range { start: start + off, len: n, backend: backends.len() - 1, base: start + off });
         at = off + n;
     }
@@ -782,7 +811,7 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions, ui: &dyn JobUi) -> io::Res
 
     Ok(Plan {
         extents,
-        source: CompositeSource { size: disk.size, ranges, backends },
+        source: CompositeSource { size: disk.size, ranges, backends, reads: crate::disk::reads_at_once(disk) },
         notes,
         warnings,
         windows,
@@ -979,11 +1008,30 @@ mod tests {
     }
 
     #[test]
+    fn several_readers_give_the_same_bytes() {
+        let bytes: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let ranges = vec![Range { start: 0, len: 100_000, backend: 0, base: 0 }, Range { start: 100_000, len: 200_000, backend: 1, base: 100_000 }];
+        let backends = vec![Backend::Mem(vec![(0, bytes[..100_000].to_vec())].into()), Backend::Mem(vec![(0, bytes[100_000..].to_vec())].into())];
+        let mut s = CompositeSource { size: 300_000, ranges, backends, reads: 1 };
+        assert!(s.readers().is_empty());
+        s.set_reads(4);
+        assert_eq!(s.readers().len(), 4);
+        let mut got = Vec::new();
+        imgcore::damaged::read_ranges(&mut s, &[(0, 300_000)], 4096, None, &mut |at, b| {
+            assert_eq!(at, got.len() as u64);
+            got.extend_from_slice(b);
+            Ok(())
+        })
+        .unwrap();
+        assert!(got == bytes);
+    }
+
+    #[test]
     fn frozen_tables_replace_the_disk_there() {
-        let (mut ranges, mut backends) = (Vec::new(), vec![Backend::Mem(vec![(0, vec![1u8; 1000])])]);
+        let (mut ranges, mut backends) = (Vec::new(), vec![Backend::Mem(vec![(0, vec![1u8; 1000])].into())]);
         frozen_ranges(100, 500, vec![(50, vec![2u8; 20]), (200, vec![3u8; 10])], &mut ranges, &mut backends);
         ranges.insert(0, Range { start: 0, len: 100, backend: 0, base: 0 });
-        let mut s = CompositeSource { size: 600, ranges, backends };
+        let mut s = CompositeSource { size: 600, ranges, backends, reads: 1 };
         let mut b = vec![0u8; 600];
         s.read_at(0, &mut b).unwrap();
         for (i, v) in b.iter().enumerate() {

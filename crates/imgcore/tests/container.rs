@@ -521,3 +521,31 @@ fn similar_data_far_apart_is_stored_together() {
     }
     assert!(size[1] + 700 * 1024 < size[0] && size[2] + 1500 * 1024 < size[0], "{size:?}");
 }
+
+/// Data that hardly compresses goes into packs of its own, at level 1; the image is as good.
+#[test]
+fn dense_data_is_kept_apart() {
+    let mut r = Rng(5);
+    let mut d = Vec::new();
+    for i in 0..24u8 {
+        d.extend(r.bytes(300 * 1024));
+        d.extend(r.bytes(300 * 1024).iter().map(|b| b % 7 + i));
+    }
+    let e = vec![ext(0, d.len(), ExtentKind::Data)];
+    let dir = tempfile::tempdir().unwrap();
+    let mut size = Vec::new();
+    for (split_dense, group_bytes) in [(false, 256 * MIB), (true, 256 * MIB), (true, 0)] {
+        let p = dir.path().join(format!("d{split_dense}{group_bytes}.cimg"));
+        let compression = Compression { level: 13, ..Compression::fast() };
+        let o = CreateOptions { compression, split_dense, group_bytes, pack_bytes: 1 * MIB, ..small_opts() };
+        size.push(make(&d, e.clone(), &p, &o).file_bytes);
+        let img = Image::open(&p).unwrap();
+        img.verify(VerifyLevel::Full, false, &mut |_, _| {}).unwrap();
+        assert!(restore_into(&p, d.len(), 0xCC, false) == d);
+        let mut rd = ImageReader::new(&img, 4 * MIB).unwrap();
+        let mut b = vec![0u8; 700_000];
+        rd.read(5 * MIB as u64 + 77, &mut b).unwrap();
+        assert!(b == d[5 * MIB + 77..5 * MIB + 77 + 700_000]);
+    }
+    assert!(size[1] <= size[0] + size[0] / 100 && size[2] <= size[0] + size[0] / 100, "{size:?}");
+}

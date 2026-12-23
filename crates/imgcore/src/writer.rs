@@ -3,7 +3,7 @@
 use crate::codec::{self, Compression};
 use crate::error::{Error, Result};
 use crate::format::*;
-use crate::group::{Grouper, Waiting};
+use crate::group::{Grouper, Pack, Waiting};
 use crate::random::{ImageReader, Maps};
 use crate::reader::Image;
 use crate::damaged::Damage;
@@ -23,6 +23,9 @@ pub struct CreateOptions {
     /// Unique data held back so that similar chunks can share a pack (`group`); less when memory
     /// is short, 0 = packs in the order of the disk.
     pub group_bytes: usize,
+    /// Chunks that hardly compress get packs of their own, compressed at level 1 (only where
+    /// `compression` is slow, from level 13).
+    pub split_dense: bool,
     pub cdc_min: u32,
     pub cdc_avg: u32,
     pub cdc_max: u32,
@@ -49,6 +52,7 @@ impl Default for CreateOptions {
             compression: Compression::max(),
             pack_bytes: Compression::max().pack_bytes(),
             group_bytes: 256 << 20,
+            split_dense: true,
             cdc_min: 32 << 10,
             cdc_avg: 128 << 10,
             cdc_max: 512 << 10,
@@ -81,6 +85,8 @@ struct Job {
     /// Stream bytes processed up to the end of this pack (for progress).
     processed_end: u64,
     first_chunk_id: u64,
+    /// Hardly compresses: level 1.
+    dense: bool,
     data: Vec<u8>,
     table: Vec<([u8; 32], u32)>,
 }
@@ -108,8 +114,14 @@ fn new_uuid() -> [u8; 16] {
     h.finalize().as_bytes()[..16].try_into().unwrap()
 }
 
+/// Level for data that hardly compresses.
+const DENSE_LEVEL: i32 = 1;
+/// From this level on such data is kept apart. At levels 3 and 9 it saved no time (2026-12-22).
+const SPLIT_FROM: i32 = 13;
+
 fn compress_job(job: Job, c: &Compression) -> Result<Done> {
-    let (codec, comp) = codec::compress(&job.data, c)?;
+    let level = if job.dense { DENSE_LEVEL } else { c.level };
+    let (codec, comp) = codec::compress(&job.data, &Compression { level, ..c.clone() })?;
     let head = PackHead {
         pack_id: job.pack_id,
         codec,
@@ -137,22 +149,28 @@ fn compress_job(job: Job, c: &Compression) -> Result<Done> {
 
 type Writer = RecordWriter<BufWriter<RetryFile>>;
 
-/// Compression threads, and bytes that wait to be grouped. When memory is short (Windows PE has no
+/// Compression threads, bytes that wait to be grouped, and whether dense data is kept apart. When memory is short (Windows PE has no
 /// page file) there are fewer threads; grouping never costs one, since it saves about 1 % only.
-fn plan_memory(opts: &CreateOptions, cpus: usize, free: Option<u64>) -> (usize, usize) {
+fn plan_memory(opts: &CreateOptions, cpus: usize, free: Option<u64>) -> (usize, usize, bool) {
     let each = opts.compression.worker_bytes(opts.pack_bytes);
     let fit = |f: Option<u64>| crate::mem::cap_workers(cpus, each, f);
     let threads = if opts.threads == 0 { fit(free) } else { opts.threads };
+    // What is left of the free memory when `n` bytes are used otherwise: still enough?
+    let spare = |n: u64| {
+        let left = free.map_or(u64::MAX, |f| f.saturating_sub(n));
+        left / 2 >= each && fit(Some(left)) >= threads.min(cpus)
+    };
+    let split = opts.split_dense && opts.compression.level >= SPLIT_FROM;
     let mut window = opts.group_bytes;
     while window >= 2 * opts.pack_bytes {
         // Twice: the pack being put together and the allocator's waste.
-        let left = free.map_or(u64::MAX, |f| f.saturating_sub(2 * window as u64));
-        if left / 2 >= each && fit(Some(left)) >= threads.min(cpus) {
-            return (threads, window);
+        if spare(2 * window as u64) {
+            return (threads, window, split);
         }
         window /= 2;
     }
-    (threads, opts.pack_bytes)
+    // Two packs are open then instead of one, and a part of the next.
+    (threads, opts.pack_bytes, split && spare(3 * opts.pack_bytes as u64))
 }
 
 /// Creates `out_path` from `source` using the extent list. Returns a summary.
@@ -178,7 +196,7 @@ pub fn create_image(
         .map(|e| e.len)
         .sum();
 
-    let (threads, window) = plan_memory(opts, thread::available_parallelism().map(|n| n.get()).unwrap_or(2), crate::mem::available());
+    let (threads, window, split) = plan_memory(opts, thread::available_parallelism().map(|n| n.get()).unwrap_or(2), crate::mem::available());
 
     // Survives short network drops / a replugged USB drive (waits, reopens, continues).
     let file = RetryFile::create(out_path)?;
@@ -302,18 +320,18 @@ pub fn create_image(
     let mut final_id: Vec<u64> = Vec::new();
     // References per segment (disk offset): one on a healthy disk, else in the order read.
     let mut segments: Vec<(u64, Vec<u64>)> = Vec::new();
-    let mut waiting = Grouper::new(opts.pack_bytes, window, threads.min(4));
-    let mut make_job = |chunks: Vec<Waiting>, pack_id: u32, processed_end: u64, final_id: &mut Vec<u64>| {
+    let mut waiting = Grouper::new(opts.pack_bytes, window, threads.min(4), split);
+    let mut make_job = |pack: Pack, pack_id: u32, processed_end: u64, final_id: &mut Vec<u64>| {
         let first_chunk_id = chunk_lens.len() as u64;
-        let mut data = Vec::with_capacity(chunks.iter().map(|c| c.data.len()).sum());
-        let mut table = Vec::with_capacity(chunks.len());
-        for c in chunks {
+        let mut data = Vec::with_capacity(pack.bytes);
+        let mut table = Vec::with_capacity(pack.chunks.len());
+        for c in pack.chunks {
             final_id[c.id as usize] = chunk_lens.len() as u64;
             chunk_lens.push(c.data.len() as u32);
             table.push((c.hash, c.data.len() as u32));
             data.extend_from_slice(&c.data);
         }
-        Job { pack_id, processed_end, first_chunk_id, data, table }
+        Job { pack_id, processed_end, first_chunk_id, dense: pack.dense, data, table }
     };
     let mut next_pack_id = 0u32;
     let mut processed = 0u64;
@@ -362,8 +380,8 @@ pub fn create_image(
                 }
             };
             refs.push(id);
-            while let Some(chunks) = waiting.next_pack(false) {
-                let job = make_job(chunks, next_pack_id, processed - waiting.waiting() as u64, &mut final_id);
+            while let Some(pack) = waiting.next_pack(false) {
+                let job = make_job(pack, next_pack_id, processed - waiting.waiting() as u64, &mut final_id);
                 next_pack_id += 1;
                 if job_tx.send(job).is_err() {
                     break 'outer; // a worker or the writer failed; the error is collected below
@@ -378,8 +396,8 @@ pub fn create_image(
             produce_err = Some(Error::Invalid("cancelled".into()));
             break;
         }
-        let Some(chunks) = waiting.next_pack(true) else { break };
-        let job = make_job(chunks, next_pack_id, processed - waiting.waiting() as u64, &mut final_id);
+        let Some(pack) = waiting.next_pack(true) else { break };
+        let job = make_job(pack, next_pack_id, processed - waiting.waiting() as u64, &mut final_id);
         next_pack_id += 1;
         if job_tx.send(job).is_err() {
             break;
@@ -512,16 +530,21 @@ mod tests {
         const M: u64 = 1 << 20;
         let o = CreateOptions { compression: Compression::balanced(), pack_bytes: 64 << 20, ..Default::default() };
         let each = o.compression.worker_bytes(o.pack_bytes);
-        assert_eq!(plan_memory(&o, 8, None), (8, 256 << 20));
-        assert_eq!(plan_memory(&o, 8, Some(16 * each + 512 * M)), (8, 256 << 20));
-        assert_eq!(plan_memory(&o, 8, Some(16 * each + 256 * M)), (8, 128 << 20));
-        assert_eq!(plan_memory(&o, 8, Some(16 * each)), (8, 64 << 20));
-        assert_eq!(plan_memory(&o, 8, Some(6 * each)), (3, 64 << 20));
-        assert_eq!(plan_memory(&CreateOptions { group_bytes: 0, ..o }, 8, None), (8, 64 << 20));
+        assert_eq!(plan_memory(&o, 8, None), (8, 256 << 20, false));
+        assert_eq!(plan_memory(&o, 8, Some(16 * each + 512 * M)), (8, 256 << 20, false));
+        assert_eq!(plan_memory(&o, 8, Some(16 * each + 256 * M)), (8, 128 << 20, false));
+        assert_eq!(plan_memory(&o, 8, Some(16 * each)), (8, 64 << 20, false));
+        assert_eq!(plan_memory(&o, 8, Some(6 * each)), (3, 64 << 20, false));
+        assert_eq!(plan_memory(&CreateOptions { group_bytes: 0, ..o }, 8, None), (8, 64 << 20, false));
         // One thread, asked for or all that fits: still not more than there is.
-        assert_eq!(plan_memory(&CreateOptions::default(), 8, Some(200 * M)), (1, 32 << 20));
-        assert_eq!(plan_memory(&CreateOptions { threads: 1, ..Default::default() }, 8, Some(200 * M)), (1, 32 << 20));
+        assert_eq!(plan_memory(&CreateOptions::default(), 8, Some(200 * M)), (1, 32 << 20, true));
+        assert_eq!(plan_memory(&CreateOptions { threads: 1, ..Default::default() }, 8, Some(200 * M)), (1, 32 << 20, true));
         // The default groups on a rescue stick with 2 GiB free as well.
-        assert_eq!(plan_memory(&CreateOptions::default(), 8, Some(2048 * M)), (8, 256 << 20));
+        assert_eq!(plan_memory(&CreateOptions::default(), 8, Some(2048 * M)), (8, 256 << 20, true));
+        // Dense data is not kept apart when that would take the memory of a thread.
+        let u = CreateOptions { compression: Compression::ultra(), pack_bytes: 64 << 20, ..Default::default() };
+        let each = u.compression.worker_bytes(u.pack_bytes);
+        assert_eq!(plan_memory(&u, 8, Some(16 * each)), (8, 64 << 20, false));
+        assert_eq!(plan_memory(&CreateOptions { group_bytes: 0, ..u }, 8, Some(16 * each + 192 * M)), (8, 64 << 20, true));
     }
 }

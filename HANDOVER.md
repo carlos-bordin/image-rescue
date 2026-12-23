@@ -74,6 +74,7 @@ NOT done / NOT verified (in rough priority order):
    VSS retries, writer-less snapshots and snapshots of FAT/exFAT/ReFS (S2, S4, S5) landed 2026-12-22, see DESIGN 10b. `vss::TEST_FAIL` forces a writer failure in tests. FAT and exFAT snapshots cannot be tested on virtual disks.
    Failing disks (D3-D9) landed 2026-12-22, DESIGN 10b; `imgcore/tests/damaged.rs` checks against known truth, `analyze::TEST_BAD` makes disk ranges unreadable in tests, `IR_DEMO=damaged` shows the window. Not tested on a really failing disk. Unreadable partition tables and boot sectors are repaired in the copy from their spares (`imgcore::spare`, `tests/spare.rs`; `disk::open_tables` and `query_source` for planning). Known gap: the startup code in sector 0 is not rebuilt.
    Similar chunks share a pack (P4) landed 2026-12-22, DESIGN 10b: `imgcore::group`, `cimg create --group-mib 0` turns it off.
+   Faster backups (P1, P2) landed 2026-12-22, DESIGN 10b with numbers: dense chunks in their own level 1 packs (`CreateOptions::split_dense`, levels from 13), several reads at once (`BlockSource::readers`, 8 on NVMe and virtual disks). Tested: a virtual disk backed up, restored and cloned, all 361 files identical; `dist\ImageRescue-2628caa\cimg.exe` verifies and restores the new image. Open: run `cimg read-speed <disk#>` on SATA, USB and hard disks on the other machine, then decide `disk::reads_at_once` for them. No kit built yet.
    Not done yet: ext2/3/4 and FAT12 (U1, U3), format v2 with parity, resume and encryption (`format-v2-research.md`).
 
 ## 3. Build and test

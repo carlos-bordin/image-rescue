@@ -23,6 +23,7 @@ USAGE:
                                         this PC's storage/network drivers missing in WinPE are added unless --no-pc-drivers)
   cimg backup <disk#> <out.cimg|out.mrimg> [--no-vss] [--preset fast|balanced|max|ultra] [--mr-compression none|medium|high]
                      [--no-verify] [--damaged-minutes N]   (N: how long bad areas of a failing disk are tried once the rest is saved; normally 120)
+  cimg read-speed <disk#> [--no-vss]   (read-only: how fast the disk is read with 1, 2 and 8 reads at once)
   cimg clone <src#> <dst#> [--yes] [--grow PART#] [--no-vss] [--allow-physical] [--zero-unallocated] [--no-readback]   (disk to disk, no image file; dry run without --yes)
                      [--shrink <PART#|auto> [--work <folder>]]   (target smaller than the source: GPT only; also for restore-disk of .mrimg)
   cimg export-vhdx <image.cimg> <out.vhdx> [--browse]   (restore into a new VHDX; --browse attaches it read-only)
@@ -485,6 +486,12 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(())
         }
+        "read-speed" => {
+            if pos.len() != 1 {
+                return Err(USAGE.into());
+            }
+            read_speed(pos[0].parse().map_err(|_| "disk number expected")?, !flag(rest, "--no-vss"))
+        }
         "vhd-create" => {
             // cimg vhd-create <path.vhdx> <bytes> [--sector 512|4096]
             if pos.len() != 2 {
@@ -900,6 +907,39 @@ fn delta_opt(rest: &[String], default: bool) -> bool {
     } else {
         flag(rest, "--delta") || default
     }
+}
+
+/// Reads the same parts of a disk's used space with 1, 2 and 8 reads at once, three times each.
+fn read_speed(n: u32, snapshot: bool) -> Result<(), Box<dyn std::error::Error>> {
+    const PART: u64 = 32 << 20;
+    let disk = wincore::disk::query_disk(n)?;
+    let mut plan = wincore::analyze::plan_disk(&disk, &wincore::analyze::PlanOptions { snapshot, ..Default::default() }, &CliUi::new())?;
+    let data: Vec<(u64, u64)> = plan.extents.iter().filter(|e| e.kind == ExtentKind::Data).map(|e| (e.offset, e.len)).collect();
+    // 32 parts, evenly spread over the used space.
+    let step = (data.iter().map(|r| r.1).sum::<u64>() / 32).max(PART);
+    let (mut ranges, mut done) = (Vec::new(), 0u64);
+    for &(o, l) in &data {
+        for k in done / step..=(done + l - 1) / step {
+            let (a, b) = ((k * step).max(done), (k * step + PART).min(done + l));
+            if a < b {
+                ranges.push((o + a - done, b - a));
+            }
+        }
+        done += l;
+    }
+    let total: u64 = ranges.iter().map(|r| r.1).sum();
+    println!("disk {n} {} ({}): {} in {} pieces; a .cimg backup or a clone uses {} read(s) at once", disk.model, disk.bus_name(), fmt_bytes(total), ranges.len(), wincore::disk::reads_at_once(&disk));
+    for _ in 0..3 {
+        for reads in [1, 2, 8] {
+            plan.source.set_reads(reads);
+            let t = Instant::now();
+            imgcore::damaged::read_ranges(&mut plan.source, &ranges, 1 << 20, None, &mut |_, _| Ok(()))?;
+            print!("  {reads}: {:>5.0} MiB/s", total as f64 / (1 << 20) as f64 / t.elapsed().as_secs_f64().max(1e-6));
+        }
+        println!();
+    }
+    plan.finish(true);
+    Ok(())
 }
 
 /// How long damaged places of a failing disk are tried once the rest is saved.

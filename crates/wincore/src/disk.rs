@@ -284,6 +284,20 @@ pub fn physical_sector(d: &DiskInfo) -> u32 {
     ask().ok().filter(|n| n.is_power_of_two() && (d.sector_size..=4096).contains(n)).unwrap_or(d.sector_size)
 }
 
+/// Reads kept under way at once while the disk is copied. Only where it was measured to be faster:
+/// NVMe disks (and virtual disks) that say they have no seek time. Others get one read at a time.
+pub fn reads_at_once(d: &DiskInfo) -> usize {
+    let no_seek = || -> io::Result<bool> {
+        let h = open(&disk_path(d.number), GENERIC_READ, 0)?;
+        let mut q = [0u8; 12];
+        q[0] = 7; // StorageDeviceSeekPenaltyProperty
+        let mut b = [0u8; 12];
+        let n = ioctl(&h, IOCTL_STORAGE_QUERY_PROPERTY, &q, &mut b)?;
+        Ok(n >= 9 && b[8] == 0)
+    };
+    if matches!(d.bus_type, 14 | 15 | 17) && no_seek().unwrap_or(false) { 8 } else { 1 }
+}
+
 pub fn list_disks() -> Vec<DiskInfo> {
     (0..64).filter_map(|n| query_disk(n).ok()).collect()
 }
@@ -339,6 +353,31 @@ impl RawDisk {
     }
 }
 
+impl RawDisk {
+    /// A second handle on the same disk or volume, to read at the same time. Its buffer is small.
+    pub fn twin(&self) -> io::Result<RawDisk> {
+        let other = || io::Error::other("it is another disk now");
+        let mut d = match &self.origin {
+            Origin::Disk(old) => {
+                let d = RawDisk::open_disk(old.number)?;
+                if !matches!(&d.origin, Origin::Disk(new) if same_disk(old, new)) {
+                    return Err(other());
+                }
+                d
+            }
+            Origin::Path(path, first) => {
+                let d = RawDisk::open_path(path, self.size, self.sector as u32)?;
+                if !matches!(&d.origin, Origin::Path(_, now) if now == first) {
+                    return Err(other());
+                }
+                d
+            }
+        };
+        d.bounce = AlignedBuf::new(1 << 20);
+        Ok(d)
+    }
+}
+
 impl BlockSource for RawDisk {
     fn size(&self) -> u64 {
         self.size
@@ -354,7 +393,7 @@ impl BlockSource for RawDisk {
         let mut out = 0usize;
         while at < end {
             let a_start = at / s * s;
-            let want = ((end - a_start).min(BOUNCE as u64) + s - 1) / s * s;
+            let want = ((end - a_start).min(self.bounce.as_slice().len() as u64) + s - 1) / s * s;
             let want = want.min(self.size - a_start); // disk size is a sector multiple
             let slice = &mut self.bounce.as_mut_slice()[..want as usize];
             let got = read_at(&self.h, a_start, slice)?;
@@ -382,6 +421,7 @@ impl BlockSource for RawDisk {
                 });
                 let new = new.ok_or_else(not_yet)?;
                 self.h = open(&disk_path(new.number), GENERIC_READ, FLAG_NO_BUFFERING)?;
+                self.origin = Origin::Disk(new);
             }
             Origin::Path(path, first) => {
                 let (path, first) = (path.clone(), first.clone());

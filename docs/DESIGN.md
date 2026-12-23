@@ -188,6 +188,14 @@ Safety batch (2026-12-21, from `docs/future-improvements/`; disk and VSS tests o
 - Restore and clone write the partition table last, so an interrupted target shows as empty.
 - Images with a damaged header, footer or index can still be restored.
 - FAT16, FAT32 and exFAT: only used clusters are stored (`.cimg` and clone; not `.mrimg`). Any doubt about the tables means the partition is stored whole; a warning if it changed while being read.
+- Data that hardly compresses gets packs of its own (2026-12-22, `group`, `codec::Probe`; no format change, older versions read it). A chunk that a level 1 try makes less than 2 % smaller is "dense"; groups with only dense chunks go into separate packs, compressed at level 1. Only from level 13 on (presets max and ultra).
+  - Measured at preset max on samples of a real Windows disk (384-800 MiB, in memory, old and new alternating): 21-34 % less time and 22-26 % less CPU time, images 0-0.17 % larger, same peak memory. At a limit of 3 % images grew by 0.15-0.3 % for little more speed. At levels 3 and 9 there was no clear gain, so it is off there. How much it saves depends on how many photos, videos and archives the disk holds.
+  - A restore to a hard disk seeks more often: 203 instead of 123 jumps in a sample of 416 MiB.
+- Several reads at once (2026-12-22, `BlockSource::readers`, `damaged::read_ranges`; backup to `.cimg` and clone, not `.mrimg`): 8 on NVMe and virtual disks that report no seek time, results used in disk order. All others read one at a time (`disk::reads_at_once`), because nothing was measured on them.
+  - With less than 1 GiB of memory free it is one at a time as well.
+  - An error ends the reads at once; the first bad sector starts the rescue order with one read at a time. After a disk that dropped out is back, several reads go on. Any other error: that block is read again alone, and the rest one by one.
+  - Measured on this NVMe disk: 1.3-1.5 times faster where files lie in large pieces, 1.6-1.9 times in fragmented areas (pieces up to 256 KiB); the same through a snapshot; about 45 MiB more memory. **A whole backup got hardly faster** (Fast preset, 2.3 GiB: 11.6 s instead of 12.3 s, within the noise): compression is the limit there, not reading.
+  - Not known: SATA, USB, hard disks. `cimg read-speed <disk#>` compares 1, 2 and 8 reads on any disk (only reads).
 - Speed: parallel verify, read-ahead, parallel `.mrimg` reading; worker count follows free RAM. The Fast preset is level 3 with long matching.
 - Clones write `ImageRescue-clone.log`.
 

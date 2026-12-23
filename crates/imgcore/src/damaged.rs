@@ -1,11 +1,13 @@
 //! Reading a disk with bad sectors: everything healthy first, damaged places last (the order of
 //! GNU ddrescue), so most data is safe before the disk is put under stress. A healthy disk is
-//! read in order, as if this did not exist.
+//! read in order, as if this did not exist; with several reads under way where the source offers
+//! that (`BlockSource::readers`).
 
 use crate::source::{is_bad_sector, BlockSource};
 use crate::spare::{self, Known, Patch};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::Relaxed};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -179,7 +181,7 @@ impl Damage {
                     if end.is_some() || bad.iter().any(|r| r.0 < e && r.1 > o) {
                         return Err(io::ErrorKind::Other.into());
                     }
-                    match self.read(src, o, buf, true) {
+                    match self.read(src, o, buf, true, None) {
                         Ok(Got::Data(_)) => return Ok(()),
                         Ok(Got::Bad) => {}
                         // The disk is away and stays away.
@@ -235,14 +237,24 @@ impl Damage {
         Ok(())
     }
 
+    /// Runs `f`, which waits for the disk; the window shows for how long.
+    fn waiting<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.reading.store(self.t0.elapsed().as_millis() as u64 + 1, Relaxed);
+        let r = f();
+        self.reading.store(0, Relaxed);
+        r
+    }
+
     /// One read. A disk that went away is waited for; `late` = the time counts against the limit.
-    fn read(&self, src: &mut dyn BlockSource, off: u64, buf: &mut [u8], late: bool) -> io::Result<Got> {
+    /// `failed` = this read was tried already, with this error.
+    fn read(&self, src: &mut dyn BlockSource, off: u64, buf: &mut [u8], late: bool, mut failed: Option<io::Error>) -> io::Result<Got> {
         let mut gone = 0;
         loop {
             let t = Instant::now();
-            self.reading.store(self.t0.elapsed().as_millis() as u64 + 1, Relaxed);
-            let r = src.read_at(off, buf);
-            self.reading.store(0, Relaxed);
+            let r = match failed.take() {
+                Some(e) => Err(e),
+                None => self.waiting(|| src.read_at(off, buf)),
+            };
             if late {
                 self.spend(t.elapsed());
             }
@@ -364,9 +376,112 @@ struct Reader<'a> {
     good: (f64, f64), // bytes, seconds
 }
 
+/// The blocks of `ranges`, in order.
+struct Blocks<'a> {
+    ranges: &'a [(u64, u64)],
+    block: u64,
+    /// Range, and bytes of it that are done.
+    at: (usize, u64),
+}
+
+impl Iterator for Blocks<'_> {
+    type Item = (u64, usize);
+    fn next(&mut self) -> Option<(u64, usize)> {
+        loop {
+            let &(start, len) = self.ranges.get(self.at.0)?;
+            let n = (len - self.at.1).min(self.block);
+            if n > 0 {
+                self.at.1 += n;
+                return Some((start + self.at.1 - n, n as usize));
+            }
+            self.at = (self.at.0 + 1, 0);
+        }
+    }
+}
+
+/// One read for a reader thread: offset, length, a buffer to use again.
+type Order = (u64, usize, Vec<u8>);
+type Answer = (Vec<u8>, io::Result<Duration>);
+
+/// Reads the next blocks with one read per reader under way and passes them to `done` in order.
+/// Ends after the last block, or at the first one that failed: `blocks` is then behind that one
+/// and nothing after it was passed on.
+fn read_together(
+    readers: &mut [Box<dyn BlockSource>],
+    blocks: &mut Blocks,
+    damage: Option<&Damage>,
+    done: &mut dyn FnMut(u64, &[u8], Duration) -> io::Result<()>,
+) -> io::Result<Option<((u64, usize), io::Error)>> {
+    let stop = AtomicBool::new(false);
+    let many = readers.len() as u32;
+    std::thread::scope(|sc| {
+        let mut lanes: Vec<(Sender<Order>, Receiver<Answer>)> = Vec::new();
+        for src in readers {
+            let (tx, orders) = channel::<Order>();
+            let (answers, rx) = channel::<Answer>();
+            lanes.push((tx, rx));
+            let stop = &stop;
+            sc.spawn(move || {
+                for (at, n, mut buf) in orders {
+                    if stop.load(Relaxed) {
+                        return;
+                    }
+                    buf.resize(n, 0);
+                    let t = Instant::now();
+                    let r = src.read_at(at, &mut buf).map(|_| t.elapsed());
+                    if answers.send((buf, r)).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        // Block k goes to reader k mod n, so the answers are taken in the order of the blocks.
+        let ended = |_| io::Error::other("a reader thread ended");
+        let mut ahead = Blocks { ..*blocks };
+        for (k, (at, n)) in ahead.by_ref().take(lanes.len()).enumerate() {
+            lanes[k % lanes.len()].0.send((at, n, Vec::new())).map_err(|_| ended(()))?;
+        }
+        let mut k = 0;
+        while let Some((at, n)) = blocks.next() {
+            let lane = &lanes[k % lanes.len()];
+            let get = || lane.1.recv();
+            let (buf, r) = match damage {
+                Some(d) => d.waiting(get),
+                None => get(),
+            }
+            .map_err(|_| ended(()))?;
+            let r = match r {
+                // They overlap: each one's share of the time.
+                Ok(t) => done(at, &buf, t / many),
+                Err(e) => {
+                    stop.store(true, Relaxed);
+                    // Reads still under way may take long on a failing disk.
+                    let rest: Vec<_> = lanes.into_iter().map(|l| l.1).collect();
+                    let drain = || rest.iter().for_each(|rx| while rx.recv().is_ok() {});
+                    match damage {
+                        Some(d) => d.waiting(drain),
+                        None => drain(),
+                    }
+                    return Ok(Some(((at, n), e)));
+                }
+            };
+            if let Err(e) = r {
+                stop.store(true, Relaxed);
+                return Err(e);
+            }
+            if let Some((at, n)) = ahead.next() {
+                lane.0.send((at, n, buf)).map_err(|_| ended(()))?;
+            }
+            k += 1;
+        }
+        Ok(None)
+    })
+}
+
 /// Reads `ranges` (offset, length; sorted, not overlapping) and passes everything readable to
-/// `emit`, each byte once. In order and in blocks of `block` bytes on a healthy disk; after the
-/// first bad sector in the order described above. What stays unreadable is in `Damage::lost`.
+/// `emit`, each byte once. In order and in blocks of `block` bytes on a healthy disk, with
+/// several reads under way if the source has `readers`; after the first bad sector one read at a
+/// time, in the order described above. What stays unreadable is in `Damage::lost`.
 /// Without `damage` a bad sector is an error.
 pub fn read_ranges(
     src: &mut dyn BlockSource,
@@ -380,34 +495,61 @@ pub fn read_ranges(
         d.total.store(ranges.iter().map(|r| r.1).sum(), Relaxed);
     }
     let mut good = (0f64, 0f64);
-    for (i, &(start, len)) in ranges.iter().enumerate() {
-        let (mut at, end) = (start, start + len);
-        while at < end {
-            let n = (end - at).min(block as u64) as usize;
-            match damage {
-                None => src.read_at(at, &mut buf[..n])?,
-                Some(d) => match d.read(src, at, &mut buf[..n], false)? {
-                    Got::Data(t) => {
-                        good.0 += n as f64;
-                        good.1 += t.as_secs_f64();
-                        d.saved.fetch_add(n as u64, Relaxed);
-                    }
-                    _ => {
-                        let mut failed = Vec::new();
-                        let mut todo = vec![(at, end)];
-                        if n as u64 <= BIG {
-                            failed.push((at, at + n as u64));
-                            todo[0].0 += n as u64;
-                        }
-                        todo.extend(ranges[i + 1..].iter().map(|r| (r.0, r.0 + r.1)));
-                        todo.retain(|r| r.0 < r.1);
-                        let mut r = Reader { src, d, emit, buf, held: Vec::new(), held_at: 0, good };
-                        return r.rescue(todo, failed);
-                    }
-                },
+    let mut blocks = Blocks { ranges, block: block as u64, at: (0, 0) };
+    let mut readers = src.readers();
+    loop {
+        let mut failed = None;
+        let mut next = None;
+        if !readers.is_empty() {
+            let r = read_together(&mut readers, &mut blocks, damage, &mut |at, b, t| {
+                good.0 += b.len() as f64;
+                good.1 += t.as_secs_f64();
+                if let Some(d) = damage {
+                    d.saved.fetch_add(b.len() as u64, Relaxed);
+                }
+                emit(at, b)
+            })?;
+            let Some((at, e)) = r else { break };
+            next = Some(at);
+            readers.clear();
+            // Any other error may come from reading so much at once: that block is read again.
+            if is_bad_sector(&e) || is_gone(&e) {
+                failed = Some(e);
             }
-            emit(at, &buf[..n])?;
-            at += n as u64;
+        }
+        let Some((at, n)) = next.or_else(|| blocks.next()) else { break };
+        let again = failed.as_ref().is_some_and(is_gone);
+        match damage {
+            None => match failed {
+                Some(e) => return Err(e),
+                None => src.read_at(at, &mut buf[..n])?,
+            },
+            Some(d) => match d.read(src, at, &mut buf[..n], false, failed)? {
+                Got::Data(t) => {
+                    good.0 += n as f64;
+                    good.1 += t.as_secs_f64();
+                    d.saved.fetch_add(n as u64, Relaxed);
+                }
+                _ => {
+                    let (i, done) = blocks.at;
+                    let end = ranges[i].0 + ranges[i].1;
+                    let mut failed = Vec::new();
+                    let mut todo = vec![(at, end)];
+                    if n as u64 <= BIG {
+                        failed.push((at, at + n as u64));
+                        todo[0].0 = ranges[i].0 + done;
+                    }
+                    todo.extend(ranges[i + 1..].iter().map(|r| (r.0, r.0 + r.1)));
+                    todo.retain(|r| r.0 < r.1);
+                    let mut r = Reader { src, d, emit, buf, held: Vec::new(), held_at: 0, good };
+                    return r.rescue(todo, failed);
+                }
+            },
+        }
+        emit(at, &buf[..n])?;
+        // The disk is back: several reads again.
+        if again {
+            readers = src.readers();
         }
     }
     if let Some(d) = damage {
@@ -445,7 +587,7 @@ impl Reader<'_> {
 
     /// Reads one piece and passes it on. None = bad.
     fn piece(&mut self, at: u64, n: u64, late: bool) -> io::Result<Option<Got>> {
-        Ok(match self.d.read(self.src, at, &mut self.buf[..n as usize], late)? {
+        Ok(match self.d.read(self.src, at, &mut self.buf[..n as usize], late, None)? {
             Got::Data(t) => {
                 self.put(at, n as usize)?;
                 Some(Got::Data(t))
@@ -668,7 +810,7 @@ impl<S: BlockSource> BadSectorSource<S> {
             if d.stop() {
                 return Ok(None);
             }
-            match d.read(&mut self.inner, off + at as u64, &mut buf[at..at + n], true)? {
+            match d.read(&mut self.inner, off + at as u64, &mut buf[at..at + n], true, None)? {
                 Got::Data(_) => return Ok(Some(true)),
                 Got::GaveUp => return Ok(None),
                 Got::Bad => {}
@@ -686,7 +828,7 @@ impl<S: BlockSource> BlockSource for BadSectorSource<S> {
 
     fn read_at(&mut self, off: u64, buf: &mut [u8]) -> io::Result<()> {
         let d = self.damage.clone();
-        if matches!(d.read(&mut self.inner, off, buf, false)?, Got::Data(_)) {
+        if matches!(d.read(&mut self.inner, off, buf, false, None)?, Got::Data(_)) {
             return Ok(());
         }
         let before = d.phase.swap(Phase::Damaged as u8, Relaxed);

@@ -51,6 +51,14 @@ pub fn label(parent: HWND, text: &str) -> HWND {
     child(parent, "STATIC", text, SS_LEFT | SS_NOPREFIX, 0, 0)
 }
 
+/// Static control style that windows-sys does not have.
+const SS_PATHELLIPSIS: u32 = 0x8000;
+
+/// One line; a path that is too long loses its middle.
+pub fn path_label(parent: HWND, text: &str) -> HWND {
+    child(parent, "STATIC", text, SS_LEFT | SS_NOPREFIX | SS_PATHELLIPSIS, 0, 0)
+}
+
 pub fn set_text(h: HWND, s: &str) {
     let w = wide(s);
     unsafe { SetWindowTextW(h, w.as_ptr()) };
@@ -175,10 +183,12 @@ pub fn trace_control(parent: HWND, wp: WPARAM, lp: LPARAM) {
     }
     let class = class_name(c);
     let one_line = |t: String| t.replace("\r\n", " | ").replace(['\n', '\t'], " ");
+    // Without the explanation of a tile and the percentage in the sidebar.
+    let name = |t: String| one_line(t.split('\t').next().unwrap_or_default().to_string());
     if class == "Button" && code == BN_CLICKED {
         let tick = is_tick(c);
         let state = if tick { format!(" = {}", send(c, BM_GETCHECK, 0, 0)) } else { String::new() };
-        wincore::trace::line("click", &format!("\"{}\" id={}{state}", one_line(get_text(c)), wp & 0xFFFF));
+        wincore::trace::line("click", &format!("\"{}\" id={}{state}", name(get_text(c)), wp & 0xFFFF));
         if !tick && class_name(parent) == "ImageRescueDialog" {
             let mut v: Vec<HWND> = Vec::new();
             unsafe extern "system" fn add(h: HWND, v: LPARAM) -> BOOL {
@@ -208,7 +218,7 @@ pub fn trace_control(parent: HWND, wp: WPARAM, lp: LPARAM) {
             wincore::trace::line("choose", &one_line(String::from_utf16_lossy(&b[..n.min(512)])));
         }
     } else if class == "ListBox" && code == LBN_SELCHANGE {
-        wincore::trace::line("choose", &format!("row {}", send(c, LB_GETCURSEL, 0, 0)));
+        wincore::trace::line("choose", &format!("disk list id={} row {}", wp & 0xFFFF, send(c, LB_GETCURSEL, 0, 0)));
     }
 }
 
@@ -301,6 +311,11 @@ pub fn lv_columns(h: HWND, cols: &[(&str, i32)]) {
         c.pszText = w.as_ptr() as *mut _;
         send(h, LVM_INSERTCOLUMNW, i, &c as *const _ as isize);
     }
+}
+
+/// Makes the last column as wide as the room that is left (at least as wide as its heading).
+pub fn lv_fill(h: HWND, last: usize) {
+    send(h, LVM_SETCOLUMNWIDTH, last, LVSCW_AUTOSIZE_USEHEADER as isize);
 }
 
 pub fn lv_clear(h: HWND) {

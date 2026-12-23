@@ -30,7 +30,7 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, HDC};
 use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED};
 use windows_sys::Win32::UI::Controls::{
-    InitCommonControlsEx, DRAWITEMSTRUCT, ICC_LISTVIEW_CLASSES, ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, LVN_ITEMCHANGED, NMHDR, PBM_SETPOS,
+    InitCommonControlsEx, DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ICC_LISTVIEW_CLASSES, ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, LVN_ITEMCHANGED, NMHDR, PBM_SETPOS,
 };
 use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, SetFocus, VK_F5};
@@ -64,6 +64,8 @@ const ID_IMAGES: i32 = 121;
 const ID_RESCAN: i32 = 122;
 const ID_ADDFILE: i32 = 123;
 const ID_IMG_RESTORE: i32 = 124;
+/// Disks that can be overwritten (`ID_LIST`: disks that are only read).
+const ID_TARGETS: i32 = 125;
 /// Sidebar buttons: ID_NAV + page index.
 const ID_NAV: i32 = 200;
 
@@ -104,53 +106,32 @@ const ACTIVITY: &str = "Progress and log";
 /// Sidebar headings, and the page each one stands above.
 const GROUPS: [(Page, &str); 3] = [(Page::Backup, "BACKUPS"), (Page::Clone, "DISKS"), (Page::Media, "TOOLS")];
 
-/// Title and one or two explaining lines.
-fn page_text(p: Page, pe: bool) -> (&'static str, &'static str) {
+/// Strip under the title, only where something does not work as the title promises.
+fn notice(p: Page, pe: bool) -> &'static str {
     match p {
-        Page::Backup => ("Back up a disk", "Saves everything on a disk into one compressed file. The disk is only read, and the file is checked for damage afterwards."),
-        Page::Restore if pe => ("Restore a backup", "Puts a disk back as it was when the backup was made. Everything now on the chosen disk is erased."),
-        Page::Restore => (
-            "Restore a backup",
-            "While Windows is running, you can only restore onto a virtual disk. To restore onto a real disk, start the PC from the rescue USB stick.",
-        ),
-        Page::Images => ("Backup files", "The backups found on this PC's drives and connected network folders, newest first. Choose one, then what to do with it."),
-        Page::Clone if pe => ("Clone a disk", "Copies everything from one disk straight onto another, without a backup file. The disk you copy onto is erased."),
-        Page::Clone => (
-            "Clone a disk",
-            "Copies everything from one disk straight onto another, which is erased. While Windows is running, you can only copy onto a virtual disk; for a real one, start the PC from the rescue USB stick.",
-        ),
-        Page::Repair if pe => ("Fix Windows startup", "For a Windows that does not start any more. You see what will change before anything is written."),
-        Page::Repair => (
-            "Fix Windows startup",
-            "For a Windows that does not start any more. While Windows is running, only virtual disks can be fixed; for a real disk, start the PC from the rescue USB stick.",
-        ),
-        Page::Install if pe => ("Install Windows", "Puts a fresh Windows from a .wim or .esd file onto a disk and makes it start. Everything now on that disk is erased."),
-        Page::Install => (
-            "Install Windows",
-            "Puts a fresh Windows from a .wim or .esd file onto a disk, which is erased. While Windows is running, only a virtual disk can be used; for a real one, start the PC from the rescue USB stick.",
-        ),
-        Page::Media => ("Rescue USB stick", "Starts the PC when its own Windows does not, to restore or fix its disks. Make one before you need it."),
-        Page::Tools if pe => ("Other tools", "Network folders, the command prompt and virtual disks."),
-        Page::Tools => ("Other tools", "Network folders and virtual disks."),
-        Page::Activity => (ACTIVITY, ""),
-    }
-}
-
-/// Heading above the disk list.
-fn disk_step(p: Page) -> &'static str {
-    match p {
-        Page::Backup => "1.  Choose the disk to back up",
-        Page::Restore => "2.  Choose the disk to restore onto (it will be erased)",
-        Page::Clone => "Choose the disk to copy from",
-        Page::Repair => "Choose the disk with the Windows to fix",
-        Page::Install => "Choose the disk to install onto (it will be erased)",
+        Page::Restore | Page::Clone | Page::Install if !pe => {
+            "While Windows is running, only virtual disks can be overwritten. For a real disk, start the PC from the rescue USB stick."
+        }
+        Page::Repair if !pe => "While Windows is running, only virtual disks can be fixed. For a real disk, start the PC from the rescue USB stick.",
         _ => "",
     }
 }
 
-/// Pages that only read the chosen disk: every disk can be used there.
-fn only_reads(p: Page) -> bool {
-    matches!(p, Page::Backup | Page::Clone)
+/// Headings above the list of disks that are read and the list of disks that are written.
+fn disk_heads(p: Page) -> (&'static str, &'static str) {
+    match p {
+        Page::Backup => ("Disk to back up", ""),
+        Page::Restore => ("", "Disk to overwrite"),
+        Page::Clone => ("Copy from", "Copy onto (is overwritten)"),
+        Page::Repair => ("", "Disk with the Windows to fix"),
+        Page::Install => ("", "Disk to overwrite"),
+        _ => ("", ""),
+    }
+}
+
+/// Pages that erase the disk chosen in the second list.
+fn erases(p: Page) -> bool {
+    matches!(p, Page::Restore | Page::Clone | Page::Install)
 }
 
 /// Which set of pages to show. The demo build can show the rescue environment's.
@@ -163,44 +144,69 @@ fn rescue_view() -> bool {
 }
 
 /// The line beside a page's main button: what happens next, or why the button is grey.
-fn hint(a: &App, page: Page, rows: &[DiskRow], sel: Option<&DiskRow>) -> String {
+/// True: it is a warning.
+fn hint(a: &App, page: Page, rows: &[DiskRow], source: Option<&DiskRow>, target: Option<&DiskRow>) -> (String, bool) {
+    let say = |s: &str| (s.to_string(), false);
     if a.job.is_some() {
-        return format!("Another task is running (see \"{ACTIVITY}\").");
+        return (format!("A task is running, see \"{ACTIVITY}\"."), false);
     }
     if page == Page::Images {
         let e = lv_selected(a.c.images).and_then(|i| a.images.get(i));
-        return match e {
-            None => String::new(),
-            Some(e) if !e.problem.is_empty() => "This file cannot be read, so nothing can be done with it.".into(),
-            Some(e) if e.mrimg => "Macrium Reflect backup. To view the files inside, convert it to .cimg first.".into(),
-            Some(_) => String::new(),
-        };
+        return say(match e {
+            Some(e) if !e.problem.is_empty() => "This file cannot be read, so nothing can be done with it.",
+            Some(e) if e.mrimg => "Macrium Reflect backup: convert it to .cimg to view the files inside.",
+            _ => "",
+        });
+    }
+    if page == Page::Backup {
+        return say(if source.is_some() { "Next: where to save it. The disk is only read." } else { "Choose a disk." });
+    }
+    if page == Page::Clone && source.is_none() {
+        return say("Choose the disk to copy from.");
     }
     if page == Page::Restore && a.image.is_none() {
-        return "First choose a backup (step 1).".into();
+        return say("Choose a backup.");
     }
-    let Some(r) = sel else { return "First choose a disk in the list.".into() };
+    let Some(r) = target else {
+        return say(match page {
+            Page::Repair => "Choose a disk.",
+            Page::Clone if !source.is_some_and(|s| clone_target(rows, s.info.number)) => {
+                if rescue_view() {
+                    "There is no other disk to copy onto. Connect one, then click \"Reload disks\"."
+                } else {
+                    "There is no virtual disk to copy onto. \"Other tools\" can create one."
+                }
+            }
+            _ => "Choose the disk to overwrite.",
+        });
+    };
     let n = r.info.number;
-    if page == Page::Repair && !r.restorable && rescue_view() {
-        return format!("Disk {n} cannot be changed (its card says why). Only \"Copy drivers to rescue USB\" works with it.");
+    if let Some(why) = locked(r, page) {
+        let also = if page == Page::Repair && rescue_view() { " Its drivers can still be copied to the rescue USB stick." } else { "" };
+        return (format!("Disk {n} cannot be used here. {why}.{also}"), false);
     }
-    if !only_reads(page) && !r.restorable {
-        return format!("Disk {n} cannot be used here. The last line on its card says why.");
+    if erases(page) {
+        return (format!("Everything on disk {n} will be erased.\nNothing is written before you confirm on the next screen."), true);
     }
-    match page {
-        Page::Backup => "Next: choose where to save the file. Nothing starts before you confirm.".into(),
-        Page::Clone if clone_target(rows, n) => "Next: choose the disk to copy onto. Nothing is written before you confirm.".into(),
-        Page::Clone if rescue_view() => "There is no other disk to copy onto. Connect one, then click \"Reload disks\".".into(),
-        Page::Clone => "There is no virtual disk to copy onto. Create one under \"Other tools\", or start the PC from the rescue USB stick.".into(),
-        Page::Install => "Next: choose the Windows file (.wim or .esd). Nothing is written before you confirm.".into(),
-        Page::Restore => "Next: a summary of what will be erased. Nothing is written before you confirm.".into(),
-        _ => String::new(),
-    }
+    say("")
 }
 
 /// Is there a disk that disk `n` could be cloned onto?
 fn clone_target(rows: &[DiskRow], n: u32) -> bool {
     rows.iter().any(|r| r.restorable && r.info.number != n)
+}
+
+/// "Disk 2, Samsung SSD 970 EVO 500GB, 465.76 GiB" for the confirmations.
+pub fn disk_label(d: &DiskInfo) -> String {
+    format!("Disk {}, {}, {}", d.number, disk_name(d), fmt_bytes(d.size))
+}
+
+/// Why disk `r` cannot be chosen in the list of disks to write to.
+fn locked(r: &DiskRow, page: Page) -> Option<String> {
+    if page == Page::Clone && SOURCE.get() == Some(r.info.number) {
+        return Some("This is the disk to copy from".into());
+    }
+    (!r.restorable).then(|| r.status.clone())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,6 +245,27 @@ thread_local! {
     // Apart from APP: the disk list paints itself while APP may be in use.
     static DISKS: RefCell<Rc<Vec<DiskRow>>> = RefCell::new(Rc::new(Vec::new()));
     static PAGE: Cell<Page> = const { Cell::new(Page::Backup) };
+    /// Page on which the disk to write to was chosen.
+    static TARGET_PAGE: Cell<Page> = const { Cell::new(Page::Restore) };
+    /// The backup chosen on the Images page is Macrium's.
+    static MACRIUM: Cell<bool> = const { Cell::new(false) };
+    /// Number of the disk chosen to be read.
+    static SOURCE: Cell<Option<u32>> = const { Cell::new(None) };
+    /// What the window paints behind the controls.
+    static ZONES: Cell<Zones> = const { Cell::new(Zones { bar: NO_RECT, notice: NO_RECT, panel: NO_RECT }) };
+    /// Compression last chosen for .cimg files (Macrium files have other levels).
+    static PRESET: Cell<usize> = const { Cell::new(2) };
+}
+
+const NO_RECT: RECT = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+
+#[derive(Clone, Copy)]
+struct Zones {
+    /// Bar with the actions at the bottom.
+    bar: RECT,
+    notice: RECT,
+    /// The chosen backup on the Restore page.
+    panel: RECT,
 }
 
 pub fn disks() -> Rc<Vec<DiskRow>> {
@@ -251,9 +278,13 @@ struct Ctl {
     groups: Vec<HWND>,
     nav: Vec<HWND>,
     title: HWND,
-    subtitle: HWND,
-    list: HWND,
+    notice: HWND,
     refresh: HWND,
+    // Disks to read, disks to write
+    disk_label: HWND,
+    list: HWND,
+    target_label: HWND,
+    targets: HWND,
     hint: HWND,
     // Back up
     options_label: HWND,
@@ -261,14 +292,13 @@ struct Ctl {
     format: HWND,
     preset_label: HWND,
     preset: HWND,
-    preset_note: HWND,
     backup: HWND,
     clone: HWND,
     // Restore
     image_label: HWND,
     image: HWND,
+    image_facts: HWND,
     choose: HWND,
-    disk_label: HWND,
     restore: HWND,
     apply: HWND,
     // Images
@@ -280,24 +310,20 @@ struct Ctl {
     import: HWND,
     add_file: HWND,
     rescan: HWND,
-    // Repair
+    /// "Network folder..." at the right end of the title.
+    net_link: HWND,
+    // Tiles: name and explanation in one button
     repair: HWND,
-    repair_note: HWND,
     hw: HWND,
-    hw_note: HWND,
-    // Rescue media and tools: button + explanation
     usb: HWND,
-    usb_note: HWND,
     tool: HWND,
-    tool_note: HWND,
     savedrv: HWND,
-    savedrv_note: HWND,
     net: HWND,
-    net_note: HWND,
     newvhd: HWND,
-    newvhd_note: HWND,
     detach: HWND,
-    detach_note: HWND,
+    net_label: HWND,
+    vhd_label: HWND,
+    tool_label: HWND,
     // Activity
     headline: HWND,
     bar: HWND,
@@ -630,14 +656,14 @@ static HW_OFFER: Mutex<Option<u32>> = Mutex::new(None);
 #[cfg_attr(feature = "demo", allow(dead_code))]
 fn disk_status(d: &DiskInfo, protected: &std::collections::BTreeMap<u32, Vec<String>>) -> (String, bool) {
     if let Some(why) = protected.get(&d.number) {
-        return (format!("Cannot be changed now: it holds the {}", why.join(", ")), false);
+        return (format!("In use: {}", why.join(", ")), false);
     }
     if d.bus_type == wincore::target::BUS_FILE_BACKED_VIRTUAL {
-        ("Virtual disk: can be overwritten".into(), true)
+        ("Virtual disk, can be overwritten".into(), true)
     } else if wincore::pe::is_winpe() {
-        ("Can be chosen; everything on it would be erased".into(), true)
+        ("Can be overwritten".into(), true)
     } else {
-        ("Real disk: can only be changed after starting the PC from the rescue USB stick".into(), false)
+        ("Real disk, needs the rescue USB stick".into(), false)
     }
 }
 
@@ -679,53 +705,67 @@ fn bus_text(d: &DiskInfo) -> &'static str {
     }
 }
 
-/// Last line of a disk card.
-fn card_note(r: &DiskRow, page: Page) -> String {
-    if page == Page::Repair && r.restorable {
-        let win: Vec<&str> = r.parts.iter().map(|p| p.windows.as_str()).filter(|w| !w.is_empty()).collect();
-        return if win.is_empty() { "No Windows found on this disk".into() } else { win.join("; ") };
-    }
-    if !only_reads(page) {
-        return r.status.clone();
-    }
-    let win: Vec<&str> = r.parts.iter().map(|p| p.windows.as_str()).filter(|w| !w.is_empty()).collect();
-    let mut s = if r.system {
-        "This PC's running Windows".to_string()
-    } else if !win.is_empty() {
-        win.join("; ")
-    } else {
-        String::new()
-    };
-    let serial = r.info.serial.trim().trim_end_matches('.');
-    if !serial.is_empty() {
-        s = if s.is_empty() { format!("Serial {serial}") } else { format!("{s}   |   Serial {serial}") };
+/// "Windows 11 Pro 24H2, OFFICE-PC" from "Windows 11 Pro 24H2 (build 26100.2894), computer OFFICE-PC".
+pub fn short_windows(w: &str) -> String {
+    let mut s = w.replace(", computer ", ", ");
+    if let Some((i, j)) = s.find(" (build ").and_then(|i| Some((i, i + s[i..].find(')')?))) {
+        s.replace_range(i..=j, "");
     }
     s
 }
 
+/// Last line of a disk card: the Windows on it, and the serial number where two disks look the same.
+fn card_note(r: &DiskRow, rows: &[DiskRow], page: Page) -> String {
+    let win: Vec<String> = r.parts.iter().filter(|p| !p.windows.is_empty()).map(|p| short_windows(&p.windows)).collect();
+    let mut s = if r.system {
+        "This PC's running Windows".to_string()
+    } else if win.is_empty() && page == Page::Repair {
+        "No Windows found on this disk".into()
+    } else {
+        win.join("; ")
+    };
+    let serial = r.info.serial.trim().trim_end_matches('.');
+    let twin = rows.iter().any(|o| o.info.number != r.info.number && o.info.size == r.info.size && disk_name(&o.info) == disk_name(&r.info));
+    if twin && !serial.is_empty() {
+        s = if s.is_empty() { format!("Serial {serial}") } else { format!("Serial {serial}   |   {s}") };
+    }
+    s
+}
+
+fn same_disk(a: &DiskInfo, b: &DiskInfo) -> bool {
+    a.number == b.number && a.serial == b.serial && a.model == b.model && a.size == b.size
+}
+
+/// Fills a disk list and selects row `sel`. The height of a card depends on the page
+/// (`card_facts`), so this also runs when the page changes.
+fn fill_disks(list: HWND, sel: Option<usize>) {
+    send(list, WM_SETREDRAW, 0, 0);
+    send(list, LB_RESETCONTENT, 0, 0);
+    for r in disks().iter() {
+        // The text is what screen readers read; the card is drawn from the row.
+        let t = wide(&format!("Disk {}, {}, {}, {}", r.info.number, disk_name(&r.info), fmt_bytes(r.info.size), r.status));
+        send(list, LB_ADDSTRING, 0, t.as_ptr() as isize);
+    }
+    send(list, LB_SETCURSEL, sel.unwrap_or(usize::MAX), 0);
+    send(list, WM_SETREDRAW, 1, 0);
+    unsafe { InvalidateRect(list, std::ptr::null(), 1) };
+}
+
 fn refresh_disks() {
-    let old = selected_disk();
+    let (source, target) = (selected_source(), selected_target());
     let first = disks().is_empty();
     let rows = Rc::new(read_disks());
     DISKS.with(|d| *d.borrow_mut() = rows.clone());
     // The same disk stays selected (not just the same number: disks may have been swapped).
-    // First time on a desktop: the system disk, the usual one to back up (never a restore target).
-    let sel = match old {
-        Some(o) => rows.iter().position(|r| r.info.number == o.number && r.info.serial == o.serial && r.info.model == o.model && r.info.size == o.size),
-        None if first => rows.iter().position(|r| r.system),
-        None => None,
-    };
+    let find = |o: Option<DiskInfo>| o.and_then(|o| rows.iter().position(|r| same_disk(&r.info, &o)));
+    // First time on a desktop: the system disk, the usual one to back up. A disk to overwrite
+    // is never chosen for the user.
+    let source = find(source).or_else(|| if first { rows.iter().position(|r| r.system) } else { None });
+    let target = find(target);
+    SOURCE.set(source.map(|i| rows[i].info.number));
     with_app(|a| {
-        send(a.c.list, WM_SETREDRAW, 0, 0);
-        send(a.c.list, LB_RESETCONTENT, 0, 0);
-        for r in rows.iter() {
-            // The text is what screen readers read; the card is drawn from the row.
-            let t = wide(&format!("Disk {}, {}, {}, {}", r.info.number, disk_name(&r.info), fmt_bytes(r.info.size), r.status));
-            send(a.c.list, LB_ADDSTRING, 0, t.as_ptr() as isize);
-        }
-        send(a.c.list, LB_SETCURSEL, sel.unwrap_or(usize::MAX), 0);
-        send(a.c.list, WM_SETREDRAW, 1, 0);
-        unsafe { InvalidateRect(a.c.list, std::ptr::null(), 1) };
+        fill_disks(a.c.list, source);
+        fill_disks(a.c.targets, target);
     });
     update_buttons();
     trace_state("disks-read");
@@ -738,35 +778,63 @@ fn trace_state(when: &'static str) {
     }
 }
 
-fn selected_row() -> Option<usize> {
-    with_app(|a| send(a.c.list, LB_GETCURSEL, 0, 0)).filter(|&i| i >= 0).map(|i| i as usize)
+fn chosen_in(list: impl Fn(&Ctl) -> HWND) -> Option<DiskInfo> {
+    let i = with_app(|a| send(list(&a.c), LB_GETCURSEL, 0, 0)).filter(|&i| i >= 0)?;
+    disks().get(i as usize).map(|r| r.info.clone())
 }
 
-fn selected_disk() -> Option<DiskInfo> {
-    selected_row().and_then(|i| disks().get(i).map(|r| r.info.clone()))
+/// Disk to back up or copy from.
+fn selected_source() -> Option<DiskInfo> {
+    chosen_in(|c| c.list)
 }
 
-fn select_disk(n: u32) {
+/// Disk to restore, copy or install onto, or to fix.
+fn selected_target() -> Option<DiskInfo> {
+    chosen_in(|c| c.targets)
+}
+
+fn select_target(n: u32) {
     if let Some(i) = disks().iter().position(|r| r.info.number == n) {
-        with_app(|a| send(a.c.list, LB_SETCURSEL, i, 0));
+        with_app(|a| send(a.c.targets, LB_SETCURSEL, i, 0));
     }
     update_buttons();
+}
+
+/// Another disk to copy from: it is the one that cannot be overwritten.
+fn source_changed() {
+    let n = selected_source().map(|d| d.number);
+    SOURCE.set(n);
+    let target = selected_target().filter(|t| Some(t.number) != n).and_then(|t| disks().iter().position(|r| r.info.number == t.number));
+    if PAGE.get() == Page::Clone {
+        with_app(|a| fill_disks(a.c.targets, target));
+    }
+    update_buttons();
+}
+
+/// Card of disk `r` in list `id`: (why it is locked, last line).
+fn card_facts(id: u32, r: &DiskRow, rows: &[DiskRow]) -> (bool, String) {
+    let page = PAGE.get();
+    match (id == ID_TARGETS as u32).then(|| locked(r, page)).flatten() {
+        Some(why) => (true, why),
+        None => (false, card_note(r, rows, page)),
+    }
 }
 
 fn draw_disk(d: &DRAWITEMSTRUCT) {
     let rows = disks();
     let Some(r) = rows.get(d.itemID as usize) else { return };
-    let page = PAGE.get();
-    let style = if r.info.partitions.is_empty() { String::new() } else { format!("   {}", format!("{:?}", r.info.style).to_uppercase()) };
+    let (locked, note) = card_facts(d.CtlID, r, &rows);
     theme::draw_card(
         d,
         &theme::Card {
             title: &format!("Disk {}   {}", r.info.number, disk_name(&r.info)),
-            facts: &format!("{}   {}{style}", fmt_bytes(r.info.size), bus_text(&r.info)),
-            note: &card_note(r, page),
+            size_text: &theme::short_size(r.info.size),
+            bus: bus_text(&r.info),
+            note: &note,
             parts: &r.parts,
             size: r.info.size,
-            locked: !only_reads(page) && !r.restorable,
+            locked,
+            erase: d.CtlID == ID_TARGETS as u32 && erases(PAGE.get()),
         },
     );
 }
@@ -815,32 +883,15 @@ fn fill_images(a: &App, select: usize) {
         lv_add(a.c.images, &dialogs::image_cells(e));
     }
     lv_select(a.c.images, select);
-    if PAGE.get() == Page::Images {
-        update_text(a.c.subtitle, subtitle(a, Page::Images));
-    }
     set_text(
         a.c.images_note,
-        &if a.images.is_empty() {
-            "No backups found.".to_string()
-        } else {
-            match a.images.len() {
-                1 => "1 backup found".to_string(),
-                n => format!("{n} backups found"),
-            }
-        },
+        "No backups found (drives are searched 3 folder levels deep).\n\nPlug in the drive with your backups and search again, connect a network folder, or add a file.",
     );
+    layout(a);
 }
 
 fn selected_image() -> Option<ImageEntry> {
     with_app(|a| lv_selected(a.c.images).and_then(|i| a.images.get(i).cloned())).flatten()
-}
-
-/// The explaining lines of a page.
-fn subtitle(a: &App, p: Page) -> &'static str {
-    if p == Page::Images && a.images_loaded && a.images.is_empty() {
-        return "No backups were found (drives are searched 3 folder levels deep). Plug in the drive with your backups and search again, connect a network folder, or add a file.";
-    }
-    page_text(p, rescue_view()).1
 }
 
 const ANY_IMAGE: &[(&str, &str)] =
@@ -865,11 +916,16 @@ fn add_image_file(hwnd: HWND) {
 /// Image for the Restore page.
 fn set_image(e: ImageEntry) {
     with_app(|a| {
-        let mut facts = vec![format!("Made on {}", wincore::images::fmt_time(e.taken_unix)), e.source.clone(), e.windows.clone(), fmt_bytes(e.file_bytes), e.note.clone()];
+        let name = e.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let folder = e.path.parent().map(|p| p.display().to_string()).unwrap_or_default();
+        let mut facts = vec![wincore::images::fmt_time(e.taken_unix), e.source.split_whitespace().collect::<Vec<_>>().join(" "), short_windows(&e.windows), e.note.clone()];
         facts.retain(|f| !f.is_empty());
-        set_text(a.c.image, &format!("{}\n{}", e.path.display(), facts.join("   |   ")));
-        set_role(a.c.image, Role::Plain);
+        set_text(a.c.image, &name);
+        set_text(a.c.image_facts, &format!("{}\n{folder}   |   {}", facts.join("   |   "), fmt_bytes(e.file_bytes)));
+        set_text(a.c.choose, "Change...");
+        set_role(a.c.choose, Role::Plain);
         a.image = Some(e);
+        layout(a);
     });
     update_buttons();
 }
@@ -888,14 +944,22 @@ fn set_page(p: Page) {
         for (i, h) in a.c.nav.iter().enumerate() {
             set_role(*h, if PAGES[i].0 == p { Role::NavSelected } else { Role::Nav });
         }
-        set_text(a.c.title, page_text(p, rescue_view()).0);
-        set_text(a.c.subtitle, subtitle(a, p));
-        set_text(a.c.disk_label, disk_step(p));
+        set_text(a.c.title, PAGES[p as usize].1);
+        set_text(a.c.notice, notice(p, rescue_view()));
+        let (read, write) = disk_heads(p);
+        set_text(a.c.disk_label, read);
+        set_text(a.c.target_label, write);
+        set_role(a.c.target_label, if erases(p) { Role::Warning } else { Role::Plain });
+        // Cards have other heights and notes on another page.
+        let row = |h: HWND| usize::try_from(send(h, LB_GETCURSEL, 0, 0)).ok();
+        fill_disks(a.c.list, row(a.c.list));
+        // A disk chosen to be fixed or overwritten on one page is not a choice for another one.
+        let kept = disk_heads(p).1.is_empty() || TARGET_PAGE.replace(p) == p;
+        fill_disks(a.c.targets, row(a.c.targets).filter(|_| kept));
         if p == Page::Activity && a.job.is_none() {
             nav_note(a, "");
         }
         layout(a);
-        unsafe { InvalidateRect(a.c.list, std::ptr::null(), 0) };
     });
     if p == Page::Images {
         load_images(false);
@@ -908,25 +972,34 @@ fn update_buttons() {
     with_app(|a| {
         let busy = a.job.is_some();
         let c = &a.c;
-        let i = send(c.list, LB_GETCURSEL, 0, 0);
-        let sel = if i >= 0 { rows.get(i as usize) } else { None };
-        let target = sel.filter(|r| r.restorable);
+        let row = |h: HWND| usize::try_from(send(h, LB_GETCURSEL, 0, 0)).ok().and_then(|i| rows.get(i));
+        let page = PAGE.get();
+        let (source, chosen) = (row(c.list), row(c.targets));
+        let target = chosen.filter(|r| locked(r, page).is_none());
         let n = |r: Option<&DiskRow>, with: &str, without: &str| match r {
             Some(r) => with.replace('#', &r.info.number.to_string()),
             None => without.to_string(),
         };
-        update_text(c.backup, &n(sel, "Back up disk #...", "Back up disk..."));
-        update_text(c.clone, &n(sel, "Clone disk #...", "Clone disk..."));
+        update_text(c.backup, &n(source, "Back up disk #...", "Back up disk..."));
+        let clone = match (source, target) {
+            (Some(s), Some(t)) => format!("Clone disk {} onto disk {}...", s.info.number, t.info.number),
+            _ => "Clone disk...".to_string(),
+        };
+        update_text(c.clone, &clone);
         update_text(c.restore, &n(target, "Restore onto disk #...", "Restore onto disk..."));
         update_text(c.apply, &n(target, "Install Windows on disk #...", "Install Windows..."));
-        let t = hint(a, PAGE.get(), &rows, sel);
-        if get_text(c.hint) != t {
+        let img = lv_selected(c.images).and_then(|i| a.images.get(i));
+        let macrium = img.is_some_and(|e| e.mrimg);
+        let (t, warn) = hint(a, page, &rows, source, chosen);
+        set_role(c.hint, if warn { Role::BarWarning } else { Role::BarMuted });
+        // The hint may need more lines; for a Macrium file "Convert" takes the place of "View".
+        if get_text(c.hint) != t || MACRIUM.replace(macrium) != macrium {
             set_text(c.hint, &t);
-            layout(a); // its height may have changed
+            layout(a);
         }
         enable(c.refresh, !busy);
-        enable(c.backup, !busy && sel.is_some());
-        enable(c.clone, !busy && sel.is_some_and(|r| clone_target(&rows, r.info.number)));
+        enable(c.backup, !busy && source.is_some());
+        enable(c.clone, !busy && source.is_some() && target.is_some());
         enable(c.format, !busy);
         enable(c.preset, !busy);
         enable(c.choose, !busy);
@@ -934,39 +1007,45 @@ fn update_buttons() {
         for h in [c.apply, c.repair, c.hw] {
             enable(h, !busy && target.is_some());
         }
-        let img = lv_selected(c.images).and_then(|i| a.images.get(i)).filter(|e| e.problem.is_empty());
+        let img = img.filter(|e| e.problem.is_empty());
         enable(c.img_restore, !busy && img.is_some());
         enable(c.verify, !busy && img.is_some());
         enable(c.browse, !busy && img.is_some_and(|e| !e.mrimg));
         enable(c.import, !busy && img.is_some_and(|e| e.mrimg));
         enable(c.add_file, !busy);
         enable(c.rescan, !busy && !a.images_loading);
-        for h in [c.newvhd, c.detach, c.usb, c.net] {
+        for h in [c.newvhd, c.detach, c.usb, c.net, c.net_link] {
             enable(h, !busy);
         }
         // The command prompt (rescue environment) is useful while a job runs, too.
         enable(c.tool, !busy || wincore::pe::is_winpe());
         // Rescue environment: from the Windows on the chosen disk; otherwise this PC.
-        enable(c.savedrv, !busy && (!wincore::pe::is_winpe() || sel.is_some()));
+        enable(c.savedrv, !busy && (!rescue_view() || chosen.is_some()));
         enable(c.cancel, a.job.as_ref().is_some_and(|j| can_stop(j.kind)));
     });
 }
 
-/// Macrium images know two levels; says which one the chosen compression means.
-fn update_preset_note() {
+/// Compression for a .cimg file (index into `Preset::ALL`). Macrium files know two levels, which
+/// stand for Fast and Maximum.
+fn chosen_preset() -> usize {
+    with_app(|a| match (combo_sel(a.c.format) == 1, combo_sel(a.c.preset)) {
+        (true, 0) => 0,
+        (true, _) => 2,
+        (false, p) => p,
+    })
+    .unwrap_or(2)
+}
+
+/// Offers the compression levels of the chosen file type.
+fn fill_presets() {
     with_app(|a| {
-        let (mr, p) = (combo_sel(a.c.format) == 1, combo_sel(a.c.preset));
-        set_text(
-            a.c.preset_note,
-            match (mr, p) {
-                (true, 0) => "Opens in Macrium Reflect 8. Saved with Macrium's Medium compression.",
-                (true, _) => "Opens in Macrium Reflect 8. Saved with Macrium's High compression.",
-                (false, 0) => "Quickest, but the largest file.",
-                (false, 1) => "Smaller file, somewhat slower.",
-                (false, 2) => "Small file, slower.",
-                (false, _) => "Smallest file, much slower.",
-            },
-        );
+        let p = PRESET.get();
+        if combo_sel(a.c.format) == 1 {
+            combo_set(a.c.preset, &["Medium".into(), "High".into()], usize::from(p > 0));
+        } else {
+            let all = ["Fast: largest file", "Balanced: smaller, somewhat slower", "Maximum (recommended): small, slower", "Ultra: smallest, much slower"];
+            combo_set(a.c.preset, &all.map(String::from), p);
+        }
     });
 }
 
@@ -987,149 +1066,199 @@ fn layout(a: &App) {
     let mut shown: Vec<(HWND, i32, i32, i32, i32)> = Vec::new();
     let mut put = |h: HWND, x: i32, y: i32, w: i32, hh: i32| shown.push((h, x, y, w, hh));
 
-    put(c.brand, px(20.0), px(18.0), side - px(24.0), px(30.0));
-    let mut y = px(56.0);
+    put(c.brand, px(20.0), px(20.0), side - px(24.0), px(30.0));
+    let mut y = px(54.0);
     for (i, n) in c.nav.iter().enumerate() {
-        if let Some(g) = GROUPS.iter().position(|g| g.0 == PAGES[i].0) {
-            put(c.groups[g], px(20.0), y + px(9.0), side - px(24.0), px(17.0));
-            y += px(28.0);
-        }
         if PAGES[i].0 == Page::Activity {
-            y += px(12.0);
+            // Apart from the tasks, at the bottom.
+            put(*n, 0, h - px(104.0), side, px(38.0));
+            continue;
+        }
+        if let Some(g) = GROUPS.iter().position(|g| g.0 == PAGES[i].0) {
+            put(c.groups[g], px(20.0), y + px(11.0), side - px(24.0), px(17.0));
+            y += px(31.0);
         }
         put(*n, 0, y, side, px(33.0));
         y += px(33.0);
     }
-    put(c.place, px(20.0), h - px(54.0), side - px(28.0), px(40.0));
+    put(c.place, px(20.0), h - px(52.0), side - px(28.0), px(40.0));
 
+    // Every page: title with the side actions at its right end, what to choose, and at the
+    // bottom the bar with what can be done.
     let m = px(24.0);
     let x = side + m;
     let cw = w - x - m;
-    let bh = px(32.0);
+    let bh = px(34.0);
     let gap = px(8.0);
     let width = |b: HWND| (theme::text_size(b, &get_text(b), f.body, 4000).0 + px(32.0)).max(px(96.0));
-    put(c.title, x, px(16.0), cw, px(32.0));
     let page = PAGE.get();
-    if page != Page::Activity {
-        put(c.subtitle, x, px(52.0), cw, px(34.0));
+    let pe = rescue_view();
+    let mut zones = Zones { bar: NO_RECT, notice: NO_RECT, panel: NO_RECT };
+
+    let links: &[HWND] = match page {
+        Page::Backup => &[c.refresh, c.net_link],
+        Page::Restore | Page::Clone | Page::Repair | Page::Install => &[c.refresh],
+        Page::Images => &[c.rescan, c.add_file, c.net_link],
+        _ => &[],
+    };
+    let mut lx = x + cw + px(10.0);
+    for b in links.iter().rev() {
+        let bw = theme::text_size(*b, &get_text(*b), f.body, 4000).0 + px(20.0);
+        lx -= bw;
+        put(*b, lx, px(20.0), bw, px(28.0));
     }
-    let top = px(94.0);
-    let foot = h - px(20.0) - bh;
-    // Heading of the disk list with "Reload disks" at its right end, then the list down to `end`.
-    let disk_list = |put: &mut dyn FnMut(HWND, i32, i32, i32, i32), y: i32, end: i32| {
-        let rw = width(c.refresh);
-        put(c.disk_label, x, y + px(5.0), cw - rw - gap, px(20.0));
-        put(c.refresh, x + cw - rw, y, rw, px(28.0));
-        put(c.list, x, y + px(36.0), cw, end - y - px(36.0));
+    put(c.title, x, px(16.0), lx - x - gap, px(34.0));
+    let mut top = px(64.0);
+    let note = get_text(c.notice);
+    if !note.is_empty() {
+        let th = theme::text_size(c.notice, &note, f.body, cw - px(24.0)).1;
+        zones.notice = RECT { left: x, top, right: x + cw, bottom: top + th + px(14.0) };
+        put(c.notice, x + px(12.0), top + px(7.0), cw - px(24.0), th);
+        top = zones.notice.bottom + px(14.0);
+    }
+    // The bar, `bar_h` high; returns where the page above it ends.
+    let mut bar = |bar_h: i32| {
+        zones.bar = RECT { left: side, top: h - bar_h, right: w, bottom: h };
+        h - bar_h - px(14.0)
     };
-    // An explanation, centered on the button to its left (at `y`, `bh` high).
-    let beside = |put: &mut dyn FnMut(HWND, i32, i32, i32, i32), n: HWND, nx: i32, y: i32, bh: i32| {
-        let nw = (x + cw - nx).min(px(560.0));
-        let nh = theme::text_size(n, &get_text(n), f.body, nw).1.max(px(16.0));
-        put(n, nx, y + (bh - nh) / 2, nw, nh);
+    // Buttons from the right end of the bar, the main one first; the hint in the room left.
+    let actions = |put: &mut dyn FnMut(HWND, i32, i32, i32, i32), buttons: &[(HWND, i32)]| {
+        let y = h - px(64.0) + (px(64.0) - bh) / 2;
+        let mut bx = x + cw;
+        for (b, bw) in buttons {
+            bx -= bw;
+            put(*b, bx, y, *bw, bh);
+            bx -= gap;
+        }
+        let nw = bx - x - gap;
+        let nh = theme::text_size(c.hint, &get_text(c.hint), f.body, nw).1.clamp(px(16.0), px(52.0));
+        put(c.hint, x, h - px(64.0) + (px(64.0) - nh) / 2, nw, nh);
     };
-    // Main button and the line beside it.
-    let main_button = |put: &mut dyn FnMut(HWND, i32, i32, i32, i32), b: HWND, bw: i32| {
-        put(b, x, foot, bw, bh);
-        beside(put, c.hint, x + bw + px(16.0), foot, bh);
-    };
+    let head = px(26.0);
     match page {
         Page::Backup => {
-            let opt = foot - px(104.0);
-            disk_list(&mut put, top, opt - px(10.0));
-            let nw = width(c.net);
-            put(c.options_label, x, opt + px(5.0), cw - nw - gap, px(20.0));
-            put(c.net, x + cw - nw, opt, nw, px(28.0));
-            let y = opt + px(36.0);
+            let end = bar(px(64.0));
+            let opt = end - px(56.0);
+            put(c.disk_label, x, top, cw, px(20.0));
+            put(c.list, x, top + head, cw, opt - px(12.0) - top - head);
+            put(c.options_label, x, opt, cw, px(20.0));
+            let y = opt + head;
             put(c.format_label, x, y + px(4.0), px(60.0), px(20.0));
-            put(c.format, x + px(60.0), y, px(200.0), px(200.0));
-            put(c.preset_label, x + px(274.0), y + px(4.0), px(82.0), px(20.0));
-            put(c.preset, x + px(356.0), y, px(170.0), px(200.0));
-            put(c.preset_note, x, y + px(32.0), cw, px(20.0));
+            put(c.format, x + px(60.0), y, px(170.0), px(200.0));
+            put(c.preset_label, x + px(246.0), y + px(4.0), px(82.0), px(20.0));
+            put(c.preset, x + px(328.0), y, (cw - px(328.0)).min(px(270.0)), px(200.0));
             // Fixed widths: room for a two-digit disk number, so nothing moves with the selection.
-            main_button(&mut put, c.backup, px(150.0));
+            actions(&mut put, &[(c.backup, px(160.0))]);
         }
         Page::Restore => {
-            put(c.image_label, x, top + px(5.0), cw, px(20.0));
-            let kw = width(c.choose);
-            put(c.image, x, top + px(30.0), cw - kw - px(16.0), px(48.0));
-            put(c.choose, x + cw - kw, top + px(30.0), kw, bh);
-            disk_list(&mut put, top + px(86.0), foot - px(14.0));
-            main_button(&mut put, c.restore, px(180.0));
+            let end = bar(px(64.0));
+            put(c.image_label, x, top, cw, px(20.0));
+            let kw = px(140.0);
+            let tw = cw - kw - px(40.0);
+            let fh = theme::text_size(c.image_facts, &get_text(c.image_facts), f.body, tw).1;
+            let p = RECT { left: x, top: top + head, right: x + cw, bottom: top + head + if a.image.is_some() { px(42.0) + fh } else { px(58.0) } };
+            zones.panel = p;
+            if a.image.is_some() {
+                put(c.image, x + px(12.0), p.top + px(9.0), tw, px(20.0));
+                put(c.image_facts, x + px(12.0), p.top + px(31.0), tw, fh);
+            } else {
+                put(c.image, x + px(12.0), p.top + px(20.0), tw, px(20.0));
+            }
+            put(c.choose, p.right - px(12.0) - kw, (p.top + p.bottom - bh) / 2, kw, bh);
+            let y = p.bottom + px(16.0);
+            put(c.target_label, x, y, cw, px(20.0));
+            put(c.targets, x, y + head, cw, end - y - head);
+            actions(&mut put, &[(c.restore, px(190.0))]);
         }
         Page::Clone => {
-            disk_list(&mut put, top, foot - px(14.0));
-            main_button(&mut put, c.clone, px(150.0));
+            // From left to right, as the data goes.
+            let end = bar(px(64.0));
+            let half = (cw - px(20.0)) / 2;
+            put(c.disk_label, x, top, half, px(20.0));
+            put(c.list, x, top + head, half, end - top - head);
+            put(c.target_label, x + cw - half, top, half, px(20.0));
+            put(c.targets, x + cw - half, top + head, half, end - top - head);
+            actions(&mut put, &[(c.clone, px(220.0))]);
         }
         Page::Install => {
-            disk_list(&mut put, top, foot - px(14.0));
-            main_button(&mut put, c.apply, px(210.0));
+            let end = bar(px(64.0));
+            put(c.target_label, x, top, cw, px(20.0));
+            put(c.targets, x, top + head, cw, end - top - head);
+            actions(&mut put, &[(c.apply, px(220.0))]);
         }
         Page::Images => {
-            // On top: how to find more files. Below the list: what to do with the chosen one.
-            let mut bx = x + cw;
-            for b in [c.net, c.add_file, c.rescan] {
-                bx -= width(b);
-                put(b, bx, top, width(b), px(28.0));
-                bx -= gap;
+            let end = bar(px(64.0));
+            if a.images.is_empty() {
+                put(c.images_note, x, top, cw, px(80.0));
+            } else {
+                put(c.images, x, top, cw, end - top);
             }
-            put(c.images_note, x, top + px(5.0), bx - x, px(20.0));
-            put(c.images, x, top + px(36.0), cw, foot - px(34.0) - top - px(36.0));
-            put(c.hint, x, foot - px(26.0), cw, px(20.0));
-            let mut bx = x;
-            for b in [c.img_restore, c.browse, c.verify, c.import] {
-                put(b, bx, foot, width(b), bh);
-                bx += width(b) + gap;
-            }
+            let other = if MACRIUM.get() { c.import } else { c.browse };
+            actions(&mut put, &[(c.img_restore, px(120.0)), (other, width(c.import).max(width(c.browse))), (c.verify, width(c.verify))]);
         }
         Page::Repair => {
-            let pe = rescue_view();
-            let rows: Vec<(HWND, HWND)> =
-                if pe { vec![(c.repair, c.repair_note), (c.hw, c.hw_note), (c.savedrv, c.savedrv_note)] } else { vec![(c.repair, c.repair_note), (c.hw, c.hw_note)] };
-            let first = h - px(8.0) - rows.len() as i32 * px(44.0);
-            disk_list(&mut put, top, first - px(36.0));
-            put(c.hint, x, first - px(28.0), cw, px(20.0));
-            for (i, (b, n)) in rows.into_iter().enumerate() {
-                let y = first + i as i32 * px(44.0);
-                put(b, x, y, px(190.0), bh);
-                beside(&mut put, n, x + px(206.0), y, bh);
+            let tiles: &[HWND] = if pe { &[c.repair, c.hw, c.savedrv] } else { &[c.repair, c.hw] };
+            let step = px(58.0);
+            let text = get_text(c.hint);
+            let nh = if text.is_empty() { 0 } else { theme::text_size(c.hint, &text, f.body, cw).1 + px(8.0) };
+            let bar_h = px(18.0) + nh + tiles.len() as i32 * step;
+            let end = bar(bar_h);
+            put(c.target_label, x, top, cw, px(20.0));
+            put(c.targets, x, top + head, cw, end - top - head);
+            if nh > 0 {
+                put(c.hint, x, h - bar_h + px(12.0), cw, nh);
+            }
+            for (i, b) in tiles.iter().enumerate() {
+                put(*b, x, h - bar_h + px(12.0) + nh + i as i32 * step, cw, px(52.0));
             }
         }
         Page::Media | Page::Tools => {
-            let pe = rescue_view();
-            let rows: Vec<(HWND, HWND)> = match (page, pe) {
-                (Page::Media, false) => vec![(c.usb, c.usb_note), (c.savedrv, c.savedrv_note), (c.tool, c.tool_note)],
-                (Page::Media, true) => vec![(c.usb, c.usb_note)],
-                (_, false) => vec![(c.net, c.net_note), (c.newvhd, c.newvhd_note), (c.detach, c.detach_note)],
-                (_, true) => vec![(c.net, c.net_note), (c.tool, c.tool_note), (c.newvhd, c.newvhd_note), (c.detach, c.detach_note)],
+            let groups: Vec<(HWND, Vec<HWND>)> = match (page, pe) {
+                (Page::Media, false) => vec![(null_hwnd(), vec![c.usb, c.savedrv, c.tool])],
+                (Page::Media, true) => vec![(null_hwnd(), vec![c.usb])],
+                (_, false) => vec![(c.net_label, vec![c.net]), (c.vhd_label, vec![c.newvhd, c.detach])],
+                (_, true) => vec![(c.net_label, vec![c.net]), (c.vhd_label, vec![c.newvhd, c.detach]), (c.tool_label, vec![c.tool])],
             };
-            for (i, (b, n)) in rows.into_iter().enumerate() {
-                let y = top + i as i32 * px(60.0);
-                put(b, x, y, px(220.0), px(36.0));
-                beside(&mut put, n, x + px(240.0), y, px(36.0));
+            let tw = cw.min(px(720.0));
+            let mut y = top;
+            for (label, tiles) in groups {
+                if !label.is_null() {
+                    put(label, x, y, tw, px(20.0));
+                    y += head;
+                }
+                for b in tiles {
+                    put(b, x, y, tw, px(58.0));
+                    y += px(66.0);
+                }
+                y += px(12.0);
             }
         }
         Page::Activity => {
             let kw = px(100.0);
-            let mut y = px(58.0);
+            let mut y = px(64.0);
             put(c.headline, x, y, cw, px(38.0));
             y += px(44.0);
             if a.job.is_some() {
-                put(c.bar, x, y + px(5.0), cw - kw - px(16.0), px(22.0));
+                put(c.bar, x, y + px(6.0), cw - kw - px(16.0), px(22.0));
                 put(c.cancel, x + cw - kw, y, kw, bh);
-                y += px(42.0);
+                y += px(44.0);
                 put(c.detail, x, y, cw, px(38.0));
-                y += px(48.0);
+                y += px(50.0);
             } else if a.has_result {
                 let text_h = theme::text_size(c.result, &get_text(c.result), f.body, cw - px(30.0)).1;
                 let rh = (text_h + px(14.0)).clamp(px(44.0), ((h - y) / 2).max(px(44.0)));
                 put(c.result, x, y, cw, rh);
-                y += rh + px(14.0);
+                y += rh + px(16.0);
             }
             put(c.log_label, x, y, cw, px(20.0));
             y += px(24.0);
             put(c.log, x, y, cw, h - y - px(20.0));
         }
+    }
+    let old = ZONES.replace(zones);
+    let same = |a: RECT, b: RECT| (a.left, a.top, a.right, a.bottom) == (b.left, b.top, b.right, b.bottom);
+    if !(same(old.bar, zones.bar) && same(old.notice, zones.notice) && same(old.panel, zones.panel)) {
+        unsafe { InvalidateRect(a.hwnd, std::ptr::null(), 1) };
     }
     for child in c.all() {
         match shown.iter().find(|p| p.0 == child) {
@@ -1142,6 +1271,9 @@ fn layout(a: &App) {
             },
         }
     }
+    if page == Page::Images {
+        lv_fill(c.images, dialogs::IMAGE_COLUMNS.len() - 1);
+    }
 }
 
 impl Ctl {
@@ -1149,11 +1281,11 @@ impl Ctl {
         let mut v = self.nav.clone();
         v.extend(&self.groups);
         v.extend([
-            self.brand, self.place, self.title, self.subtitle, self.list, self.refresh, self.hint, self.options_label, self.format_label, self.format, self.preset_label, self.preset,
-            self.preset_note, self.backup, self.clone, self.image_label, self.image, self.choose, self.disk_label, self.restore, self.apply, self.images_note,
-            self.images, self.img_restore, self.browse, self.verify, self.import, self.add_file, self.rescan, self.repair, self.repair_note, self.hw, self.hw_note,
-            self.usb, self.usb_note, self.tool, self.tool_note, self.savedrv, self.savedrv_note, self.net, self.net_note, self.newvhd, self.newvhd_note,
-            self.detach, self.detach_note, self.headline, self.bar, self.cancel, self.detail, self.result, self.log_label, self.log,
+            self.brand, self.place, self.title, self.notice, self.refresh, self.disk_label, self.list, self.target_label, self.targets, self.hint, self.options_label,
+            self.format_label, self.format, self.preset_label, self.preset, self.backup, self.clone, self.image_label, self.image, self.image_facts, self.choose, self.restore,
+            self.apply, self.images_note, self.images, self.img_restore, self.browse, self.verify, self.import, self.add_file, self.rescan, self.net_link, self.repair, self.hw,
+            self.usb, self.tool, self.savedrv, self.net, self.newvhd, self.detach, self.net_label, self.vhd_label, self.tool_label, self.headline, self.bar, self.cancel,
+            self.detail, self.result, self.log_label, self.log,
         ]);
         v
     }
@@ -1161,18 +1293,22 @@ impl Ctl {
     fn set_fonts(&self, hwnd: HWND, scale: f32) {
         let f = theme::fonts(scale);
         set_font_all(hwnd, f.body);
-        for h in [self.brand, self.headline, self.image_label, self.disk_label, self.options_label, self.log_label] {
+        for h in [
+            self.brand, self.headline, self.image_label, self.image, self.disk_label, self.target_label, self.options_label, self.net_label, self.vhd_label, self.tool_label, self.log_label,
+        ] {
             send(h, WM_SETFONT, f.bold as usize, 1);
         }
         send(self.title, WM_SETFONT, f.title as usize, 1);
         send(self.log, WM_SETFONT, mono_font(scale) as usize, 1);
-        send(self.list, LB_SETITEMHEIGHT, 0, (theme::CARD_HEIGHT * scale).round() as isize);
     }
 }
 
 fn create_controls(hwnd: HWND) {
     let scale = dpi_scale(hwnd);
     let pe = rescue_view();
+    // Different card heights: WM_MEASUREITEM.
+    let disk_list =
+        |id: i32| child(hwnd, "LISTBOX", "", WS_TABSTOP | WS_VSCROLL | (LBS_NOTIFY | LBS_OWNERDRAWVARIABLE | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT) as u32, 0, id);
     // Created in tab order: sidebar, then each page from top to bottom.
     let c = Ctl {
         brand: label(hwnd, APP_TITLE),
@@ -1180,62 +1316,58 @@ fn create_controls(hwnd: HWND) {
         nav: PAGES.iter().enumerate().map(|(i, p)| button(hwnd, p.1, ID_NAV + i as i32)).collect(),
         place: label(hwnd, if pe { "Started from rescue USB\nClosing restarts the PC" } else { "Running in Windows" }),
         title: label(hwnd, ""),
-        subtitle: label(hwnd, ""),
-        image_label: label(hwnd, "1.  Choose the backup to restore"),
-        image: label(hwnd, "No backup chosen yet."),
+        notice: label(hwnd, ""),
+        refresh: button(hwnd, "Reload disks", ID_REFRESH),
+        rescan: button(hwnd, "Search again", ID_RESCAN),
+        add_file: button(hwnd, "Add a file...", ID_ADDFILE),
+        net_link: button(hwnd, "Network folder...", ID_NET),
+        image_label: label(hwnd, "Backup"),
+        image: label(hwnd, "No backup chosen"),
+        image_facts: label(hwnd, ""),
         choose: button(hwnd, "Choose backup...", ID_CHOOSE),
         disk_label: label(hwnd, ""),
-        refresh: button(hwnd, "Reload disks", ID_REFRESH),
-        list: child(
-            hwnd,
-            "LISTBOX",
-            "",
-            WS_TABSTOP | WS_VSCROLL | (LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT) as u32,
-            0,
-            ID_LIST,
-        ),
-        options_label: label(hwnd, "2.  Choose how to save it"),
+        list: disk_list(ID_LIST),
+        target_label: label(hwnd, ""),
+        targets: disk_list(ID_TARGETS),
+        options_label: label(hwnd, "Save as"),
         format_label: label(hwnd, "File type:"),
         format: combo(hwnd, ID_FORMAT),
         preset_label: label(hwnd, "Compression:"),
         preset: combo(hwnd, ID_PRESET),
-        preset_note: label(hwnd, ""),
-        backup: button(hwnd, "Back up disk...", ID_BACKUP),
+        images_note: label(hwnd, ""),
+        images: lv_create(hwnd, ID_IMAGES),
         hint: label(hwnd, ""),
+        backup: button(hwnd, "Back up disk...", ID_BACKUP),
         clone: button(hwnd, "Clone disk...", ID_CLONE),
         restore: button(hwnd, "Restore onto disk...", ID_RESTORE),
         apply: button(hwnd, "Install Windows...", ID_APPLY),
-        images_note: label(hwnd, ""),
-        images: lv_create(hwnd, ID_IMAGES),
-        img_restore: button(hwnd, "Restore...", ID_IMG_RESTORE),
-        browse: button(hwnd, "View files inside...", ID_BROWSE),
         verify: button(hwnd, "Check for damage", ID_VERIFY),
+        browse: button(hwnd, "View files inside...", ID_BROWSE),
         import: button(hwnd, "Convert to .cimg...", ID_IMPORT),
-        add_file: button(hwnd, "Add a file...", ID_ADDFILE),
-        rescan: button(hwnd, "Search again", ID_RESCAN),
-        repair: button(hwnd, "Rebuild boot files...", ID_REPAIR),
-        repair_note: label(hwnd, "Try this first: when Windows no longer starts after a restore, a clone or a disk change."),
-        hw: button(hwnd, "Add drivers for this PC...", ID_HW),
-        hw_note: label(hwnd, "When the Windows came from another PC: lets it start with this PC's storage controller and other hardware."),
-        usb: button(hwnd, "Create or update rescue USB...", ID_USB),
-        usb_note: label(hwnd, "Makes a USB stick that starts this PC or another one. There is room for your backups on it, too. Updating an existing rescue stick keeps the backups on it."),
-        savedrv: button(hwnd, "Copy drivers to rescue USB...", ID_SAVEDRV),
-        savedrv_note: label(
+        img_restore: button(hwnd, "Restore...", ID_IMG_RESTORE),
+        repair: button(hwnd, "Rebuild boot files...\tTry this first. For a Windows that stopped starting after a restore, a clone or a disk change", ID_REPAIR),
+        hw: button(hwnd, "Add drivers for this PC...\tFor a Windows that came from another PC", ID_HW),
+        usb: button(hwnd, "Create or update rescue USB...\tStarts a PC whose Windows does not. An update keeps the backups on the stick", ID_USB),
+        savedrv: button(
             hwnd,
             if pe {
-                "Copies the storage and network drivers of the chosen disk's Windows to the rescue stick, for \"Add drivers for this PC\"."
+                "Copy drivers to rescue USB...\tStorage and network drivers of the Windows on the chosen disk, for \"Add drivers for this PC\""
             } else {
-                "Copies this PC's storage and network drivers to the rescue stick, so its disks and network work after starting from the stick."
+                "Copy drivers to rescue USB...\tStorage and network drivers of this PC, so that the stick sees its disks and network"
             },
+            ID_SAVEDRV,
         ),
-        net: button(hwnd, "Connect network folder...", ID_NET),
-        net_note: label(hwnd, "Connects a shared folder on another computer or a NAS, to save backups there or restore from it."),
-        tool: button(hwnd, if pe { "Command prompt" } else { "Create rescue ISO file..." }, ID_TOOL),
-        tool_note: label(hwnd, if pe { "Opens a command window (diskpart, notepad and other tools)." } else { "The same rescue system as a file, for a virtual machine or to write to a stick later." }),
-        newvhd: button(hwnd, "Create a virtual disk...", ID_NEWVHD),
-        newvhd_note: label(hwnd, "Makes an empty disk inside a file (.vhdx). Use it to try a restore or a clone without touching a real disk."),
-        detach: button(hwnd, "Detach a virtual disk...", ID_DETACH),
-        detach_note: label(hwnd, "Closes a virtual disk, also one opened with \"View files inside\". Its file can then be deleted or used in Hyper-V."),
+        net_label: label(hwnd, "Network"),
+        net: button(hwnd, "Connect network folder...\tSave backups to another computer or a NAS, or restore from there", ID_NET),
+        vhd_label: label(hwnd, "Virtual disks"),
+        newvhd: button(hwnd, "Create a virtual disk...\tAn empty disk in a .vhdx file, to try a restore or a clone on", ID_NEWVHD),
+        detach: button(hwnd, "Detach a virtual disk...\tAlso one opened with \"View files inside\". Its file can then be deleted or used in Hyper-V", ID_DETACH),
+        tool_label: label(hwnd, "Rescue environment"),
+        tool: button(
+            hwnd,
+            if pe { "Command prompt\tdiskpart, notepad and other tools" } else { "Create rescue ISO file...\tThe same rescue system as a file, for a virtual machine or to write to a stick later" },
+            ID_TOOL,
+        ),
         headline: label(hwnd, "No task is running."),
         bar: progress_bar(hwnd),
         cancel: button(hwnd, "Stop...", ID_CANCEL),
@@ -1246,39 +1378,49 @@ fn create_controls(hwnd: HWND) {
     };
     let px = |v: f32| (v * scale) as i32;
     lv_columns(c.images, &dialogs::IMAGE_COLUMNS.map(|(n, w)| (n, px(w))));
-    combo_set(c.format, &["Image Rescue (.cimg)".into(), "Macrium Reflect (.mrimg)".into()], 0);
-    combo_set(c.preset, &["Fast".into(), "Balanced".into(), "Maximum (recommended)".into(), "Ultra".into()], 2);
+    combo_set(c.format, &["Image Rescue (.cimg)".into(), "Macrium 8 (.mrimg)".into()], 0);
     set_role(c.brand, Role::SideTitle);
     set_role(c.place, Role::SideMuted);
     for g in &c.groups {
         set_role(*g, Role::SideMuted);
     }
     set_role(c.title, Role::Title);
-    for h in [c.subtitle, c.hint, c.preset_note, c.images_note, c.repair_note, c.hw_note, c.usb_note, c.savedrv_note, c.net_note, c.tool_note, c.newvhd_note, c.detach_note, c.image] {
-        set_role(h, Role::Muted);
+    set_role(c.notice, Role::Notice);
+    set_role(c.hint, Role::BarMuted);
+    set_role(c.image, Role::BarText);
+    set_role(c.image_facts, Role::BarMuted);
+    set_role(c.images_note, Role::Muted);
+    for h in [c.refresh, c.rescan, c.add_file, c.net_link] {
+        set_role(h, Role::Link);
     }
-    for h in [c.backup, c.restore, c.clone, c.apply, c.img_restore, c.usb] {
+    for h in [c.repair, c.hw, c.savedrv, c.net, c.newvhd, c.detach, c.tool] {
+        set_role(h, Role::Tile);
+    }
+    set_role(c.usb, Role::TileMain);
+    for h in [c.backup, c.restore, c.clone, c.apply, c.img_restore, c.choose] {
         set_role(h, Role::Primary);
     }
     c.set_fonts(hwnd, scale);
     if pe {
-        append_line(c.log, "Image Rescue - development build, rescue environment (Windows PE). Restores onto real disks are allowed here; the disk number must be typed to confirm. Closing this window restarts the computer.");
+        append_line(c.log, "Rescue environment (Windows PE). Real disks can be overwritten here; the disk number must be typed to confirm. Closing this window restarts the PC.");
     } else {
-        append_line(c.log, "Image Rescue - development build. On a running Windows, restores are only allowed onto virtual disks (VHD/VHDX); restore real disks from the rescue USB.");
+        append_line(c.log, "Running in Windows. Only virtual disks (VHD/VHDX) can be overwritten; restore real disks from the rescue USB stick.");
     }
     APP.with(|a| {
         *a.borrow_mut() = Some(App { hwnd, c, job: None, scale, image: None, images: Vec::new(), images_loaded: false, images_loading: false, has_result: false })
     });
-    update_preset_note();
+    fill_presets();
     // The rescue stick is booted to restore; on Windows the usual task is a backup.
     set_page(if pe { Page::Restore } else { Page::Backup });
 }
 
 fn on_command(hwnd: HWND, id: i32, code: u32) {
     match id {
-        ID_LIST if code == LBN_SELCHANGE => update_buttons(),
-        ID_FORMAT | ID_PRESET if code == CBN_SELCHANGE => update_preset_note(),
-        ID_LIST | ID_FORMAT | ID_PRESET => {}
+        ID_LIST if code == LBN_SELCHANGE => source_changed(),
+        ID_TARGETS if code == LBN_SELCHANGE => update_buttons(),
+        ID_FORMAT if code == CBN_SELCHANGE => fill_presets(),
+        ID_PRESET if code == CBN_SELCHANGE => PRESET.set(chosen_preset()),
+        ID_LIST | ID_TARGETS | ID_FORMAT | ID_PRESET => {}
         ID_REFRESH => refresh_disks(),
         ID_BACKUP => act_backup(hwnd),
         ID_CLONE => act_clone(hwnd),
@@ -1355,11 +1497,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let side = (SIDEBAR * dpi_scale(hwnd)).round() as i32;
             theme::fill(wp as HDC, &RECT { right: side, ..rc }, theme::SIDE);
             theme::fill(wp as HDC, &RECT { left: side, ..rc }, theme::WHITE);
+            let z = ZONES.get();
+            theme::fill(wp as HDC, &z.notice, theme::NOTICE);
+            theme::fill(wp as HDC, &z.panel, theme::CARD);
+            theme::frame(wp as HDC, &z.panel, theme::LINE, 1);
+            theme::fill(wp as HDC, &z.bar, theme::CARD);
+            theme::fill(wp as HDC, &RECT { bottom: z.bar.top + 1.min(z.bar.bottom), ..z.bar }, theme::LINE);
             1
         }
         WM_DRAWITEM => {
-            if wp == ID_LIST as usize {
+            if wp == ID_LIST as usize || wp == ID_TARGETS as usize {
                 draw_disk(&*(lp as *const DRAWITEMSTRUCT));
+            }
+            1
+        }
+        WM_MEASUREITEM => {
+            let mi = &mut *(lp as *mut MEASUREITEMSTRUCT);
+            let rows = disks();
+            if let Some(r) = rows.get(mi.itemID as usize).filter(|_| mi.CtlID == ID_LIST as u32 || mi.CtlID == ID_TARGETS as u32) {
+                let (locked, note) = card_facts(mi.CtlID, r, &rows);
+                mi.itemHeight = (theme::card_height(locked, !note.is_empty()) * dpi_scale(hwnd)).round() as u32;
             }
             1
         }
@@ -1380,7 +1537,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 a.c.set_fonts(hwnd, a.scale);
             });
             SetWindowPos(hwnd, null_hwnd(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
-            with_app(|a| layout(a));
+            // Cards, lists and columns in the new scale.
+            set_page(PAGE.get());
             0
         }
         WM_NOTIFY => {

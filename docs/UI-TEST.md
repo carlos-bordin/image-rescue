@@ -9,12 +9,12 @@ The older test sheets use the names on the left.
 
 | Older name | Now |
 |--------|-----|
-| Disk list (table) | Disk cards. Grey = cannot be changed; the last line on the card says why |
-| Refresh | "Reload disks", above the disk cards (or F5) |
-| Compression / Format | Back up a disk, step 2 |
+| Disk list (table) | Disk cards. Small and grey = cannot be used there; the second line says why |
+| Refresh | "Reload disks", top right (or F5) |
+| Compression / Format | Back up a disk, "Save as" |
 | Back up disk... | Back up a disk |
-| Clone disk... | Clone a disk (own page) |
-| Restore image to disk... | Restore a backup: 1. choose the backup, 2. choose the disk, "Restore onto disk N..." |
+| Clone disk... | Clone a disk: "Copy from" at the left, "Copy onto" at the right |
+| Restore image to disk... | Restore a backup: "Backup", then "Disk to overwrite", "Restore onto disk N..." |
 | Apply Windows image... | Install Windows (own page) |
 | Images page: Verify / Browse files... / Convert to .cimg... | Backup files: "Check for damage" / "View files inside..." / "Convert to .cimg..." |
 | Import Macrium image... | Backup files: "Convert to .cimg..." |
@@ -22,12 +22,14 @@ The older test sheets use the names on the left.
 | New hardware... | Fix Windows startup: "Add drivers for this PC..." |
 | Rescue media page: Create rescue USB... / Create rescue ISO... | Rescue USB stick: "Create or update rescue USB..." / "Create rescue ISO file..." |
 | Save drivers to stick | "Copy drivers to rescue USB..." on Rescue USB stick (started from the stick: on Fix Windows startup) |
-| Network folder... | "Connect network folder..." on Back up a disk, Backup files and Other tools |
+| Network folder... | "Network folder..." top right on Back up a disk and Backup files; "Connect network folder..." on Other tools |
 | New / Detach test virtual disk... | Other tools: "Create a virtual disk..." / "Detach a virtual disk..." |
 | Command prompt | Other tools (only when started from the rescue stick) |
-| Activity page, progress, Cancel, log, result | Progress and log. The sidebar shows the percentage on every page |
+| Activity page, progress, Cancel, log, result | Progress and log, at the bottom of the sidebar, with the percentage on every page |
 
-Beside each main button a line says what comes next, or why the button is grey.
+Every page is built the same way: side actions top right (blue text), what to choose in the middle,
+and a grey bar at the bottom with what can be done. The line in the bar says what comes next, or why
+the button is grey. Blue marks the disk that is read, red the disk that will be overwritten.
 
 Keyboard: Tab moves, Space presses, arrows choose a disk, F5 reads the disks again.
 
@@ -44,5 +46,8 @@ Keyboard: Tab moves, Space presses, arrows choose a disk, F5 reads the disks aga
    everything is readable and inside the screen. Restore onto the spare disk: typing the disk
    number is still required.
 6. A screen with 125% or 150% scaling, if there is one: nothing is cut off.
-7. Go through the sidebar once without a test sheet: does every name say what you expect to find
+7. Clone a disk: the disk chosen at the left turns grey at the right. The confirmation names both
+   disks at the top ("From", "Onto"); they are the ones you chose.
+8. Choose a disk on "Restore a backup", then open "Install Windows": no disk is chosen there.
+9. Go through the sidebar once without a test sheet: does every name say what you expect to find
    there? Write down the ones that do not.

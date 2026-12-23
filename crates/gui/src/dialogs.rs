@@ -2,7 +2,7 @@
 
 use crate::w::*;
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use wincore::jobs::{fmt_bytes, ClonePrep, RestorePrep};
 use windows_sys::Win32::Foundation::*;
@@ -19,7 +19,7 @@ const ID_BROWSE: i32 = 301;
 const ID_MATCH: i32 = 302;
 const ID_TYPED: i32 = 304;
 const ID_TARGET: i32 = 306;
-/// Clone dialog: no target chosen yet (placeholder entry of the target list).
+/// USB dialog: no stick chosen yet (placeholder entry of the list).
 const NO_TARGET: u32 = u32::MAX;
 const EN_CHANGE: u32 = 0x0300;
 /// A list view row was double-clicked (sent to `Dialog::command`).
@@ -41,6 +41,66 @@ trait Dialog: Any {
 
 thread_local! {
     static DLG: RefCell<Option<Box<dyn Dialog>>> = const { RefCell::new(None) };
+    /// Height of the bar with the buttons.
+    static BAR: Cell<i32> = const { Cell::new(0) };
+}
+
+const REAL_DISK: &str = "This is a real disk. To confirm, type its disk number:";
+
+/// The number of a real disk must be typed before it is written to. The demo build can ask for it
+/// always, to look at the field.
+fn must_type(bus: u32) -> bool {
+    bus != wincore::target::BUS_FILE_BACKED_VIRTUAL || (cfg!(feature = "demo") && std::env::var_os("IR_TYPED").is_some())
+}
+
+/// The controls of the bar at the bottom of a dialog: a warning line, the disk number to type,
+/// and the buttons at the right end.
+#[derive(Default)]
+struct Bar {
+    warn: Option<HWND>,
+    typed: Option<(HWND, HWND)>,
+    /// OK button and its width.
+    ok: Option<(HWND, f32)>,
+    /// "Cancel" or "Close".
+    cancel: Option<HWND>,
+    /// Further button at the left end, and its width.
+    left: Option<(HWND, f32)>,
+}
+
+/// Places the bar and returns where the room above it ends.
+fn place_bar(b: Bar, w: i32, h: i32, s: f32) -> i32 {
+    let px = |v: f32| (v * s) as i32;
+    let m = px(16.0);
+    let bh = px(32.0);
+    let top = h - px(56.0) - if b.warn.is_some() { px(26.0) } else { 0 };
+    BAR.set(h - top);
+    if let Some(l) = b.warn {
+        place(l, m, top + px(11.0), w - 2 * m, px(20.0));
+        theme::set_role(l, Role::BarWarning);
+    }
+    let y = h - px(12.0) - bh;
+    let mut x = w - m;
+    if let Some(c) = b.cancel {
+        x -= px(96.0);
+        place(c, x, y, px(96.0), bh);
+        x -= px(8.0);
+    }
+    if let Some((c, cw)) = b.ok {
+        x -= px(cw);
+        place(c, x, y, px(cw), bh);
+    }
+    if let Some((c, cw)) = b.left {
+        place(c, m, y, px(cw), bh);
+    }
+    if let Some((l, e)) = b.typed {
+        theme::set_role(l, Role::BarText);
+        let ew = px(56.0);
+        // The field stands right after its text.
+        let lw = theme::text_size(l, REAL_DISK, theme::fonts(s).body, 4000).0.min(x - m - ew - px(20.0));
+        place(l, m, y + px(8.0), lw, px(18.0));
+        place(e, m + lw + px(8.0), y + px(4.0), ew, px(24.0));
+    }
+    top - px(12.0)
 }
 
 unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -64,6 +124,16 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
     if msg == WM_COMMAND {
         trace_control(h, wp, lp);
     }
+    if msg == WM_ERASEBKGND {
+        let mut rc: RECT = std::mem::zeroed();
+        GetClientRect(h, &mut rc);
+        let dc = wp as windows_sys::Win32::Graphics::Gdi::HDC;
+        let top = rc.bottom - BAR.get();
+        theme::fill(dc, &RECT { bottom: top, ..rc }, theme::WHITE);
+        theme::fill(dc, &RECT { top, ..rc }, theme::CARD);
+        theme::fill(dc, &RECT { top, bottom: top + 1, ..rc }, theme::LINE);
+        return 1;
+    }
     let handled = DLG.with(|d| {
         let Ok(mut g) = d.try_borrow_mut() else { return None };
         let dlg = g.as_mut()?;
@@ -71,6 +141,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             WM_SIZE => {
                 let s = dpi_scale(h);
                 dlg.layout((lp & 0xFFFF) as i32, ((lp >> 16) & 0xFFFF) as i32, s);
+                unsafe { windows_sys::Win32::Graphics::Gdi::InvalidateRect(h, std::ptr::null(), 1) };
                 Some(0)
             }
             WM_COMMAND => {
@@ -220,11 +291,12 @@ impl Prep {
             Prep::Clone(p) => &mut p.delta,
         }
     }
-    fn target_bus(&self) -> u32 {
+    /// The target as it was read just now.
+    fn target(&self) -> &wincore::disk::DiskInfo {
         match self {
-            Prep::Restore(p) => p.check.disk.bus_type,
-            Prep::MrRestore(p) => p.check.disk.bus_type,
-            Prep::Clone(p) => p.check.disk.bus_type,
+            Prep::Restore(p) => &p.check.disk,
+            Prep::MrRestore(p) => &p.check.disk,
+            Prep::Clone(p) => &p.check.disk,
         }
     }
 }
@@ -232,16 +304,16 @@ impl Prep {
 struct ConfirmRestore {
     src: Src,
     disk: u32,
-    /// Clone only: candidate target disks `(number, label)` for the target combo.
-    targets: Vec<(u32, String)>,
-    target: HWND,
     parts: Vec<(u32, u64, u64, bool)>,
     prep: Option<Prep>,
     result: Option<(Prep, bool, bool)>,
     /// Clone onto a target too small for the layout: OK hands it to the shrink dialog.
     shrink: bool,
     shrink_chosen: Option<u32>,
-    intro: HWND,
+    l_from: HWND,
+    from: HWND,
+    l_onto: HWND,
+    onto: HWND,
     summary: HWND,
     grow_label: HWND,
     grow: HWND,
@@ -279,19 +351,6 @@ impl ConfirmRestore {
     }
 
     fn recompute(&mut self) {
-        if self.disk == NO_TARGET {
-            self.prep = None;
-            set_text(self.summary, "Choose the disk to copy onto in the list above. Everything on it will be erased.");
-            set_text(self.typed, "");
-            enable(self.typed, false);
-            unsafe { ShowWindow(self.typed, SW_HIDE) };
-            set_text(self.typed_label, "");
-            set_text(self.ok, "Clone");
-            enable(self.ok, false);
-            enable(self.delta, false);
-            set_text(self.warn, "");
-            return;
-        }
         let grow = self.grow_choice();
         // Physical targets are allowed only in the rescue environment (WinPE).
         let pe = wincore::pe::is_winpe();
@@ -306,13 +365,18 @@ impl ConfirmRestore {
                 let d = *p.delta_mut();
                 send(self.delta, BM_SETCHECK, d as usize, 0);
                 enable(self.delta, ok);
-                self.need_typed = p.target_bus() != wincore::target::BUS_FILE_BACKED_VIRTUAL;
+                self.need_typed = must_type(p.target().bus_type);
                 let t = p.summary().join("\r\n");
+                set_text(self.onto, &crate::disk_label(p.target()));
+                if let Prep::Clone(c) = &p {
+                    set_text(self.from, &format!("{} (only read)", crate::disk_label(&c.source)));
+                }
                 self.prep = Some(p);
                 (t, ok)
             }
             Err(e) => {
                 self.prep = None;
+                set_text(self.onto, &format!("Disk {}", self.disk));
                 enable(self.delta, false);
                 (format!("Cannot write to disk {}:\r\n{e}", self.disk), false)
             }
@@ -334,7 +398,7 @@ impl ConfirmRestore {
         unsafe { ShowWindow(self.typed, if ok && self.need_typed { SW_SHOW } else { SW_HIDE }) };
         set_text(
             self.typed_label,
-            if self.need_typed { "This is a real disk. To confirm, type its disk number:" } else { "" },
+            if self.need_typed { REAL_DISK } else { "" },
         );
         enable(self.ok, (ok && self.typed_ok()) || self.shrink);
         set_text(
@@ -360,26 +424,32 @@ impl Dialog for ConfirmRestore {
     }
 
     fn fonts(&mut self, s: f32) {
+        for l in [self.from, self.onto] {
+            send(l, WM_SETFONT, theme::fonts(s).bold as usize, 1);
+        }
         send(self.summary, WM_SETFONT, mono_font(s) as usize, 1);
     }
 
     fn create(&mut self, h: HWND) {
-        let intro = match &self.src {
-            Src::Image(img) => format!("Restore {}\r\nonto disk {}. Please check the summary:", img.display(), self.disk),
-            Src::Mrimg(img) => format!("Restore the Macrium image {}\r\ndirectly onto disk {}. Please check the summary:", img.display(), self.disk),
-            Src::Disk(s) => format!("Clone disk {s} (it is only read) onto the target disk chosen below. Please check the summary:"),
-        };
-        self.intro = label(h, &intro);
-        if self.is_clone() {
-            self.target = combo(h, ID_TARGET);
-            let items: Vec<String> = self.targets.iter().map(|t| t.1.clone()).collect();
-            let sel = self.targets.iter().position(|t| t.0 == self.disk).unwrap_or(0);
-            combo_set(self.target, &items, sel);
+        self.l_from = label(h, "From");
+        self.from = path_label(
+            h,
+            &match &self.src {
+                Src::Image(img) => img.display().to_string(),
+                Src::Mrimg(img) => format!("{} (Macrium Reflect)", img.display()),
+                Src::Disk(s) => format!("Disk {s} (only read)"),
+            },
+        );
+        self.l_onto = label(h, "Onto");
+        self.onto = label(h, "");
+        for l in [self.l_from, self.l_onto] {
+            theme::set_role(l, Role::Muted);
         }
+        theme::set_role(self.onto, Role::Warning);
         self.summary = edit(h, "", 0, true);
-        self.grow_label = label(h, "Afterwards, grow this partition into the free space (optional):");
+        self.grow_label = label(h, "Grow a partition into the free space afterwards:");
         self.grow = combo(h, ID_GROW);
-        let mut items = vec!["Do not grow any partition".to_string()];
+        let mut items = vec!["None".to_string()];
         for p in self.parts.iter().filter(|p| p.3) {
             items.push(format!("Partition {} (NTFS, {}, at {})", p.0, fmt_bytes(p.2), fmt_bytes(p.1)));
         }
@@ -405,26 +475,23 @@ impl Dialog for ConfirmRestore {
 
     fn layout(&self, w: i32, h: i32, s: f32) {
         let px = |v: f32| (v * s) as i32;
-        let m = px(12.0);
-        place(self.intro, m, m, w - 2 * m, px(36.0));
-        let mut top = m + px(40.0);
-        if self.is_clone() {
-            place(self.target, m, top, px(560.0), px(300.0));
-            top += px(34.0);
+        let m = px(16.0);
+        for (i, (l, t)) in [(self.l_from, self.from), (self.l_onto, self.onto)].into_iter().enumerate() {
+            let y = m + i as i32 * px(24.0);
+            place(l, m, y + px(1.0), px(44.0), px(18.0));
+            place(t, m + px(48.0), y, w - 2 * m - px(48.0), px(20.0));
         }
-        let bottom = h - m - px(30.0);
-        let sum_bottom = bottom - px(146.0);
-        place(self.summary, m, top, w - 2 * m, sum_bottom - top);
-        place(self.grow_label, m, sum_bottom + px(8.0), w - 2 * m, px(20.0));
-        place(self.grow, m, sum_bottom + px(28.0), px(420.0), px(200.0));
-        place(self.verify, m, sum_bottom + px(60.0), (w - 2 * m) / 2, px(22.0));
-        place(self.typed_label, w / 2, sum_bottom + px(62.0), w / 2 - m - px(90.0), px(22.0));
-        place(self.typed, w - m - px(80.0), sum_bottom + px(58.0), px(80.0), px(24.0));
-        place(self.readback, m, sum_bottom + px(86.0), (w - 2 * m) / 2, px(22.0));
-        place(self.delta, w / 2, sum_bottom + px(86.0), w / 2 - m, px(22.0));
-        place(self.warn, m, sum_bottom + px(114.0), w - 2 * m, px(22.0));
-        place(self.cancel, w - m - px(100.0), bottom, px(100.0), px(30.0));
-        place(self.ok, w - m - px(100.0) - px(8.0) - px(260.0), bottom, px(260.0), px(30.0));
+        let end = place_bar(Bar { warn: Some(self.warn), typed: Some((self.typed_label, self.typed)), ok: Some((self.ok, 230.0)), cancel: Some(self.cancel), left: None }, w, h, s);
+        // Options: checks at the left, the partition to grow at the right.
+        let opt = end - px(72.0);
+        let half = (w - 2 * m) / 2;
+        for (i, c) in [self.verify, self.readback, self.delta].into_iter().enumerate() {
+            place(c, m, opt + i as i32 * px(24.0), half - px(16.0), px(22.0));
+        }
+        place(self.grow_label, m + half, opt + px(2.0), half, px(20.0));
+        place(self.grow, m + half, opt + px(24.0), half, px(200.0));
+        let top = m + px(58.0);
+        place(self.summary, m, top, w - 2 * m, opt - px(12.0) - top);
     }
 
     fn command(&mut self, _h: HWND, id: i32, code: u32) -> bool {
@@ -441,13 +508,6 @@ impl Dialog for ConfirmRestore {
                 false
             }
             ID_GROW if code == CBN_SELCHANGE => {
-                self.recompute();
-                false
-            }
-            ID_TARGET if code == CBN_SELCHANGE => {
-                if let Some(t) = self.targets.get(combo_sel(self.target)) {
-                    self.disk = t.0;
-                }
                 self.recompute();
                 false
             }
@@ -478,19 +538,20 @@ impl Dialog for ConfirmRestore {
     }
 }
 
-fn run_confirm(owner: HWND, title: &str, src: Src, disk: u32, targets: Vec<(u32, String)>, parts: Vec<(u32, u64, u64, bool)>) -> Option<(Option<(Prep, bool, bool)>, Option<u32>)> {
+fn run_confirm(owner: HWND, title: &str, src: Src, disk: u32, parts: Vec<(u32, u64, u64, bool)>) -> Option<(Option<(Prep, bool, bool)>, Option<u32>)> {
     let n = null_hwnd();
     let d = ConfirmRestore {
         src,
         disk,
-        targets,
-        target: n,
         parts,
         prep: None,
         result: None,
         shrink: false,
         shrink_chosen: None,
-        intro: n,
+        l_from: n,
+        from: n,
+        l_onto: n,
+        onto: n,
         summary: n,
         grow_label: n,
         grow: n,
@@ -525,15 +586,15 @@ pub fn confirm_restore(owner: HWND, image: &Path, disk: u32) -> Option<(RestoreP
             return None;
         }
     };
-    match run_confirm(owner, "Confirm restore", Src::Image(image.to_path_buf()), disk, Vec::new(), parts)?.0? {
+    match run_confirm(owner, "Confirm restore", Src::Image(image.to_path_buf()), disk, parts)?.0? {
         (Prep::Restore(p), v, r) => Some((p, v, r)),
         _ => None,
     }
 }
 
-/// Shows the clone summary for disk `source` onto a target chosen in the dialog (`targets`,
-/// first entry preselected). Returns the confirmed plan and whether to use a VSS snapshot.
-pub fn confirm_clone(owner: HWND, source: u32, targets: Vec<(u32, String)>) -> Option<CloneChoice> {
+/// Shows the clone summary for disk `source` onto disk `target`. Returns the confirmed plan and
+/// whether to use a VSS snapshot.
+pub fn confirm_clone(owner: HWND, source: u32, target: u32) -> Option<CloneChoice> {
     let parts = match wincore::jobs::disk_partitions(source) {
         Ok(p) => p,
         Err(e) => {
@@ -541,12 +602,7 @@ pub fn confirm_clone(owner: HWND, source: u32, targets: Vec<(u32, String)>) -> O
             return None;
         }
     };
-    if targets.is_empty() {
-        return None;
-    }
-    let mut list = vec![(NO_TARGET, "Choose the disk to copy onto...".to_string())];
-    list.extend(targets);
-    let (r, shrink) = run_confirm(owner, "Confirm clone", Src::Disk(source), NO_TARGET, list, parts)?;
+    let (r, shrink) = run_confirm(owner, "Confirm clone", Src::Disk(source), target, parts)?;
     if let Some(t) = shrink {
         return Some(CloneChoice::Shrink(t));
     }
@@ -588,9 +644,8 @@ impl Dialog for NewDisk {
         combo_set(self.sector, &["512 bytes (normal)".into(), "4096 bytes (4Kn)".into()], 0);
         self.note = label(
             h,
-            "The disk is created empty and grows as data is written (dynamic VHDX). It is attached to this \
-             computer and appears in the disk list as a restore target. Detach it before using it in a Hyper-V \
-             virtual machine. To restore a backup, the disk must be at least as large as the partitions in the image.",
+            "The file grows as data is written. The disk is attached to this PC and can then be chosen as a disk to overwrite. \
+             To restore a backup it must be at least as large as the partitions in the backup. Detach it before using it in Hyper-V.",
         );
         self.ok = button(h, "Create and attach", ID_OK);
         self.cancel = button(h, "Cancel", ID_CANCEL);
@@ -598,7 +653,7 @@ impl Dialog for NewDisk {
 
     fn layout(&self, w: i32, h: i32, s: f32) {
         let px = |v: f32| (v * s) as i32;
-        let m = px(12.0);
+        let m = px(16.0);
         let lw = px(150.0);
         place(self.l_path, m, m + px(4.0), lw, px(20.0));
         place(self.path, m + lw, m, w - 3 * m - lw - px(100.0), px(24.0));
@@ -610,9 +665,8 @@ impl Dialog for NewDisk {
         let y = y + px(40.0);
         place(self.l_sector, m, y + px(4.0), lw, px(20.0));
         place(self.sector, m + lw, y, px(220.0), px(200.0));
-        place(self.note, m, y + px(40.0), w - 2 * m, px(80.0));
-        place(self.cancel, w - m - px(100.0), h - m - px(30.0), px(100.0), px(30.0));
-        place(self.ok, w - m - px(100.0) - px(8.0) - px(160.0), h - m - px(30.0), px(160.0), px(30.0));
+        place(self.note, m, y + px(44.0), w - 2 * m, px(52.0));
+        place_bar(Bar { ok: Some((self.ok, 160.0)), cancel: Some(self.cancel), ..Bar::default() }, w, h, s);
     }
 
     fn command(&mut self, h: HWND, id: i32, _code: u32) -> bool {
@@ -705,7 +759,7 @@ pub fn new_test_disk(owner: HWND) -> Option<u32> {
         ok: n,
         cancel: n,
     };
-    let any = run_modal(owner, "Create a virtual disk", 760.0, 330.0, Box::new(d));
+    let any = run_modal(owner, "Create a virtual disk", 760.0, 290.0, Box::new(d));
     any.downcast::<NewDisk>().ok().and_then(|c| c.result)
 }
 
@@ -738,14 +792,12 @@ impl Dialog for RescueIso {
         self.drivers = edit(h, "", 0, false);
         self.drv_browse = button(h, "Choose...", ID_DRIVERS);
         self.bootex = checkbox(h, "Use boot files signed with the 2023 Microsoft certificate (only for PCs whose firmware trusts it)", 0, false);
-        self.pcdrv = checkbox(h, "Add this PC's storage and network drivers that Windows PE lacks (so the rescue USB sees this PC's disks and network)", 0, true);
+        self.pcdrv = checkbox(h, "Add this PC's storage and network drivers that Windows PE lacks", 0, true);
         self.note = label(
             h,
-            "The ISO holds Windows PE (from the Windows ADK installed on this computer) with Image Rescue, which starts \
-             automatically. Write it to a USB stick with \"Create or update rescue USB...\" (or Rufus). It boots on UEFI (Secure Boot on or off) \
-             and legacy BIOS PCs.\n\nExtra drivers: a folder with .inf drivers (for example storage or USB drivers a PC \
-             needs) is built into the image. Drivers can also be copied later into the drivers folder on the USB stick.\n\n\
-             Building takes about a minute.",
+            "Needs the Windows ADK on this PC and takes about a minute. The ISO starts UEFI PCs (Secure Boot on or off) and legacy BIOS PCs. \
+             Write it to a stick with \"Create or update rescue USB...\" or Rufus.\n\n\
+             Extra drivers are a folder with .inf files, for example storage or USB drivers a PC needs. They can also be copied into the drivers folder on the stick later.",
         );
         self.ok = button(h, "Create ISO", ID_OK);
         self.cancel = button(h, "Cancel", ID_CANCEL);
@@ -753,7 +805,7 @@ impl Dialog for RescueIso {
 
     fn layout(&self, w: i32, h: i32, s: f32) {
         let px = |v: f32| (v * s) as i32;
-        let m = px(12.0);
+        let m = px(16.0);
         let lw = px(170.0);
         place(self.l_path, m, m + px(4.0), lw, px(20.0));
         place(self.path, m + lw, m, w - 3 * m - lw - px(100.0), px(24.0));
@@ -765,9 +817,8 @@ impl Dialog for RescueIso {
         let y = y + px(40.0);
         place(self.bootex, m, y, w - 2 * m, px(24.0));
         place(self.pcdrv, m, y + px(28.0), w - 2 * m, px(24.0));
-        place(self.note, m, y + px(64.0), w - 2 * m, px(130.0));
-        place(self.cancel, w - m - px(100.0), h - m - px(30.0), px(100.0), px(30.0));
-        place(self.ok, w - m - px(100.0) - px(8.0) - px(140.0), h - m - px(30.0), px(140.0), px(30.0));
+        place(self.note, m, y + px(64.0), w - 2 * m, px(90.0));
+        place_bar(Bar { ok: Some((self.ok, 140.0)), cancel: Some(self.cancel), ..Bar::default() }, w, h, s);
     }
 
     fn command(&mut self, h: HWND, id: i32, _code: u32) -> bool {
@@ -842,7 +893,7 @@ pub fn rescue_iso(owner: HWND) -> Option<wincore::rescue::RescueOptions> {
         ok: n,
         cancel: n,
     };
-    let any = run_modal(owner, "Create rescue ISO file", 760.0, 410.0, Box::new(d));
+    let any = run_modal(owner, "Create rescue ISO file", 760.0, 350.0, Box::new(d));
     any.downcast::<RescueIso>().ok().and_then(|c| c.result)
 }
 
@@ -900,7 +951,7 @@ impl ApplyWim {
             (Some(w), Some(img)) => match wincore::wim::prepare_apply(w, img.index, self.disk, wincore::pe::is_winpe()) {
                 Ok(p) => {
                     let ok = !p.refused();
-                    self.need_typed = p.check.disk.bus_type != wincore::target::BUS_FILE_BACKED_VIRTUAL;
+                    self.need_typed = must_type(p.check.disk.bus_type);
                     let t = p.summary().join("\r\n");
                     self.prep = Some(p);
                     (t, ok)
@@ -911,7 +962,8 @@ impl ApplyWim {
         };
         set_text(self.summary, &text);
         enable(self.typed, ok && self.need_typed);
-        set_text(self.typed_label, if ok && self.need_typed { "This is a real disk. To confirm, type its disk number:" } else { "" });
+        unsafe { ShowWindow(self.typed, if ok && self.need_typed { SW_SHOW } else { SW_HIDE }) };
+        set_text(self.typed_label, if ok && self.need_typed { REAL_DISK } else { "" });
         set_text(
             self.warn,
             &if ok {
@@ -934,10 +986,10 @@ impl Dialog for ApplyWim {
     }
 
     fn create(&mut self, h: HWND) {
-        self.l_file = label(h, "Windows file (.wim / .esd):");
+        self.l_file = label(h, "Windows file (.wim, .esd):");
         self.file = edit(h, "", 0, false);
         self.browse = button(h, "Choose...", ID_BROWSE);
-        self.l_edition = label(h, "Edition / image:");
+        self.l_edition = label(h, "Edition:");
         self.edition = combo(h, ID_EDITION);
         self.summary = edit(h, "", 0, true);
         self.typed_label = label(h, "");
@@ -951,7 +1003,7 @@ impl Dialog for ApplyWim {
 
     fn layout(&self, w: i32, h: i32, s: f32) {
         let px = |v: f32| (v * s) as i32;
-        let m = px(12.0);
+        let m = px(16.0);
         let lw = px(190.0);
         place(self.l_file, m, m + px(4.0), lw, px(20.0));
         place(self.file, m + lw, m, w - 3 * m - lw - px(100.0), px(24.0));
@@ -960,13 +1012,8 @@ impl Dialog for ApplyWim {
         place(self.l_edition, m, y + px(4.0), lw, px(20.0));
         place(self.edition, m + lw, y, w - 2 * m - lw, px(300.0));
         let top = y + px(38.0);
-        let bottom = h - m - px(30.0);
-        place(self.summary, m, top, w - 2 * m, bottom - px(70.0) - top);
-        place(self.typed_label, m, bottom - px(60.0), w - 2 * m - px(90.0), px(22.0));
-        place(self.typed, w - m - px(80.0), bottom - px(64.0), px(80.0), px(24.0));
-        place(self.warn, m, bottom - px(30.0), w - 2 * m, px(22.0));
-        place(self.cancel, w - m - px(100.0), bottom, px(100.0), px(30.0));
-        place(self.ok, w - m - px(100.0) - px(8.0) - px(220.0), bottom, px(220.0), px(30.0));
+        let end = place_bar(Bar { warn: Some(self.warn), typed: Some((self.typed_label, self.typed)), ok: Some((self.ok, 230.0)), cancel: Some(self.cancel), left: None }, w, h, s);
+        place(self.summary, m, top, w - 2 * m, end - top);
     }
 
     fn command(&mut self, h: HWND, id: i32, code: u32) -> bool {
@@ -1073,7 +1120,7 @@ impl Dialog for RepairBoot {
         self.cancel = button(h, "Cancel", ID_CANCEL);
         let text = match wincore::wim::prepare_boot_repair(self.disk, wincore::pe::is_winpe()) {
             Ok(p) => {
-                self.need_typed = p.check.disk.bus_type != wincore::target::BUS_FILE_BACKED_VIRTUAL;
+                self.need_typed = must_type(p.check.disk.bus_type);
                 let t = p.summary().join("\r\n");
                 self.prep = Some(p);
                 t
@@ -1086,19 +1133,15 @@ impl Dialog for RepairBoot {
             unsafe { ShowWindow(self.typed, SW_HIDE) };
         }
         enable(self.typed, ok && self.need_typed);
-        set_text(self.typed_label, if ok && self.need_typed { "This is a real disk. To confirm, type its disk number:" } else { "" });
+        set_text(self.typed_label, if ok && self.need_typed { REAL_DISK } else { "" });
         enable(self.ok, ok && self.typed_ok());
     }
 
     fn layout(&self, w: i32, h: i32, s: f32) {
         let px = |v: f32| (v * s) as i32;
-        let m = px(12.0);
-        let bottom = h - m - px(30.0);
-        place(self.summary, m, m, w - 2 * m, bottom - px(40.0) - m);
-        place(self.typed_label, m, bottom - px(30.0), w - 2 * m - px(90.0), px(22.0));
-        place(self.typed, w - m - px(80.0), bottom - px(34.0), px(80.0), px(24.0));
-        place(self.cancel, w - m - px(100.0), bottom, px(100.0), px(30.0));
-        place(self.ok, w - m - px(100.0) - px(8.0) - px(240.0), bottom, px(240.0), px(30.0));
+        let m = px(16.0);
+        let end = place_bar(Bar { typed: Some((self.typed_label, self.typed)), ok: Some((self.ok, 220.0)), cancel: Some(self.cancel), ..Bar::default() }, w, h, s);
+        place(self.summary, m, m, w - 2 * m, end - m);
     }
 
     fn command(&mut self, _h: HWND, id: i32, code: u32) -> bool {
@@ -1166,13 +1209,11 @@ impl Dialog for BitLockerUnlock {
 
     fn layout(&self, w: i32, h: i32, s: f32) {
         let px = |v: f32| (v * s) as i32;
-        let m = px(12.0);
+        let m = px(16.0);
         place(self.intro, m, m, w - 2 * m, px(96.0));
         place(self.key, m, m + px(104.0), w - 2 * m, px(26.0));
         place(self.status, m, m + px(138.0), w - 2 * m, px(48.0));
-        let bottom = h - m - px(30.0);
-        place(self.cancel, w - m - px(100.0), bottom, px(100.0), px(30.0));
-        place(self.ok, w - m - px(208.0), bottom, px(100.0), px(30.0));
+        place_bar(Bar { ok: Some((self.ok, 100.0)), cancel: Some(self.cancel), ..Bar::default() }, w, h, s);
     }
 
     fn command(&mut self, _h: HWND, id: i32, _code: u32) -> bool {
@@ -1236,6 +1277,7 @@ struct ShrinkRestore {
     readback: HWND,
     typed_label: HWND,
     typed: HWND,
+    warn: HWND,
     ok: HWND,
     cancel: HWND,
 }
@@ -1263,6 +1305,7 @@ impl Dialog for ShrinkRestore {
         self.readback = checkbox(h, "Read the disk back afterwards and compare (recommended)", 0, true);
         self.typed_label = label(h, "");
         self.typed = edit(h, "", ID_TYPED, false);
+        self.warn = label(h, "");
         let clone = matches!(self.src, wincore::shrink::ShrinkSource::Disk(_));
         self.ok = button(h, &format!("Shrink and {} to disk {}", if clone { "clone" } else { "restore" }, self.disk), ID_OK);
         self.cancel = button(h, "Cancel", ID_CANCEL);
@@ -1276,10 +1319,10 @@ impl Dialog for ShrinkRestore {
         );
         match wincore::shrink::prepare_shrink(&self.src, self.disk, None, None, wincore::pe::is_winpe()) {
             Ok(p) => {
-                self.need_typed = p.check.disk.bus_type != wincore::target::BUS_FILE_BACKED_VIRTUAL;
+                self.need_typed = must_type(p.check.disk.bus_type);
                 text.push_str(&p.summary().join("\r\n"));
                 if !p.refused() {
-                    text.push_str(&format!("\r\n\r\nEVERYTHING ON DISK {} WILL BE OVERWRITTEN (in the last step; until then it is not touched).", self.disk));
+                    set_text(self.warn, &format!("Everything currently on disk {} will be overwritten, in the last step. This cannot be undone.", self.disk));
                 }
                 self.prep = Some(p);
             }
@@ -1291,20 +1334,16 @@ impl Dialog for ShrinkRestore {
             unsafe { ShowWindow(self.typed, SW_HIDE) };
         }
         enable(self.typed, ok && self.need_typed);
-        set_text(self.typed_label, if ok && self.need_typed { "This is a real disk. To confirm, type its disk number:" } else { "" });
+        set_text(self.typed_label, if ok && self.need_typed { REAL_DISK } else { "" });
         enable(self.ok, ok && self.typed_ok());
     }
 
     fn layout(&self, w: i32, h: i32, s: f32) {
         let px = |v: f32| (v * s) as i32;
-        let m = px(12.0);
-        let bottom = h - m - px(30.0);
-        place(self.summary, m, m, w - 2 * m, bottom - px(72.0) - m);
-        place(self.readback, m, bottom - px(66.0), w - 2 * m, px(22.0));
-        place(self.typed_label, m, bottom - px(30.0), w - 2 * m - px(90.0), px(22.0));
-        place(self.typed, w - m - px(80.0), bottom - px(34.0), px(80.0), px(24.0));
-        place(self.cancel, w - m - px(100.0), bottom, px(100.0), px(30.0));
-        place(self.ok, w - m - px(100.0) - px(8.0) - px(260.0), bottom, px(260.0), px(30.0));
+        let m = px(16.0);
+        let end = place_bar(Bar { warn: Some(self.warn), typed: Some((self.typed_label, self.typed)), ok: Some((self.ok, 230.0)), cancel: Some(self.cancel), left: None }, w, h, s);
+        place(self.readback, m, end - px(22.0), w - 2 * m, px(22.0));
+        place(self.summary, m, m, w - 2 * m, end - px(32.0) - m);
     }
 
     fn command(&mut self, _h: HWND, id: i32, code: u32) -> bool {
@@ -1335,8 +1374,8 @@ impl Dialog for ShrinkRestore {
 pub fn shrink_restore(owner: HWND, src: wincore::shrink::ShrinkSource, disk: u32) -> Option<(wincore::shrink::ShrinkPrep, bool)> {
     let n = null_hwnd();
     let title = if matches!(src, wincore::shrink::ShrinkSource::Disk(_)) { "Clone onto a smaller disk" } else { "Restore onto a smaller disk" };
-    let d = ShrinkRestore { src, disk, prep: None, result: None, need_typed: false, summary: n, readback: n, typed_label: n, typed: n, ok: n, cancel: n };
-    let any = run_modal(owner, title, 860.0, 440.0, Box::new(d));
+    let d = ShrinkRestore { src, disk, prep: None, result: None, need_typed: false, summary: n, readback: n, typed_label: n, typed: n, warn: n, ok: n, cancel: n };
+    let any = run_modal(owner, title, 860.0, 470.0, Box::new(d));
     any.downcast::<ShrinkRestore>().ok().and_then(|c| c.result)
 }
 
@@ -1351,6 +1390,7 @@ const ID_USB_DRIVERS: i32 = 310;
 const ID_UPDATE: i32 = 316;
 
 struct UsbWriter {
+    h: HWND,
     targets: Vec<(u32, String)>,
     iso: Option<PathBuf>,
     /// None = the media can be built here; Some(why) = it cannot (ISO only).
@@ -1377,6 +1417,8 @@ struct UsbWriter {
     update: HWND,
     /// Disk the update box was last set for (it defaults to on for an existing stick).
     update_for: Option<u32>,
+    /// The chosen disk is an existing rescue stick.
+    stick: bool,
     summary: HWND,
     typed_label: HWND,
     typed: HWND,
@@ -1427,14 +1469,9 @@ impl UsbWriter {
             self.update_for = self.disk();
             let stick = self.disk().is_some_and(|n| wincore::usb::existing_stick(n).is_ok());
             send(self.update, BM_SETCHECK, stick as usize, 0);
-            enable(self.update, stick);
+            self.stick = stick;
         }
         let upd = checked(self.update);
-        enable(self.data, !upd);
-        let b = self.building();
-        for (c, on) in [(self.file, !b), (self.browse, !b), (self.bootex, b), (self.pcdrv, b), (self.drivers, b), (self.drv_browse, b)] {
-            enable(c, on);
-        }
         let src = self.source_now();
         let text = match (&src, self.disk()) {
             (None, _) => "Choose the rescue ISO (ImageRescue-rescue.iso).".to_string(),
@@ -1447,7 +1484,7 @@ impl UsbWriter {
             }
             (Some(src), Some(n)) => match if upd { wincore::usb::prepare_usb_update(src, n, true) } else { wincore::usb::prepare_usb(src, n, checked(self.data), true) } {
                 Ok(p) => {
-                    self.need_typed = p.check.disk.bus_type != wincore::target::BUS_FILE_BACKED_VIRTUAL;
+                    self.need_typed = must_type(p.check.disk.bus_type);
                     let t = p.summary().join("\r\n");
                     self.prep = Some(p);
                     t
@@ -1476,6 +1513,10 @@ impl UsbWriter {
             _ => "Write".to_string(),
         });
         enable(self.ok, ok && self.typed_ok());
+        // Other choices, other controls.
+        let mut rc: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(self.h, &mut rc) };
+        self.layout(rc.right, rc.bottom, dpi_scale(self.h));
     }
 }
 
@@ -1489,12 +1530,19 @@ impl Dialog for UsbWriter {
     }
 
     fn create(&mut self, h: HWND) {
+        self.h = h;
+        self.l_target = label(h, "USB stick:");
+        self.target = combo(h, ID_TARGET);
+        let items: Vec<String> = self.targets.iter().map(|t| t.1.clone()).collect();
+        combo_set(self.target, &items, 0);
+        self.update = checkbox(h, "Existing rescue stick: keep its backups and drivers, replace only the rescue files", ID_UPDATE, false);
+        self.data = checkbox(h, "Use the rest of the stick for backups (NTFS partition \"Images\")", ID_DATA, true);
         self.l_source = label(h, "Rescue system:");
         self.source = combo(h, ID_SOURCE);
         let build = if self.winre_base {
-            "Build it now from this PC's Windows Recovery Environment (the Windows ADK is not installed)"
+            "Build it from this PC's Windows Recovery Environment (the Windows ADK is not installed)"
         } else {
-            "Build it now from the Windows ADK (no ISO needed)"
+            "Build it from the Windows ADK"
         };
         let mut items = vec![build.to_string(), "Copy it from a rescue ISO file".to_string()];
         if let Some(why) = &self.no_build {
@@ -1502,19 +1550,13 @@ impl Dialog for UsbWriter {
         }
         combo_set(self.source, &items, 0);
         self.bootex = checkbox(h, "Use boot files signed with the 2023 Microsoft certificate (only for PCs whose firmware trusts it)", ID_BOOTEX, false);
-        self.pcdrv = checkbox(h, "Add this PC's storage and network drivers that Windows PE lacks (so the rescue USB sees this PC's disks and network)", ID_PCDRV, true);
+        self.pcdrv = checkbox(h, "Add this PC's storage and network drivers that Windows PE lacks", ID_PCDRV, true);
         self.l_drv = label(h, "Extra drivers:");
         self.drivers = edit(h, "", 0, false);
         self.drv_browse = button(h, "Choose...", ID_USB_DRIVERS);
         self.l_file = label(h, "Rescue ISO:");
         self.file = edit(h, "", 0, false);
         self.browse = button(h, "Choose...", ID_BROWSE);
-        self.l_target = label(h, "USB stick:");
-        self.target = combo(h, ID_TARGET);
-        let items: Vec<String> = self.targets.iter().map(|t| t.1.clone()).collect();
-        combo_set(self.target, &items, 0);
-        self.data = checkbox(h, "Use the rest of the stick for an NTFS partition \"Images\" (to keep backups on the stick)", ID_DATA, true);
-        self.update = checkbox(h, "Existing Image Rescue stick: keep its Images partition and drivers, replace only the rescue files", ID_UPDATE, false);
         self.summary = edit(h, "", 0, true);
         self.typed_label = label(h, "");
         self.typed = edit(h, "", ID_TYPED, false);
@@ -1530,37 +1572,36 @@ impl Dialog for UsbWriter {
 
     fn layout(&self, w: i32, h: i32, s: f32) {
         let px = |v: f32| (v * s) as i32;
-        let m = px(12.0);
+        let m = px(16.0);
         let lw = px(110.0);
-        place(self.l_source, m, m + px(4.0), lw, px(20.0));
-        place(self.source, m + lw, m, w - 2 * m - lw, px(200.0));
-        let y = m + px(34.0);
-        place(self.bootex, m + lw, y, w - 2 * m - lw, px(22.0));
-        let y = y + px(28.0);
-        place(self.pcdrv, m + lw, y, w - 2 * m - lw, px(22.0));
-        let y = y + px(28.0);
-        place(self.l_drv, m + lw, y + px(4.0), px(100.0), px(20.0));
-        place(self.drivers, m + lw + px(100.0), y, w - 3 * m - lw - px(200.0), px(24.0));
-        place(self.drv_browse, w - m - px(100.0), y - px(1.0), px(100.0), px(27.0));
-        let y = y + px(34.0);
-        place(self.l_file, m, y + px(4.0), lw, px(20.0));
-        place(self.file, m + lw, y, w - 3 * m - lw - px(100.0), px(24.0));
-        place(self.browse, w - m - px(100.0), y - px(1.0), px(100.0), px(27.0));
-        let y = y + px(38.0);
-        place(self.l_target, m, y + px(4.0), lw, px(20.0));
-        place(self.target, m + lw, y, w - 2 * m - lw, px(300.0));
-        let y = y + px(34.0);
-        place(self.data, m, y, w - 2 * m, px(22.0));
-        let y = y + px(26.0);
-        place(self.update, m, y, w - 2 * m, px(22.0));
-        let top = y + px(30.0);
-        let bottom = h - m - px(30.0);
-        place(self.summary, m, top, w - 2 * m, bottom - px(70.0) - top);
-        place(self.typed_label, m, bottom - px(60.0), w - 2 * m - px(90.0), px(22.0));
-        place(self.typed, w - m - px(80.0), bottom - px(64.0), px(80.0), px(24.0));
-        place(self.warn, m, bottom - px(30.0), w - 2 * m, px(22.0));
-        place(self.cancel, w - m - px(100.0), bottom, px(100.0), px(30.0));
-        place(self.ok, w - m - px(100.0) - px(8.0) - px(220.0), bottom, px(220.0), px(30.0));
+        let fw = w - 2 * m - lw;
+        let (b, upd) = (self.building(), checked(self.update));
+        // The stick and what stays on it, then the rescue system: only the rows that apply.
+        let mut y = m;
+        let mut row = |on: bool, step: f32, cells: &[(HWND, i32, i32, i32, i32)]| {
+            for &(c, x, dy, cw, ch) in cells {
+                if on {
+                    place(c, x, y + dy, cw, ch);
+                }
+                unsafe { ShowWindow(c, if on { SW_SHOWNA } else { SW_HIDE }) };
+            }
+            if on {
+                y += px(step);
+            }
+        };
+        let (x, bw) = (m + lw, px(100.0));
+        row(true, 32.0, &[(self.l_target, m, px(4.0), lw, px(20.0)), (self.target, x, 0, fw, px(300.0))]);
+        row(self.stick, 24.0, &[(self.update, x, 0, fw, px(22.0))]);
+        row(!upd, 24.0, &[(self.data, x, 0, fw, px(22.0))]);
+        row(true, 10.0, &[]);
+        row(true, 32.0, &[(self.l_source, m, px(4.0), lw, px(20.0)), (self.source, x, 0, fw, px(200.0))]);
+        row(b, 24.0, &[(self.pcdrv, x, 0, fw, px(22.0))]);
+        row(b, 28.0, &[(self.bootex, x, 0, fw, px(22.0))]);
+        row(b, 32.0, &[(self.l_drv, m, px(4.0), lw, px(20.0)), (self.drivers, x, 0, fw - bw - px(8.0), px(24.0)), (self.drv_browse, w - m - bw, -1, bw, px(27.0))]);
+        row(!b, 32.0, &[(self.l_file, m, px(4.0), lw, px(20.0)), (self.file, x, 0, fw - bw - px(8.0), px(24.0)), (self.browse, w - m - bw, -1, bw, px(27.0))]);
+        let top = y + px(8.0);
+        let end = place_bar(Bar { warn: Some(self.warn), typed: Some((self.typed_label, self.typed)), ok: Some((self.ok, 230.0)), cancel: Some(self.cancel), left: None }, w, h, s);
+        place(self.summary, m, top, w - 2 * m, end - top);
     }
 
     fn command(&mut self, h: HWND, id: i32, code: u32) -> bool {
@@ -1635,6 +1676,7 @@ pub fn rescue_usb(owner: HWND, iso: Option<PathBuf>, targets: Vec<(u32, String)>
         adk.err().map(|e| e.split(". ").next().unwrap_or(&e).trim_end_matches('.').to_string())
     };
     let d = UsbWriter {
+        h: n,
         targets: list,
         iso,
         no_build,
@@ -1657,6 +1699,7 @@ pub fn rescue_usb(owner: HWND, iso: Option<PathBuf>, targets: Vec<(u32, String)>
         data: n,
         update: n,
         update_for: Some(u32::MAX),
+        stick: false,
         summary: n,
         typed_label: n,
         typed: n,
@@ -1664,7 +1707,7 @@ pub fn rescue_usb(owner: HWND, iso: Option<PathBuf>, targets: Vec<(u32, String)>
         ok: n,
         cancel: n,
     };
-    let any = run_modal(owner, "Create a rescue USB stick", 900.0, 740.0, Box::new(d));
+    let any = run_modal(owner, "Create or update a rescue USB stick", 900.0, 640.0, Box::new(d));
     any.downcast::<UsbWriter>().ok().and_then(|c| c.result)
 }
 
@@ -1677,7 +1720,7 @@ pub fn confirm_mrimg_restore(owner: HWND, image: &Path, disk: u32) -> Option<(wi
             return None;
         }
     };
-    match run_confirm(owner, "Confirm restore", Src::Mrimg(image.to_path_buf()), disk, Vec::new(), parts)?.0? {
+    match run_confirm(owner, "Confirm restore", Src::Mrimg(image.to_path_buf()), disk, parts)?.0? {
         (Prep::MrRestore(p), v, r) => Some((p, v, r)),
         _ => None,
     }
@@ -1717,7 +1760,7 @@ impl NewHardware {
         set_text(self.drv, &self.drivers.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "(none)".into()));
         let text = match wincore::redeploy::prepare_hw(self.disk, self.drivers.as_deref(), wincore::pe::is_winpe()) {
             Ok(p) => {
-                self.need_typed = p.check.disk.bus_type != wincore::target::BUS_FILE_BACKED_VIRTUAL;
+                self.need_typed = must_type(p.check.disk.bus_type);
                 let t = p.summary().join("\r\n");
                 self.prep = Some(p);
                 t
@@ -1729,7 +1772,7 @@ impl NewHardware {
         unsafe { ShowWindow(self.typed, if ok && self.need_typed { SW_SHOW } else { SW_HIDE }) };
         set_text(self.typed, "");
         enable(self.typed, ok && self.need_typed);
-        set_text(self.typed_label, if ok && self.need_typed { "This is a real disk. To confirm, type its disk number:" } else { "" });
+        set_text(self.typed_label, if ok && self.need_typed { REAL_DISK } else { "" });
         enable(self.ok, ok && self.typed_ok());
     }
 }
@@ -1755,19 +1798,15 @@ impl Dialog for NewHardware {
 
     fn layout(&self, w: i32, h: i32, s: f32) {
         let px = |v: f32| (v * s) as i32;
-        let m = px(12.0);
+        let m = px(16.0);
         let lw = px(110.0);
         place(self.l_drv, m, m + px(4.0), lw, px(20.0));
         place(self.drv, m + lw, m, w - 4 * m - lw - px(180.0), px(24.0));
         place(self.drv_browse, w - 2 * m - px(180.0), m - px(1.0), px(100.0), px(27.0));
         place(self.drv_clear, w - m - px(80.0), m - px(1.0), px(80.0), px(27.0));
         let top = m + px(36.0);
-        let bottom = h - m - px(30.0);
-        place(self.summary, m, top, w - 2 * m, bottom - px(40.0) - top);
-        place(self.typed_label, m, bottom - px(30.0), w - 2 * m - px(90.0), px(22.0));
-        place(self.typed, w - m - px(80.0), bottom - px(34.0), px(80.0), px(24.0));
-        place(self.cancel, w - m - px(100.0), bottom, px(100.0), px(30.0));
-        place(self.ok, w - m - px(100.0) - px(8.0) - px(260.0), bottom, px(260.0), px(30.0));
+        let end = place_bar(Bar { typed: Some((self.typed_label, self.typed)), ok: Some((self.ok, 180.0)), cancel: Some(self.cancel), ..Bar::default() }, w, h, s);
+        place(self.summary, m, top, w - 2 * m, end - top);
     }
 
     fn command(&mut self, h: HWND, id: i32, code: u32) -> bool {
@@ -1850,7 +1889,10 @@ struct NetworkFolder {
     letter: HWND,
     letters: Vec<char>,
     connect: HWND,
-    summary: HWND,
+    /// Under the fields: how to fill them in.
+    note: HWND,
+    /// What the last clicks did.
+    status: HWND,
     l_drives: HWND,
     drives: HWND,
     mapped: Vec<(String, String)>,
@@ -1869,35 +1911,14 @@ impl NetworkFolder {
         let items: Vec<String> = self.mapped.iter().map(|(l, r)| format!("{l}  {r}")).collect();
         combo_set(self.drives, &items, 0);
         enable(self.disconnect, !self.mapped.is_empty());
-        let mut t = String::from(
-            "Connect a shared folder of a NAS or another PC as a drive letter; backups can then be saved to it and images restored from it.\r\n\r\n\
-             Network folder: \\\\server\\share (or \\\\192.168.1.10\\share). User name: as the server knows it, e.g. nas\\backup or user@domain; leave it empty for a share without password.\r\n\r\n",
-        );
-        if wincore::pe::is_winpe() {
-            t.push_str("Rescue environment: the network needs a cable (or a driver for this PC's network adapter on the rescue media; Wi-Fi is not supported).\r\n\r\n");
-        } else {
-            t.push_str("Note: drives mapped in Explorer are not visible to Image Rescue (it runs as administrator); connect them here.\r\n\r\n");
-        }
         if self.mapped.is_empty() {
-            t.push_str("Network drives: none\r\n");
-        } else {
-            t.push_str("Network drives:\r\n");
-            for (l, r) in &self.mapped {
-                t.push_str(&format!("  {l}  {r}\r\n"));
-            }
+            combo_set(self.drives, &["None".into()], 0);
         }
-        for l in &self.log {
-            t.push_str(&format!("\r\n{l}"));
-        }
-        set_text(self.summary, &t);
+        set_text(self.status, &self.log[self.log.len().saturating_sub(2)..].join("\n"));
     }
 }
 
 impl Dialog for NetworkFolder {
-    fn fonts(&mut self, s: f32) {
-        send(self.summary, WM_SETFONT, mono_font(s) as usize, 1);
-    }
-
     fn create(&mut self, h: HWND) {
         self.l_unc = label(h, "Network folder:");
         self.unc = edit(h, "\\\\", 0, false);
@@ -1908,8 +1929,22 @@ impl Dialog for NetworkFolder {
         self.l_letter = label(h, "Drive letter:");
         self.letter = combo(h, 0);
         self.connect = button(h, "Connect", ID_NET_CONNECT);
-        self.summary = edit(h, "", 0, true);
-        self.l_drives = label(h, "Disconnect:");
+        theme::set_role(self.connect, Role::Primary);
+        self.note = label(
+            h,
+            &format!(
+                "Network folder: \\\\server\\share or \\\\192.168.1.10\\share. User name: as the server knows it, e.g. nas\\backup or user@domain; empty for a share without password.\n{}",
+                if wincore::pe::is_winpe() {
+                    "The network needs a cable, or a driver for this PC's network adapter on the rescue stick. Wi-Fi is not supported."
+                } else {
+                    "Drives mapped in Explorer are not visible here, because Image Rescue runs as administrator."
+                }
+            ),
+        );
+        theme::set_role(self.note, Role::Muted);
+        self.status = label(h, "");
+        theme::set_role(self.status, Role::Good);
+        self.l_drives = label(h, "Connected:");
         self.drives = combo(h, 0);
         self.disconnect = button(h, "Disconnect", ID_NET_DISCONNECT);
         self.close = button(h, "Close", ID_CANCEL);
@@ -1918,7 +1953,7 @@ impl Dialog for NetworkFolder {
 
     fn layout(&self, w: i32, h: i32, s: f32) {
         let px = |v: f32| (v * s) as i32;
-        let m = px(12.0);
+        let m = px(16.0);
         let lw = px(110.0);
         let row = px(32.0);
         let half = (w - 2 * m - 2 * lw - px(12.0)) / 2;
@@ -1931,13 +1966,14 @@ impl Dialog for NetworkFolder {
         place(self.l_letter, m, m + 2 * row + px(4.0), lw, px(20.0));
         place(self.letter, m + lw, m + 2 * row, px(120.0), px(300.0));
         place(self.connect, w - m - px(140.0), m + 2 * row - px(1.0), px(140.0), px(28.0));
-        let top = m + 3 * row + px(6.0);
-        let bottom = h - m - px(30.0);
-        place(self.summary, m, top, w - 2 * m, bottom - px(10.0) - top);
-        place(self.l_drives, m, bottom + px(5.0), lw, px(20.0));
-        place(self.drives, m + lw, bottom + px(2.0), w - 2 * m - lw - px(240.0), px(300.0));
-        place(self.disconnect, w - m - px(220.0), bottom, px(110.0), px(30.0));
-        place(self.close, w - m - px(100.0), bottom, px(100.0), px(30.0));
+        let y = m + 3 * row + px(10.0);
+        place(self.note, m + lw, y, w - 2 * m - lw, px(52.0));
+        let y = y + px(62.0);
+        place(self.l_drives, m, y + px(4.0), lw, px(20.0));
+        place(self.drives, m + lw, y, w - 2 * m - lw - px(118.0), px(300.0));
+        place(self.disconnect, w - m - px(110.0), y - px(1.0), px(110.0), px(27.0));
+        place(self.status, m + lw, y + px(36.0), w - 2 * m - lw, px(36.0));
+        place_bar(Bar { cancel: Some(self.close), ..Bar::default() }, w, h, s);
     }
 
     fn command(&mut self, h: HWND, id: i32, _code: u32) -> bool {
@@ -2006,7 +2042,8 @@ pub fn network_folder(owner: HWND) {
         letter: n,
         letters: Vec::new(),
         connect: n,
-        summary: n,
+        note: n,
+        status: n,
         l_drives: n,
         drives: n,
         mapped: Vec::new(),
@@ -2014,7 +2051,7 @@ pub fn network_folder(owner: HWND) {
         close: n,
         log: Vec::new(),
     };
-    run_modal(owner, "Connect network folder", 820.0, 520.0, Box::new(d));
+    run_modal(owner, "Network folders", 820.0, 380.0, Box::new(d));
 }
 
 // ---------------------------------------------------------------- image picker
@@ -2024,14 +2061,12 @@ const ID_PICK_RESCAN: i32 = 331;
 
 /// Lists the images found on the drives (DESIGN 4: the tool discovers image drives itself),
 /// newest first, with when they were taken, the source disk and its Windows.
-pub const IMAGE_COLUMNS: [(&str, f32); 6] = [("Made on", 120.0), ("File name", 200.0), ("Backup of disk", 220.0), ("Windows", 330.0), ("Size", 80.0), ("Folder", 260.0)];
+pub const IMAGE_COLUMNS: [(&str, f32); 5] = [("Made on", 120.0), ("Backup of disk", 230.0), ("Windows", 210.0), ("Size", 74.0), ("File", 200.0)];
 
 /// One image as a row of the image lists.
-pub fn image_cells(e: &wincore::images::ImageEntry) -> [String; 6] {
-    let name = e.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let folder = e.path.parent().map(|p| p.display().to_string()).unwrap_or_default();
-    let what = if e.problem.is_empty() { e.windows.clone() } else { format!("cannot be read: {}", e.problem) };
-    [wincore::images::fmt_time(e.taken_unix), name, e.source.split_whitespace().collect::<Vec<_>>().join(" "), what, fmt_bytes(e.file_bytes), folder]
+pub fn image_cells(e: &wincore::images::ImageEntry) -> [String; 5] {
+    let what = if e.problem.is_empty() { crate::short_windows(&e.windows) } else { format!("cannot be read: {}", e.problem) };
+    [wincore::images::fmt_time(e.taken_unix), e.source.split_whitespace().collect::<Vec<_>>().join(" "), what, theme::short_size(e.file_bytes), e.path.display().to_string()]
 }
 
 struct ImagePicker {
@@ -2066,9 +2101,9 @@ impl ImagePicker {
         set_text(
             self.intro,
             &if self.entries.is_empty() {
-                "No backups were found on the drives (searched 3 folder levels deep). Plug in the drive with your backups and click Search again, connect a network folder, or choose a file.".to_string()
+                "No backups found (drives are searched 3 folder levels deep). Plug in the drive with your backups and search again, connect a network folder, or choose a file.".to_string()
             } else {
-                format!("{} backup(s) found on the drives, newest first. Choose one, or choose a file elsewhere.", self.entries.len())
+                String::new()
             },
         );
         unsafe { SetCursor(old) };
@@ -2084,6 +2119,7 @@ impl Dialog for ImagePicker {
         lv_columns(self.list, &IMAGE_COLUMNS.map(|(n, w)| (n, px(w))));
         self.other = button(h, "Choose a file...", ID_PICK_OTHER);
         self.rescan = button(h, "Search again", ID_PICK_RESCAN);
+        theme::set_role(self.rescan, Role::Link);
         self.ok = button(h, "Use this backup", ID_OK);
         self.cancel = button(h, "Cancel", ID_CANCEL);
         self.fill(false);
@@ -2091,14 +2127,13 @@ impl Dialog for ImagePicker {
 
     fn layout(&self, w: i32, h: i32, s: f32) {
         let px = |v: f32| (v * s) as i32;
-        let m = px(12.0);
-        place(self.intro, m, m, w - 2 * m, px(36.0));
-        let bottom = h - m - px(30.0);
-        place(self.list, m, m + px(40.0), w - 2 * m, bottom - px(10.0) - m - px(40.0));
-        place(self.other, m, bottom, px(150.0), px(30.0));
-        place(self.rescan, m + px(160.0), bottom, px(130.0), px(30.0));
-        place(self.ok, w - m - px(250.0), bottom, px(140.0), px(30.0));
-        place(self.cancel, w - m - px(100.0), bottom, px(100.0), px(30.0));
+        let m = px(16.0);
+        let end = place_bar(Bar { ok: Some((self.ok, 140.0)), cancel: Some(self.cancel), left: Some((self.other, 150.0)), ..Bar::default() }, w, h, s);
+        place(self.rescan, w - m - px(110.0), m, px(110.0), px(28.0));
+        place(self.intro, m, m + px(5.0), w - 3 * m - px(110.0), px(36.0));
+        let top = m + if self.entries.is_empty() { px(46.0) } else { px(34.0) };
+        place(self.list, m, top, w - 2 * m, end - top);
+        lv_fill(self.list, IMAGE_COLUMNS.len() - 1);
     }
 
     fn command(&mut self, h: HWND, id: i32, _code: u32) -> bool {

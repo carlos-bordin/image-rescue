@@ -2,6 +2,8 @@
 //! or real disks (`cargo build -p gui --features demo`). Never part of a normal build.
 //! `IR_DEMO=<page>`: backup, restore, images, clone, repair, install, media, tools, running,
 //! damaged, done, failed, ask. `IR_PE=1` shows the pages of the rescue environment.
+//! Dialogs read real disks and need administrator rights: `IR_DEMO=dlg-<name>` with `IR_DISK`
+//! (number of a scratch virtual disk), `IR_DISK2` and `IR_IMAGE`. Their result is thrown away.
 
 use super::*;
 use wincore::disk::{Partition, Style};
@@ -41,15 +43,21 @@ pub fn disks() -> Vec<DiskRow> {
         17,
         &[(200 * M, System, None, "", 32 * M, ""), (16 * M, Reserved, None, "", 0, ""), (700 * G, Data, Some('C'), "Windows", 412 * G, ""), (200 * G, Data, Some('D'), "Data", 90 * G, ""), (900 * M, Recovery, None, "", 700 * M, "")],
     );
-    a.status = "Cannot be changed now: it holds the running Windows, running program, system (boot) partition".into();
+    a.status = "In use: running Windows, running program, system (boot) partition".into();
     a.system = true;
     let mut b = disk(1, 477 * G, "ADATA SM2P41C3Q", "0000_1234", 17, &[(512 * M, System, None, "", 30 * M, ""), (163 * G, Data, Some('E'), "", 92 * G, win), (948 * M, Recovery, None, "", 800 * M, "")]);
-    b.status = "Real disk: can only be changed after starting the PC from the rescue USB stick".into();
+    b.status = "Real disk, needs the rescue USB stick".into();
     let mut c = disk(2, 64 * G, "Msft Virtual Disk", "", wincore::target::BUS_FILE_BACKED_VIRTUAL, &[]);
-    c.status = "Virtual disk: can be overwritten".into();
+    c.status = "Virtual disk, can be overwritten".into();
     c.restorable = true;
     let mut d = disk(3, 58 * G, "SanDisk Ultra USB 3.0", "4C5300", 7, &[(2 * G, Data, Some('F'), "RESCUE", G, ""), (56 * G, Data, Some('G'), "Images", 40 * G, "")]);
-    d.status = "Cannot be changed now: it holds the rescue media".into();
+    d.status = "In use: rescue media".into();
+    if std::env::var_os("IR_PE").is_some() {
+        // Started from the stick: only that one is in use.
+        for r in [&mut a, &mut b] {
+            (r.status, r.restorable, r.system) = ("Can be overwritten".into(), true, false);
+        }
+    }
     vec![a, b, c, d]
 }
 
@@ -76,7 +84,13 @@ pub fn show(hwnd: HWND) {
     set_page(page);
     if what == "restore" {
         set_image(images().remove(0));
-        select_disk(2);
+        select_target(2);
+    }
+    if what == "clone" {
+        select_target(2);
+    }
+    if let Some(name) = what.strip_prefix("dlg-") {
+        dialog(hwnd, name);
     }
     if what == "ask" {
         let w = ["WARNING: the image is saved on the disk that is being backed up; if that disk fails, the image is lost too".to_string()];
@@ -114,6 +128,27 @@ pub fn show(hwnd: HWND) {
                 }
             }),
         );
+    }
+}
+
+/// Shows one dialog. Nothing is written, whatever is clicked in it (except "Create and attach").
+fn dialog(hwnd: HWND, name: &str) {
+    let var = |n: &str| std::env::var(n).unwrap_or_default();
+    let num = |n: &str| var(n).parse::<u32>().unwrap_or(u32::MAX - 1);
+    let (disk, image) = (num("IR_DISK"), PathBuf::from(var("IR_IMAGE")));
+    match name {
+        "restore" => drop(dialogs::confirm_restore(hwnd, &image, disk)),
+        "clone" => drop(dialogs::confirm_clone(hwnd, num("IR_DISK2"), disk)),
+        "shrink" => drop(dialogs::shrink_restore(hwnd, wincore::shrink::ShrinkSource::Image(image), disk)),
+        "install" => drop(dialogs::apply_wim(hwnd, disk)),
+        "repair" => drop(dialogs::repair_boot(hwnd, disk)),
+        "drivers" => drop(dialogs::new_hardware(hwnd, disk)),
+        "usb" => drop(dialogs::rescue_usb(hwnd, None, vec![(disk, format!("Disk {disk}"))])),
+        "iso" => drop(dialogs::rescue_iso(hwnd)),
+        "newvhd" => drop(dialogs::new_test_disk(hwnd)),
+        "network" => dialogs::network_folder(hwnd),
+        "pick" => drop(dialogs::pick_image(hwnd, "Choose the backup to restore")),
+        _ => {}
     }
 }
 

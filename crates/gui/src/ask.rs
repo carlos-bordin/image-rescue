@@ -9,6 +9,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, Se
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const CLASS: &str = "ImageRescueAsk";
+/// Height of the bar with the buttons.
+const BAR: f32 = 56.0;
 const ID_YES: i32 = 100;
 const ID_NO: i32 = 2;
 /// "No" of `ask3`: not the id that Esc sends.
@@ -30,6 +32,16 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         return r;
     }
     match msg {
+        WM_ERASEBKGND => {
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(h, &mut rc);
+            let dc = wp as windows_sys::Win32::Graphics::Gdi::HDC;
+            let top = rc.bottom - (BAR * dpi_scale(h)).round() as i32;
+            theme::fill(dc, &RECT { bottom: top, ..rc }, theme::WHITE);
+            theme::fill(dc, &RECT { top, ..rc }, theme::CARD);
+            theme::fill(dc, &RECT { top, bottom: top + 1, ..rc }, theme::LINE);
+            1
+        }
         WM_COMMAND => {
             let yes = GetDlgItem(h, ID_YES);
             let answer = match (wp & 0xFFFF) as i32 {
@@ -103,7 +115,7 @@ fn question(owner: HWND, a: &Ask, open: bool) -> Option<bool> {
     let title_h = theme::text_size(owner, a.title, f.title, inner).1;
     let mut body_h = theme::text_size(owner, a.body, f.body, inner).1 + px(4.0);
     let mut warn_h = if warn.is_empty() { 0 } else { theme::text_size(owner, &warn, f.body, inner).1 + px(4.0) };
-    let rest = m + title_h + px(12.0) + if warn_h > 0 { px(12.0) } else { 0 } + px(20.0) + px(32.0) + m;
+    let rest = m + title_h + px(12.0) + if warn_h > 0 { px(12.0) } else { 0 } + px(20.0) + px(BAR);
     // Too long for the screen: the text scrolls.
     let room = (work.bottom - work.top) - px(60.0) - rest;
     let scroll = body_h + warn_h > room;
@@ -148,7 +160,7 @@ fn question(owner: HWND, a: &Ask, open: bool) -> Option<bool> {
             place(l, m, y, inner, warn_h);
             y += warn_h;
         }
-        y += px(20.0);
+        y += px(20.0) + px(12.0);
         let bw = |t: &str| (theme::text_size(h, t, f.body, 4000).0 + px(36.0)).max(px(110.0));
         let (yw, nw) = (bw(a.yes), bw(a.no));
         place(no, w - m - nw, y, nw, px(32.0));

@@ -1,7 +1,7 @@
 //! Turns a physical disk into (a) an extent plan and (b) a composite source that reads
 //! volumes from a VSS snapshot (where Windows can take one) and everything else raw.
 
-use crate::disk::{DiskInfo, RawDisk};
+use crate::disk::{DiskInfo, Partition, RawDisk, Style};
 use crate::handle::{self, GENERIC_READ};
 use crate::ntfs;
 use crate::jobs::JobUi;
@@ -344,6 +344,53 @@ fn coalesce(v: &mut Vec<Extent>) {
 
 // ---------------------------------------------------------------- planning
 
+/// Where the tables of an MBR disk's logical partitions are: a chain of single sectors.
+fn logical_tables(size: u64, sector: u64, read: &mut dyn FnMut(u64, &mut [u8]) -> io::Result<()>) -> io::Result<Vec<u64>> {
+    let mut b = vec![0u8; sector as usize];
+    let mut link = |at: u64| -> io::Result<Option<u64>> {
+        read(at, &mut b)?;
+        if b[510..512] != [0x55, 0xAA] {
+            return Ok(None);
+        }
+        let e = b[446..510].as_chunks::<16>().0.iter().find(|e| matches!(e[4], 0x05 | 0x0F | 0x85));
+        Ok(e.map(|e| u32::from_le_bytes(e[8..12].try_into().unwrap()) as u64 * sector))
+    };
+    let mut out: Vec<u64> = Vec::new();
+    let Some(start) = link(0)?.filter(|&s| s > 0) else { return Ok(out) };
+    let mut at = start;
+    // Later links count from the start of the extended partition.
+    while at + sector <= size && !out.contains(&at) && out.len() < 256 {
+        out.push(at);
+        match link(at)? {
+            Some(next) => at = start + next,
+            None => break,
+        }
+    }
+    Ok(out)
+}
+
+/// Everything is Data, except the inside of big gaps between partitions. `tables`: sectors in gaps
+/// that must be kept; None = it is not known what is where.
+fn outline(disk: &DiskInfo, gap_max: u64, tables: Option<&[u64]>) -> Vec<Extent> {
+    let mut v = vec![Extent::new(0, disk.size, ExtentKind::Data)];
+    // A GPT without entries is really empty; anything else may hold data Windows does not know.
+    let unknown = disk.partitions.is_empty() && disk.style != Style::Gpt;
+    let Some(tables) = tables.filter(|_| !unknown) else { return v };
+    let mut edges: Vec<(u64, u64)> = vec![(0, 0)];
+    edges.extend(disk.partitions.iter().map(|p| (p.offset, p.offset + p.len)));
+    edges.push((disk.size, disk.size));
+    for w in edges.windows(2) {
+        let (a, b) = (w[0].1, w[1].0);
+        if b > a && b - a > gap_max {
+            paint(&mut v, a + (1 << 20), b - a - (2 << 20), ExtentKind::Unallocated);
+        }
+    }
+    for &at in tables {
+        paint(&mut v, at, disk.sector_size as u64, ExtentKind::Data);
+    }
+    v
+}
+
 pub(crate) fn detect_fs(boot: &[u8]) -> &'static str {
     if boot.len() >= 90 {
         if &boot[3..11] == b"NTFS    " {
@@ -579,18 +626,19 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions, ui: &dyn JobUi) -> io::Res
     }
 
     // Start from "everything is Data", then thin out big gaps and free NTFS space.
-    let mut extents = vec![Extent::new(0, disk.size, ExtentKind::Data)];
-    let mut edges: Vec<(u64, u64)> = vec![(0, 0)];
-    for p in &disk.partitions {
-        edges.push((p.offset, p.offset + p.len));
+    let logical = if disk.style == Style::Mbr && !table_lost {
+        logical_tables(disk.size, sector as u64, &mut |o, b| boot_tables.read_at(o, b))
+    } else {
+        Ok(Vec::new())
+    };
+    if let Err(e) = &logical {
+        warnings.push(format!("the list of logical partitions cannot be read ({e}): the space between the partitions is copied too"));
     }
-    edges.push((disk.size, disk.size));
-    for w in edges.windows(2) {
-        let (a, b) = (w[0].1, w[1].0);
-        if b > a && b - a > opts.gap_data_max && !table_lost {
-            paint(&mut extents, a + (1 << 20), b - a - (2 << 20), ExtentKind::Unallocated);
-        }
+    if disk.partitions.is_empty() && disk.style != Style::Gpt && !table_lost {
+        warnings.push("no partitions are known on this disk: the whole disk is copied".into());
     }
+    let kept = if table_lost { None } else { logical.as_deref().ok() };
+    let mut extents = outline(disk, opts.gap_data_max, kept);
 
     let mut notes = Vec::new();
     let mut tables = Vec::new();
@@ -971,7 +1019,6 @@ pub fn meta_json(disk: &DiskInfo, plan: &Plan, tool: &str, unix_time: u64, boot_
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::disk::{Partition, Style};
 
     fn disk(guid: &str, mbr: u8) -> DiskInfo {
         DiskInfo {
@@ -995,6 +1042,42 @@ mod tests {
         assert!(unsupported_layout(&disk("", 0x42)).is_some());
         assert!(unsupported_layout(&disk("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7", 0)).is_none());
         assert!(unsupported_layout(&disk("", 7)).is_none());
+    }
+
+    #[test]
+    fn nothing_unknown_is_left_out() {
+        const M: u64 = 1 << 20;
+        let data = |v: &[Extent]| v.iter().filter(|e| e.kind == ExtentKind::Data).map(|e| e.len).sum::<u64>();
+        let mut d = disk("", 7);
+        assert_eq!(data(&outline(&d, 16 * M, None)), 1 << 30, "unreadable table");
+        d.partitions.push(Partition { offset: 600 * M, number: 2, ..d.partitions[0].clone() });
+        let v = outline(&d, 16 * M, Some(&[100 * M]));
+        assert!(v.contains(&Extent::new(100 * M, 512, ExtentKind::Data)), "{v:?}");
+        assert!(data(&v) < 8 * M);
+        d.partitions.clear();
+        d.style = Style::Raw;
+        assert_eq!(outline(&d, 16 * M, Some(&[])), vec![Extent::new(0, 1 << 30, ExtentKind::Data)]);
+        d.style = Style::Gpt;
+        assert_eq!(data(&outline(&d, 16 * M, Some(&[]))), 2 * M);
+    }
+
+    #[test]
+    fn chain_of_logical_partition_tables() {
+        let mut b = vec![0u8; 4000 * 512];
+        let mut entry = |sector: usize, slot: usize, kind: u8, start: u32| {
+            let o = sector * 512;
+            b[o + 510..o + 512].copy_from_slice(&[0x55, 0xAA]);
+            b[o + 446 + slot * 16 + 4] = kind;
+            b[o + 446 + slot * 16 + 8..o + 446 + slot * 16 + 12].copy_from_slice(&start.to_le_bytes());
+        };
+        entry(0, 1, 0x0F, 100);
+        entry(100, 1, 5, 2000);
+        entry(2100, 0, 7, 63);
+        let mut read = |o: u64, x: &mut [u8]| -> io::Result<()> {
+            x.copy_from_slice(&b[o as usize..o as usize + x.len()]);
+            Ok(())
+        };
+        assert_eq!(logical_tables(4000 * 512, 512, &mut read).unwrap(), vec![100 * 512, 2100 * 512]);
     }
 
     struct Flaky(Vec<u64>);

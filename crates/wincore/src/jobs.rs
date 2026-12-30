@@ -354,6 +354,10 @@ pub fn check_backup_for(disk: u32, out: &Path, mr_compression: u8, snapshot: boo
                 None => c.used += p.len,
             }
         }
+        // Stored whole (`analyze::outline`).
+        if info.partitions.is_empty() && info.style != crate::disk::Style::Gpt {
+            c.used = info.size;
+        }
     }
     if snapshot {
         c.warnings.extend(snapshot_problems(disk));

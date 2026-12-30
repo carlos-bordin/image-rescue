@@ -22,17 +22,9 @@ if (Test-Path $kit) { Remove-Item $kit -Recurse -Force }
 New-Item -ItemType Directory -Force $kit | Out-Null
 
 Copy-Item (Join-Path $rel 'ImageRescue.exe'), (Join-Path $rel 'cimg.exe') $kit
-Copy-Item (Join-Path $repo 'docs\BOOT-TEST.md') $kit
-Copy-Item (Join-Path $repo 'docs\WIM-TEST.md') $kit
-Copy-Item (Join-Path $repo 'docs\MACRIUM-IMPORT.md') $kit
-Copy-Item (Join-Path $repo 'docs\CLONE-BROWSE-TEST.md') $kit
-Copy-Item (Join-Path $repo 'docs\NEW-HARDWARE-TEST.md') $kit
-Copy-Item (Join-Path $repo 'docs\PARITY-TEST.md') $kit
-Copy-Item (Join-Path $repo 'docs\BATCH1-TEST.md') $kit
-Copy-Item (Join-Path $repo 'docs\BATCH2-TEST.md') $kit
-Copy-Item (Join-Path $repo 'docs\MRIMG-WRITE-TEST.md') $kit
-Copy-Item (Join-Path $repo 'docs\UI-TEST.md') $kit
-Copy-Item (Join-Path $repo 'docs\SAFETY-BATCH-TEST.md') $kit
+$docs = 'BOOT-TEST.md', 'WIM-TEST.md', 'MACRIUM-IMPORT.md', 'CLONE-BROWSE-TEST.md', 'NEW-HARDWARE-TEST.md', 'PARITY-TEST.md',
+    'BATCH1-TEST.md', 'BATCH2-TEST.md', 'MRIMG-WRITE-TEST.md', 'UI-TEST.md', 'SAFETY-BATCH-TEST.md'
+foreach ($d in $docs) { Copy-Item (Join-Path $repo "docs\$d") $kit }
 if ($IsoDir) {
     Get-ChildItem $IsoDir -Filter 'ImageRescue-*.iso' | Copy-Item -Destination $kit
 }

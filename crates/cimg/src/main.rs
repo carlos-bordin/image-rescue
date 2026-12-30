@@ -269,6 +269,27 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let (cmd, rest) = args.split_first().ok_or(USAGE)?;
     let cmd = cmd.as_str();
     let pos = positional(cmd, rest)?;
+    // The other commands count theirs themselves.
+    let want = match cmd {
+        "disks" | "controllers" | "net-list" | "save-drivers" => Some(0),
+        "secboot-check" if flag(rest, "--disk") => Some(0),
+        "bitlocker-unlock" | "boot-check" | "net-map" | "net-unmap" => Some(1),
+        _ => None,
+    };
+    if want.is_some_and(|w| w != pos.len()) {
+        return Err(format!("'{cmd}' takes {} argument(s) besides its options ('cimg help')", want.unwrap_or(0)).into());
+    }
+    if flag(rest, "--work") && !flag(rest, "--shrink") {
+        return Err("--work is used only with --shrink".into());
+    }
+    if cmd == "backup" && pos.len() == 2 {
+        let mr = pos[1].to_ascii_lowercase().ends_with(".mrimg");
+        for (f, wrong) in [("--preset", mr), ("--mr-compression", !mr)] {
+            if wrong && flag(rest, f) {
+                return Err(format!("{f} has no effect on a {} backup", if mr { ".mrimg" } else { ".cimg" }).into());
+            }
+        }
+    }
     match cmd {
         "create" => {
             if pos.len() != 2 {
@@ -1093,6 +1114,21 @@ mod tests {
         assert_eq!(parse("net-map x --password --odd --user u").unwrap(), ["x"]);
         assert!(parse("no-such-command").is_err());
         assert!(!parse("net-map x --password=geheim").unwrap_err().contains("geheim"));
+    }
+
+    /// Refused before anything is opened.
+    #[test]
+    fn what_would_be_ignored_is_refused() {
+        let err = |line: &str| run(&line.split(' ').map(String::from).collect::<Vec<_>>()).unwrap_err().to_string();
+        assert!(err("disks 1").contains("takes 0"));
+        assert!(err("secboot-check a.efi --disk 99").contains("takes 0"));
+        assert!(err("net-unmap").contains("takes 1"));
+        assert!(err("boot-check 98 99").contains("takes 1"));
+        assert!(err("restore-disk a.cimg 99 --work x").contains("--shrink"));
+        assert!(err("backup 99 a.mrimg --preset max").contains("no effect"));
+        assert!(err("backup 99 a.cimg --mr-compression high").contains("no effect"));
+        assert!(err("usb-write a.iso 99 --winre").contains("--build"));
+        assert!(err("usb-write a.iso 99 --update --no-data").contains("--no-data"));
     }
 
     /// Every option the usage text names for a command is known to it, and the other way round.

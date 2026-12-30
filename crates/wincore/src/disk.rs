@@ -325,9 +325,14 @@ pub struct RawDisk {
 
 /// What to look for when the disk went away and comes back.
 enum Origin {
-    Disk(DiskInfo),
+    /// The bool: another connected disk looked the same when it was opened.
+    Disk(DiskInfo, bool),
     /// Device path, and its first sector (a BitLocker volume may come back locked).
     Path(String, Option<Vec<u8>>),
+}
+
+fn has_twin(d: &DiskInfo, all: &[DiskInfo]) -> bool {
+    all.iter().any(|o| o.number != d.number && same_disk(d, o))
 }
 
 const BOUNCE: usize = 4 << 20;
@@ -336,12 +341,13 @@ impl RawDisk {
     pub fn open_disk(n: u32) -> io::Result<RawDisk> {
         let info = query_disk(n)?;
         let h = open(&disk_path(n), GENERIC_READ, FLAG_NO_BUFFERING)?;
+        let twin = has_twin(&info, &list_disks());
         Ok(RawDisk {
             h,
             size: info.size,
             sector: info.sector_size as u64,
             bounce: AlignedBuf::new(BOUNCE),
-            origin: Origin::Disk(info),
+            origin: Origin::Disk(info, twin),
         })
     }
 
@@ -368,9 +374,9 @@ impl RawDisk {
     pub fn twin(&self) -> io::Result<RawDisk> {
         let other = || io::Error::other("it is another disk now");
         let mut d = match &self.origin {
-            Origin::Disk(old) => {
+            Origin::Disk(old, _) => {
                 let d = RawDisk::open_disk(old.number)?;
-                if !matches!(&d.origin, Origin::Disk(new) if same_disk(old, new)) {
+                if !matches!(&d.origin, Origin::Disk(new, _) if same_disk(old, new)) {
                     return Err(other());
                 }
                 d
@@ -423,7 +429,13 @@ impl BlockSource for RawDisk {
     fn reopen(&mut self) -> io::Result<()> {
         let not_yet = || io::Error::from(io::ErrorKind::NotFound);
         match &self.origin {
-            Origin::Disk(old) => {
+            Origin::Disk(_, true) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "the disk was disconnected, and another connected disk looks exactly like it, so it cannot be found again safely. Disconnect the other disk and start again",
+                ));
+            }
+            Origin::Disk(old, false) => {
                 let new = query_disk(old.number).ok().filter(|d| same_disk(old, d)).or_else(|| {
                     let mut all = list_disks().into_iter().filter(|d| same_disk(old, d));
                     // Two that look the same: not safe to choose.
@@ -431,7 +443,7 @@ impl BlockSource for RawDisk {
                 });
                 let new = new.ok_or_else(not_yet)?;
                 self.h = open(&disk_path(new.number), GENERIC_READ, FLAG_NO_BUFFERING)?;
-                self.origin = Origin::Disk(new);
+                self.origin = Origin::Disk(new, false);
             }
             Origin::Path(path, first) => {
                 let (path, first) = (path.clone(), first.clone());
@@ -444,5 +456,29 @@ impl BlockSource for RawDisk {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod twin_tests {
+    use super::*;
+
+    #[test]
+    fn look_alikes_are_known() {
+        let d = |number: u32, serial: &str| DiskInfo {
+            number,
+            size: 1 << 30,
+            sector_size: 512,
+            style: Style::Gpt,
+            vendor: "USB".into(),
+            model: "Bridge".into(),
+            serial: serial.into(),
+            bus_type: 7,
+            removable: false,
+            partitions: Vec::new(),
+        };
+        assert!(!has_twin(&d(1, ""), &[d(1, "")]));
+        assert!(has_twin(&d(1, ""), &[d(1, ""), d(2, "")]));
+        assert!(!has_twin(&d(1, "A"), &[d(1, "A"), d(2, "B")]));
     }
 }

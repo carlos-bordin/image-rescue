@@ -251,6 +251,18 @@ Third pass (2026-12-30, S10, S14, S17 to S22, S24 to S27, S31):
 - Volumes: a device that has just gone (errors 433, 1617) does not stop a job; other errors are asked again twice within two seconds. When the disks in use cannot all be found, the window shows the others as "Cannot be checked whether it is in use". A rescue stick is not written when the disk of its drivers folder is unknown.
 - `tools/make-kit.ps1` refuses programs built from other or uncommitted-and-gone changes and ISOs older than the program; logs in a kit folder stay.
 
+Fourth pass (2026-12-30, S8, S9, S11-S13, S15, S16, S23, S28-S30, S32-S35):
+
+- Read-back: a bad sector between written ranges, itself never written, no longer fails a good restore. A short answer from a network share is not taken for the end of the image.
+- "Rebuild boot files": an EFI partition that an interrupted run left with the type of a data partition is found again (FAT, holds the Windows boot manager, is no rescue stick). More than one candidate, or one that cannot be opened: refused with the reason. Partitions that could not be looked into (locked with BitLocker) are named in the confirmation. A type that cannot be set back is always reported.
+- Messages: warning when the disk of the destination cannot be found out; a WIM image whose size cannot be read is refused; `cimg` refuses contradicting or repeated options.
+- Damaged or made-up files: impossible sizes, dates and file table positions give an error or no value, not a crash or wrong numbers.
+- Windows' partition list is read and written through one aligned buffer (`wincore/drive_layout.rs`).
+- Rescue stick: a disk that Windows holds offline is brought online before the last check. Its volumes may then be new; the disk and its partitions must still be the confirmed ones.
+- Clone of an MBR disk with an unlocked BitLocker To Go partition that moves: its start sector is taken from the decrypted copy.
+- An unfinished virtual disk that cannot be deleted is named. The rescue ISO is written as `<name>.partial`, the old one stays until the new one is complete.
+- While a job runs in the window, Windows asks before a restart, shutdown or sign-out; this ends with the job. Not for `cimg`: Windows allows it only to programs with a visible window.
+
 ## 11. Build order
 
 Image engine -> restore engine -> ISO builder -> GUI. Implementation must run from an elevated session.

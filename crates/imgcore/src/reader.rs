@@ -417,14 +417,31 @@ impl Image {
         let first_pack = index.packs.first().map_or(HEADER_LEN as u64, |p| p.file_offset);
         let mut report = RestoreReport::default();
 
+        let zero_total: u64 = diskmap
+            .iter()
+            .filter(|e| match e.kind {
+                ExtentKind::Zero => !opts.target_is_zeroed,
+                ExtentKind::Unallocated => opts.zero_unallocated,
+                ExtentKind::Data => false,
+            })
+            .map(|e| e.len)
+            .sum();
+        let total = self.footer.used_bytes + zero_total;
+        let mut zeroed = 0u64;
         for e in &diskmap {
             match e.kind {
                 ExtentKind::Zero if !opts.target_is_zeroed => {
-                    write_zeros(sink, e.offset, e.len)?;
+                    write_zeros(sink, e.offset, e.len, &mut |n| {
+                        zeroed += n;
+                        progress(zeroed, total)
+                    })?;
                     report.zero_bytes += e.len;
                 }
                 ExtentKind::Unallocated if opts.zero_unallocated => {
-                    write_zeros(sink, e.offset, e.len)?;
+                    write_zeros(sink, e.offset, e.len, &mut |n| {
+                        zeroed += n;
+                        progress(zeroed, total)
+                    })?;
                     report.unallocated_zeroed_bytes += e.len;
                 }
                 _ => {}
@@ -434,7 +451,6 @@ impl Image {
         let workers = self.decode_workers();
         let gate = Gate::new(workers as u64 + 2); // packs between the reader and the writer (memory)
         let reader = uncached::open_reader(&self.path, false)?;
-        let total = self.footer.used_bytes;
         let file_len = self.file_len;
         let mut cursor = 0usize;
         let mut next_chunk = 0u64;
@@ -531,7 +547,7 @@ impl Image {
                             sink.write_at(off, &d.data[from..to])?;
                             report.data_bytes += (to - from) as u64;
                         }
-                        progress(report.data_bytes, total);
+                        progress(zeroed + report.data_bytes, total);
                         next_seq += 1;
                         gate.release(1);
                     }
@@ -684,13 +700,14 @@ impl BlockSink for FileSink {
     }
 }
 
-fn write_zeros(sink: &mut dyn BlockSink, offset: u64, len: u64) -> io::Result<()> {
+fn write_zeros(sink: &mut dyn BlockSink, offset: u64, len: u64, wrote: &mut dyn FnMut(u64)) -> io::Result<()> {
     static Z: [u8; 1 << 20] = [0u8; 1 << 20];
     let mut at = 0u64;
     while at < len {
         let n = ((len - at) as usize).min(Z.len());
         sink.write_at(offset + at, &Z[..n])?;
         at += n as u64;
+        wrote(n as u64);
     }
     Ok(())
 }

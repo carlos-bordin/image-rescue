@@ -146,6 +146,21 @@ fn damaged_index_footer_or_header_still_restores() {
     }
 }
 
+/// Zeros are written first, which can take long: they count too.
+#[test]
+fn restore_progress_counts_zeros() {
+    let dir = tempfile::tempdir().unwrap();
+    let (disk, p) = sample(dir.path());
+    let img = Image::open(&p).unwrap();
+    let mut sink = FileSink::create(&dir.path().join("t.bin"), disk.len() as u64).unwrap();
+    let mut seen = Vec::new();
+    let rep = img.restore(&mut sink, &RestoreOptions::default(), &mut |d, t| seen.push((d, t))).unwrap();
+    let total = rep.data_bytes + rep.zero_bytes;
+    assert!(rep.zero_bytes > 0 && seen.windows(2).all(|w| w[0].0 <= w[1].0));
+    assert!(seen[0].0 <= rep.zero_bytes && seen.iter().all(|s| s.1 == total));
+    assert_eq!(*seen.last().unwrap(), (total, total));
+}
+
 #[test]
 fn unfinished_file_is_not_recovered() {
     let dir = tempfile::tempdir().unwrap();

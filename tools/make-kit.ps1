@@ -12,6 +12,10 @@ foreach ($f in 'ImageRescue.exe', 'cimg.exe') {
     if (-not (Test-Path (Join-Path $rel $f))) { throw "$f not found in $rel. Build first: cargo build --release" }
 }
 $commit = (git -C $repo rev-parse --short HEAD).Trim()
+foreach ($f in 'ImageRescue.exe', 'cimg.exe') {
+    $t = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Join-Path $rel $f)))
+    if (-not $t.Contains("commit=$commit")) { throw "$f was not built from $commit. Build first: cargo build --release" }
+}
 $dirty = if (git -C $repo status --porcelain -- crates Cargo.toml Cargo.lock) { '-modified' } else { '' }
 $kit = Join-Path $repo "dist\ImageRescue-$commit$dirty"
 if (Test-Path $kit) { Remove-Item $kit -Recurse -Force }

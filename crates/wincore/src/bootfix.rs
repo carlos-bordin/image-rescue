@@ -12,12 +12,12 @@
 use crate::handle::wide;
 use crate::jobs::JobUi;
 use std::path::Path;
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, STILL_ACTIVE};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegEnumKeyExW, RegEnumValueW, RegFlushKey, RegLoadAppKeyW, RegLoadKeyW, RegOpenKeyExW, RegSetValueExW, RegUnLoadKeyW, HKEY,
     HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_READ, REG_BINARY, REG_OPTION_BACKUP_RESTORE,
 };
-use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
 /// In a BCD device element: every partition device on MBR disk `sig` whose offset is an old
 /// offset of `moves` gets the new one. Layout of a partition device descriptor (also inside a
@@ -250,15 +250,18 @@ pub(crate) fn unload_leftovers() {
 
 /// Whether process `id` runs; true when that cannot be told.
 fn is_running(id: u32) -> bool {
-    // SAFETY: no pointers are passed; a handle that is returned is closed once, here.
+    // SAFETY: `code` is a valid out pointer; a handle that is returned is closed once, here.
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
         if h.is_null() {
             return GetLastError() != ERROR_INVALID_PARAMETER;
         }
+        // An ended process can still be opened while another program holds a handle to it.
+        let mut code = 0;
+        let known = GetExitCodeProcess(h, &mut code) != 0;
         CloseHandle(h);
+        !known || code == STILL_ACTIVE as u32
     }
-    true
 }
 
 /// A Windows SYSTEM hive loaded under HKLM\<name> (RegLoadKey: an application hive load
@@ -499,8 +502,9 @@ mod tests {
         let mut c = std::process::Command::new("cmd.exe").args(["/c", "exit"]).spawn().unwrap();
         let id = c.id();
         c.wait().unwrap();
-        drop(c);
+        // `c` still holds a handle: the process can be opened, but it has ended.
         assert!(!is_running(id));
+        drop(c);
     }
 
     #[test]

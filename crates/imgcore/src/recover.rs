@@ -193,10 +193,13 @@ pub(crate) fn rebuild_index(path: &Path, unique_chunks: Option<u64>) -> Result<I
                 f.read_exact(&mut head)?;
                 let count = u32::from_le_bytes(head[16..20].try_into().unwrap());
                 let table = count as u64 * PACK_ENTRY_LEN as u64;
-                if PACK_HEAD_LEN as u64 + table + u64_at(&head, 28) != payload {
+                // Fits = the table is not longer than the record, so not longer than the file.
+                if (PACK_HEAD_LEN as u64 + table).checked_add(u64_at(&head, 28)) != Some(payload) {
                     return Err(bad(at));
                 }
-                let mut t = vec![0u8; table as usize];
+                let mut t = Vec::new();
+                t.try_reserve_exact(table as usize).map_err(|_| Error::Corrupt(format!("not enough memory for the pack table at offset {at} ({table} bytes)")))?;
+                t.resize(table as usize, 0u8);
                 f.read_exact(&mut t)?;
                 let e = PackDirEntry {
                     pack_id: u32::from_le_bytes(head[0..4].try_into().unwrap()),

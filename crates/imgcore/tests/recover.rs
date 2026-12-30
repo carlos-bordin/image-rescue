@@ -281,3 +281,22 @@ fn a_damaged_image_is_told_apart_from_another_file() {
     std::fs::write(&p, vec![7u8; 100_000]).unwrap();
     assert!(!Image::may_recover(&p));
 }
+
+/// A pack head whose lengths add up to the record's length only modulo 2^64.
+#[test]
+fn a_pack_head_with_impossible_lengths_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, p) = sample(dir.path());
+    let img = Image::open(&p).unwrap();
+    let (index, pack) = (img.footer.index_off as usize, img.index().unwrap().packs[0].file_offset as usize);
+    let mut b = fs::read(&p).unwrap();
+    b[index + REC_HDR_LEN] ^= 0xFF;
+    let payload = u64::from_le_bytes(b[pack + 8..pack + 16].try_into().unwrap());
+    let head = pack + REC_HDR_LEN;
+    let table = u32::MAX as u64 * PACK_ENTRY_LEN as u64;
+    b[head + 16..head + 20].copy_from_slice(&u32::MAX.to_le_bytes());
+    b[head + 28..head + 36].copy_from_slice(&payload.wrapping_sub(PACK_HEAD_LEN as u64).wrapping_sub(table).to_le_bytes());
+    fs::write(&p, b).unwrap();
+    let e = Image::open_or_recover(&p).and_then(|(i, _)| i.maps().map(|_| ())).unwrap_err().to_string();
+    assert!(e.contains("cannot be rebuilt"), "{e}");
+}

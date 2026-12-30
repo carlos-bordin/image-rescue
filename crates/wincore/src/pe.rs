@@ -85,18 +85,17 @@ pub(crate) fn find_infs(dir: &Path, out: &mut Vec<PathBuf>, depth: u32) {
     }
 }
 
-/// In WinPE: load every driver (`*.inf`, any depth) from a `drivers` folder in the root of
-/// any drive, with `drvload`. Returns one line per driver for the log.
+/// `drivers` folders of the rescue media among `roots`.
+fn media_drivers(roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    let media = |r: &PathBuf| !r.to_string_lossy().eq_ignore_ascii_case("X:\\") && r.join(MEDIA_MARKER).is_file();
+    roots.into_iter().filter(media).map(|r| r.join("drivers")).filter(|d| d.is_dir()).collect()
+}
+
+/// In WinPE: load every driver (`*.inf`, any depth) from the `drivers` folder of the
+/// rescue media, with `drvload`. Returns one line per driver for the log.
 pub fn load_drivers() -> Vec<String> {
     let mut lines = Vec::new();
-    for root in drive_roots() {
-        if root.to_string_lossy().eq_ignore_ascii_case("X:\\") {
-            continue;
-        }
-        let dir = root.join("drivers");
-        if !dir.is_dir() {
-            continue;
-        }
+    for dir in media_drivers(drive_roots()) {
         let mut infs = Vec::new();
         find_infs(&dir, &mut infs, 0);
         for inf in infs {
@@ -130,5 +129,22 @@ pub fn firmware_mode() -> Option<&'static str> {
         1 => Some("BIOS"),
         2 => Some("UEFI"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drivers_come_only_from_rescue_media() {
+        let dir = std::env::temp_dir().join(format!("ir-media-{}", std::process::id()));
+        let (stick, other) = (dir.join("stick"), dir.join("other"));
+        std::fs::create_dir_all(stick.join("drivers")).unwrap();
+        std::fs::create_dir_all(other.join("drivers")).unwrap();
+        std::fs::write(stick.join(MEDIA_MARKER), b"").unwrap();
+        let found = media_drivers(vec![other, stick.clone()]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, [stick.join("drivers")]);
     }
 }

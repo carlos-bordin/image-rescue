@@ -227,7 +227,8 @@ impl UsedStream {
                     }
                 }
                 z.push(at, b);
-                if !z.ready.is_empty() {
+                // Small extents are collected: each piece costs a buffer and a thread hand-over.
+                if z.ready.len() >= SEGMENT / 2 {
                     let data = std::mem::replace(&mut z.ready, Vec::with_capacity(SEGMENT));
                     tx.send(Ok(Piece { segment: segment.take(), data })).map_err(|_| stopped())?;
                 }

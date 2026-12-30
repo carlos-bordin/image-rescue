@@ -210,6 +210,13 @@ pub(crate) fn build_root() -> PathBuf {
         .join("pebuild")
 }
 
+/// The CA in the boot manager's own signature.
+fn signer(p: &Path) -> String {
+    use crate::secboot::{check, Firmware, SigDb};
+    let fw = Firmware { secure_boot_on: false, db: SigDb::default(), dbx: SigDb::default() };
+    std::fs::read(p).map(|b| check(&b, &fw).signer_ca).ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "an unknown CA".into())
+}
+
 /// Held while media is built and used: `clean_stale` deletes everything under the build root.
 fn build_lock() -> Result<std::fs::File, String> {
     use std::os::windows::fs::OpenOptionsExt;
@@ -527,10 +534,7 @@ pub fn build_media(opts: &RescueOptions, total: u64, ui: &dyn JobUi) -> Result<B
 
         let mut summary = vec![
             format!("{} {pe_version} (x64) from {}", if adk.is_some() { "WinPE" } else { "Windows Recovery Environment" }, base_wim.display()),
-            format!(
-                "UEFI boot manager signed by {}",
-                if opts.bootex { "Windows UEFI CA 2023 (for PCs that trust the 2023 certificate)" } else { "Microsoft Windows Production PCA 2011 (works on most PCs)" }
-            ),
+            format!("UEFI boot manager signed by {}", signer(&bootmgr)),
         ];
         summary.extend(notes);
         Ok(summary)

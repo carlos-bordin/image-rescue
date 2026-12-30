@@ -8,7 +8,7 @@ use wincore::jobs::{fmt_bytes, ClonePrep, RestorePrep};
 use windows_sys::Win32::Foundation::*;
 use crate::theme::{self, Role};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, IsWindowEnabled, SetFocus};
 
 const CLASS: &str = "ImageRescueDialog";
 
@@ -147,6 +147,9 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             WM_COMMAND => {
                 let id = (wp & 0xFFFF) as i32;
                 let code = ((wp >> 16) & 0xFFFF) as u32;
+                // Enter sends OK whichever button has the focus (`ask::proc_`); a click moves it to OK first.
+                let on_cancel = || unsafe { GetFocus() == GetDlgItem(h, ID_CANCEL) };
+                let id = if id == ID_OK && dlg.danger() && on_cancel() { ID_CANCEL } else { id };
                 if dlg.command(h, id, code) {
                     unsafe { DestroyWindow(h) };
                 }
@@ -240,6 +243,15 @@ fn run_modal(owner: HWND, title: &str, w: f32, hgt: f32, dlg: Box<dyn Dialog>) -
     unsafe {
         EnableWindow(owner, 0);
         ShowWindow(h, SW_SHOW);
+        // The number to type, else "Cancel" where Enter would overwrite a disk at once.
+        let (typed, ok) = (GetDlgItem(h, ID_TYPED), GetDlgItem(h, ID_OK));
+        SetFocus(if !typed.is_null() && IsWindowVisible(typed) != 0 && IsWindowEnabled(typed) != 0 {
+            typed
+        } else if danger && !ok.is_null() && IsWindowEnabled(ok) != 0 {
+            GetDlgItem(h, ID_CANCEL)
+        } else {
+            GetNextDlgTabItem(h, std::ptr::null_mut(), 0)
+        });
         let mut msg: MSG = std::mem::zeroed();
         while IsWindow(h) != 0 && GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             if IsDialogMessageW(h, &msg) == 0 {

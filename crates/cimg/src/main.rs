@@ -675,7 +675,9 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
         "bitlocker-unlock" => {
             let n: u32 = pos.first().ok_or(USAGE)?.parse().map_err(|_| "disk number expected")?;
+            wincore::disk::query_disk(n).map_err(|e| format!("cannot open disk {n}: {e}"))?;
             let parts = wincore::bitlocker::partitions(n);
+            let mut locked = false;
             if parts.is_empty() {
                 println!("disk {n} has no BitLocker partition");
                 return Ok(());
@@ -687,6 +689,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let Some(vol) = p.volume else {
                     println!("partition {}: locked, but Windows shows no volume for it", p.number);
+                    locked = true;
                     continue;
                 };
                 eprint!("recovery key for partition {} ({}): ", p.number, fmt_bytes(p.len));
@@ -695,14 +698,19 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 wincore::bitlocker::unlock(&vol, key.trim())?;
                 println!("partition {}: unlocked", p.number);
             }
+            if locked {
+                return Err("a partition is still locked".into());
+            }
             Ok(())
         }
         "secboot-check" => {
             if let Some(d) = opt(rest, "--disk") {
                 let n: u32 = d.parse().map_err(|_| "disk number expected")?;
+                wincore::disk::query_disk(n).map_err(|e| format!("cannot open disk {n}: {e}"))?;
+                wincore::secboot::read_firmware()?;
                 let v = wincore::secboot::check_disk(n);
                 if v.is_empty() {
-                    println!("disk {n}: no EFI system partition with a Windows boot manager (or this PC is not UEFI)");
+                    println!("disk {n}: no EFI system partition with a Windows boot manager");
                 }
                 for l in v {
                     println!("{l}");

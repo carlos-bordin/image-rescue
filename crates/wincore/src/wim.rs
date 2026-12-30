@@ -629,9 +629,10 @@ pub fn repair_boot(prep: &BootRepairPrep, ui: &dyn JobUi) -> Result<String, Stri
     drop(w);
     drop(s);
     remove_letter(&esp_vol);
-    std::mem::forget(guard);
     ui.message("marking the partition as the EFI system partition again...");
+    // On failure the guard stays and tries once more.
     set_gpt_type(d, esp, ESP_TYPE)?;
+    std::mem::forget(guard);
     ui.progress(Stage::Apply, 3, 3);
     let mut msg = format!("Boot files rebuilt on disk {n} (bcdboot succeeded); the firmware boot menu of this computer was {}.", if args.contains(&"/nofirmwaresync") { "not changed" } else { "given an entry for it" });
     for l in &secure {

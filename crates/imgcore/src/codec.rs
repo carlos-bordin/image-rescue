@@ -1,8 +1,7 @@
 use crate::error::{Error, Result};
 use crate::format::Codec;
 
-/// Compression settings for a pack. Defaults aim at maximum ratio; the benchmark
-/// phase decides the final numbers.
+/// Compression settings for a pack.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Compression {
     pub level: i32,

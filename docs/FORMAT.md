@@ -1,4 +1,4 @@
-# .cimg image format, version 1.0 (draft for review)
+# .cimg image format, version 1.0
 
 Own format, clean-room (not derived from Macrium `.mrimg`). All integers little-endian. One file, never split.
 
@@ -63,7 +63,7 @@ The sync word lets a salvage scan resync after damage. Kinds:
 - **6 CHECKPOINT**: reserved for resumable backups of static sources.
 - **7 FOOTER** (last record, payload 160 B): bytes 0-31 four `u64` offsets of the META, DISKMAP, STREAM, INDEX records; bytes 32-63 four `u64`: `disk_size, used_bytes (|S|), unique_chunks, ref_count`; bytes 64-95 `file_hash` = BLAKE3-256 of every byte from file offset 0 up to the FOOTER record; bytes 96-159 reserved, must be zero. The footer is found by reading the last 180 bytes of the file.
 
-Order written: META first, then PACKs as the pipeline produces them, then DISKMAP, STREAM, INDEX, FOOTER.
+Order written: PACKs as the pipeline produces them, then DISKMAP, STREAM, INDEX, FOOTER. META comes first (`cimg create`, imports) or directly before DISKMAP (every backup of a disk).
 
 ## 4. Integrity levels
 
@@ -78,8 +78,8 @@ next sync word whose record passes its CRC. A damaged header, footer or INDEX do
 restore: the records are found by scanning and the INDEX is rebuilt from the chunk tables of the
 PACKs. DISKMAP and STREAM exist once; without them only the chunks can be recovered.
 
-**META may be the last record before DISKMAP.** Readers find it through the footer. A backup that
-skips unreadable sectors writes it at the end, with `"unreadable": [[disk_offset, length], ...]`;
+**META may be the last record before DISKMAP.** Readers find it through the footer. Every backup
+of a disk writes it there; when sectors were unreadable it has `"unreadable": [[disk_offset, length], ...]`;
 those ranges are stored as zeros. `"damage"` (2026-12-22, optional) says what they held, per partition:
 `{"partition", "fs", "lost", "lost_records", "elsewhere", "more", "files": [[kind, path, lost_bytes], ...]}`
 with kind `table`, `windows`, `file`, `folder` or `gone`; partition 0 = outside the partitions; no `files`
@@ -96,7 +96,3 @@ Restore is driven **by pack, not by stream**, so the image drive is read sequent
 Everything after the integrity pre-check is a pure function of the file, and resuming a restore only needs the id of the last completed pack. Placement on a larger disk, GPT/MBR conversion and boot repair are done by the layer above, not the container.
 
 **Verifying a fresh backup** must read the file back **uncached** (flush, reopen with `FILE_FLAG_NO_BUFFERING`, sector-aligned reads), otherwise the check reads RAM instead of the USB drive.
-
-## 6. Open points for the benchmark phase
-
-Default codec/level/window (zstd 19 with window_log 27 vs LZMA2), pack size (64 vs 128 MiB), CDC average (64/128/256 KiB). The header and pack `codec` field carry these, so changing defaults does not change the format.

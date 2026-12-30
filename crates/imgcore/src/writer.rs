@@ -278,8 +278,8 @@ pub fn create_image(
     // Only the workers receive: once they have stopped, sending fails instead of waiting forever.
     drop(job_rx);
 
-    // Progress = stream bytes whose packs are on disk (compression lags the reader by up to
-    // threads*2 packs, so counting read bytes would run ahead and then stall).
+    // Stream bytes whose packs are on disk. Progress is the mean of this and the bytes read,
+    // since compression lags the reader.
     let written = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let written_w = written.clone();
     let cancel_w = opts.cancel.clone();

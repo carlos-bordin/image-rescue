@@ -192,6 +192,11 @@ pub fn prepare_apply(wim: &Path, index: u32, disk: u32, allow_physical: bool) ->
         .into_iter()
         .find(|i| i.index == index)
         .ok_or_else(|| format!("image index {index} not found in {}", wim.display()))?;
+    prepare_apply_image(wim, image, disk, allow_physical)
+}
+
+/// `prepare_apply` for an entry of `list_images` (reading that list can take long).
+pub fn prepare_apply_image(wim: &Path, image: WimImage, disk: u32, allow_physical: bool) -> Result<ApplyPrep, String> {
     let d0 = query_disk(disk).map_err(|e| format!("cannot read disk {disk}: {e}"))?;
     let need = image.size + image.size / 10 + (1 << 30);
     let mut fits = |size: u64| -> Result<Vec<String>, String> {

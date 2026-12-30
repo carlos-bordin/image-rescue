@@ -939,7 +939,7 @@ impl ApplyWim {
 
     fn load(&mut self, h: HWND, p: PathBuf) {
         set_text(self.file, &p.to_string_lossy());
-        match wincore::wim::list_images(&p) {
+        match busy(h, || wincore::wim::list_images(&p)) {
             Ok(v) => {
                 let items: Vec<String> = v.iter().map(|i| format!("{}: {} ({})", i.index, i.name, fmt_bytes(i.size))).collect();
                 combo_set(self.edition, &items, 0);
@@ -959,7 +959,7 @@ impl ApplyWim {
     fn recompute(&mut self) {
         self.prep = None;
         let (text, ok) = match (&self.wim, self.images.get(combo_sel(self.edition))) {
-            (Some(w), Some(img)) => match wincore::wim::prepare_apply(w, img.index, self.disk, wincore::pe::is_winpe()) {
+            (Some(w), Some(img)) => match wincore::wim::prepare_apply_image(w, img.clone(), self.disk, wincore::pe::is_winpe()) {
                 Ok(p) => {
                     let ok = !p.refused();
                     self.need_typed = must_type(p.check.disk.bus_type);
@@ -1228,7 +1228,7 @@ impl Dialog for BitLockerUnlock {
         place_bar(Bar { ok: Some((self.ok, 100.0)), cancel: Some(self.cancel), ..Bar::default() }, w, h, s);
     }
 
-    fn command(&mut self, _h: HWND, id: i32, _code: u32) -> bool {
+    fn command(&mut self, h: HWND, id: i32, _code: u32) -> bool {
         match id {
             ID_OK => {
                 let key = get_text(self.key);
@@ -1242,7 +1242,7 @@ impl Dialog for BitLockerUnlock {
                     return false;
                 }
                 set_text(self.status, "Unlocking...");
-                match wincore::bitlocker::unlock(&vol, &key) {
+                match busy(h, || wincore::bitlocker::unlock(&vol, &key)) {
                     Ok(()) => {
                         self.unlocked = true;
                         true
@@ -2002,7 +2002,7 @@ impl Dialog for NetworkFolder {
                 let pass = user.as_ref().map(|_| pass.clone());
                 set_text(self.connect, "Connecting...");
                 enable(self.connect, false);
-                let r = wincore::net::map(&unc, user.as_deref(), pass.as_deref(), letter);
+                let r = busy(h, || wincore::net::map(&unc, user.as_deref(), pass.as_deref(), letter));
                 set_text(self.connect, "Connect");
                 enable(self.connect, true);
                 set_text(self.pass, "");
@@ -2096,11 +2096,11 @@ struct ImagePicker {
 
 impl ImagePicker {
     /// Lists the backups the main window knows already, else (or with `search`) looks for them.
-    fn fill(&mut self, search: bool) {
+    fn fill(&mut self, h: HWND, search: bool) {
         let known = super::with_app(|a| a.images_loaded.then(|| a.images.clone())).flatten();
         let old = unsafe { SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_WAIT)) };
         set_text(self.intro, "Searching the drives for backups...");
-        self.entries = known.filter(|_| !search).unwrap_or_else(wincore::images::find_images);
+        self.entries = known.filter(|_| !search).unwrap_or_else(|| busy(h, wincore::images::find_images));
         lv_clear(self.list);
         for e in &self.entries {
             lv_add(self.list, &image_cells(e));
@@ -2135,7 +2135,12 @@ impl Dialog for ImagePicker {
         theme::set_role(self.rescan, Role::Link);
         self.ok = button(h, "Use this backup", ID_OK);
         self.cancel = button(h, "Cancel", ID_CANCEL);
-        self.fill(false);
+        if super::with_app(|a| a.images_loaded) == Some(true) {
+            self.fill(h, false);
+        } else {
+            // Searched when the window is there.
+            unsafe { PostMessageW(h, WM_COMMAND, ID_PICK_RESCAN as usize, 0) };
+        }
     }
 
     fn layout(&self, w: i32, h: i32, s: f32) {
@@ -2176,7 +2181,10 @@ impl Dialog for ImagePicker {
                 }
             }
             ID_PICK_RESCAN => {
-                self.fill(true);
+                self.fill(h, true);
+                let mut rc: RECT = unsafe { std::mem::zeroed() };
+                unsafe { GetClientRect(h, &mut rc) };
+                self.layout(rc.right, rc.bottom, dpi_scale(h));
                 false
             }
             ID_CANCEL => true,

@@ -8,7 +8,7 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::Controls::Dialogs::*;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows_sys::Win32::System::SystemServices::{SS_LEFT, SS_NOPREFIX};
 use windows_sys::core::BOOL;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -422,6 +422,30 @@ pub fn progress_bar(parent: HWND) -> HWND {
     let h = child(parent, "msctls_progress32", "", 0, 0, 0);
     send(h, PBM_SETRANGE32, 0, 1000);
     h
+}
+
+/// Runs `f` on another thread while window `h` is blocked but still drawn; Windows calls a window
+/// that does not answer for 5 seconds "not responding".
+pub fn busy<T: Send>(h: HWND, f: impl FnOnce() -> T + Send) -> T {
+    unsafe {
+        let focus = GetFocus();
+        EnableWindow(h, 0);
+        let r = std::thread::scope(|s| {
+            let t = s.spawn(f);
+            let mut msg: MSG = std::mem::zeroed();
+            while !t.is_finished() {
+                MsgWaitForMultipleObjects(0, null(), 0, 50, QS_ALLINPUT);
+                while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            t.join().expect("panic = abort")
+        });
+        EnableWindow(h, 1);
+        SetFocus(focus);
+        r
+    }
 }
 
 pub fn null_hwnd() -> HWND {

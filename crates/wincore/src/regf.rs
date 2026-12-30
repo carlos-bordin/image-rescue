@@ -231,7 +231,7 @@ mod tests {
         assert!(ok, "reg {args:?} failed");
     }
 
-    /// Builds a small hive with `reg save` (HKCU, no elevation needed) and reads it back.
+    /// Builds a small hive with `reg save` (needs administrator rights) and reads it back.
     #[test]
     fn reads_values_of_a_saved_hive() {
         let key = format!("HKCU\\Software\\ImageRescueRegfTest{}", std::process::id());
@@ -246,8 +246,13 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let file = dir.join("t.hiv");
         let _ = std::fs::remove_file(&file);
-        reg(&["save", &key, &file.to_string_lossy(), "/y"]);
+        let saved = std::process::Command::new("reg.exe").args(["save", &key, &file.to_string_lossy(), "/y"]).output().unwrap().status.success();
         reg(&["delete", &key, "/f"]);
+        if !saved {
+            let _ = std::fs::remove_dir_all(&dir);
+            eprintln!("skipped: reg save needs an elevated shell");
+            return;
+        }
         let h = Hive::open(&file).unwrap();
         assert_eq!(h.string("Sub\\Deeper", "Name").as_deref(), Some("hello there"));
         assert_eq!(h.string("SUB\\deeper", "name").as_deref(), Some("hello there"));

@@ -454,7 +454,7 @@ impl MrImage {
         let mut notes = Vec::new();
         for (i, &(o, l)) in table.iter().enumerate() {
             if !parts.iter().any(|p| p.number == i as u32 + 1) {
-                notes.push(format!("partition {} ({} bytes at {o}) is not in the image; it will be empty", i + 1, l));
+                notes.push(format!("partition {} ({} bytes at {o}) is not in the image; that place on the target disk is not written and keeps what it holds now", i + 1, l));
             }
         }
         let mut img = MrImage {

@@ -568,11 +568,19 @@ pub fn restore_shrink(prep: &ShrinkPrep, readback: bool, ui: &dyn JobUi) -> JobR
     // MBR: while the temporary copy was attached the target had its disk signature twice, so
     // Windows kept it offline and the moved partitions' references could not be updated.
     // Only when nothing was done (a partial run must not run twice: offsets could chain).
-    if outcome.bootrefs.as_deref().is_some_and(|b| b.contains("boot entries were not updated")) {
+    if f.layout.scheme == Scheme::Mbr {
+        let _ = crate::target::clear_offline_readonly(n);
         if let Some(plan) = cp.plan.as_ref() {
-            let _ = crate::target::clear_offline_readonly(n);
-            outcome.bootrefs = crate::jobs::remap_boot_refs(n, plan, ui);
+            if outcome.bootrefs.as_deref().is_some_and(|b| b.contains("boot entries were not updated")) {
+                outcome.bootrefs = crate::jobs::remap_boot_refs(n, plan, ui);
+            }
+            if outcome.grow.as_deref().is_some_and(|g| g.contains("grow was skipped")) {
+                let off = plan.target_parts.iter().find(|t| t.0 == prep.part).map_or(0, |t| t.1);
+                outcome.grow = Some(crate::target::extend_partition(&cp.check.disk, off).unwrap_or_else(|e| format!("grow was skipped: {e}")))
+                    .filter(|g| !g.contains("already uses all free space"));
+            }
         }
+        outcome.boot = crate::jobs::post_boot_check(n, ui);
     }
     let msg = format!(
         "partition {} was shrunk from {} to {} in a temporary copy ({}), then copied onto disk {n}",

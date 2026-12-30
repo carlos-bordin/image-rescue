@@ -1811,7 +1811,7 @@ fn post_secure_boot(n: u32, ui: &dyn JobUi) -> Vec<String> {
 }
 
 /// Rescue environment: checks that the Windows just written to disk `n` can start on this PC.
-fn post_boot_check(n: u32, ui: &dyn JobUi) -> Vec<String> {
+pub(crate) fn post_boot_check(n: u32, ui: &dyn JobUi) -> Vec<String> {
     if !crate::pe::is_winpe() {
         return Vec::new();
     }

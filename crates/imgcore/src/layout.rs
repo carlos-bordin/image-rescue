@@ -269,6 +269,20 @@ impl SourceLayout {
                 mbr_moves: None,
             });
         }
+        if self.parts.is_empty() {
+            // Nothing says where the data ends (a file system without a partition table, a wiped table).
+            if self.scheme == Scheme::Mbr && target_size > self.disk_size && grow.is_none() {
+                return Ok(LayoutPlan {
+                    target_size,
+                    regions: vec![Region { src: 0, len: self.disk_size, dst: 0 }],
+                    overrides: Vec::new(),
+                    target_parts: Vec::new(),
+                    notes: vec!["the source has no partitions in its table: everything is copied as it is".into()],
+                    mbr_moves: None,
+                });
+            }
+            return Err(bad("the source has no partitions in its table, so it is not known what must be kept: use a target of the same size"));
+        }
         let (ldm_m, ldm_d) = (guid_bytes(LDM_METADATA), guid_bytes(LDM_DATA));
         let dynamic = self.parts.iter().any(|p| match self.scheme {
             Scheme::Mbr => p.type_raw[0] == 0x42,

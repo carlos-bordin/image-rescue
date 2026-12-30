@@ -430,3 +430,17 @@ fn masked_write_pass_equals_plain_and_hash_readback_passes() {
     let st = verify_written(&mut dev, recs, None, None, 1 << 20, &mut |_, _| {}, &|| false).unwrap();
     assert!(st.compared > 0);
 }
+
+/// A disk without partitions in its table: nothing may be left out without a word.
+#[test]
+fn no_partitions_in_the_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let disk = mbr_disk(32 * MIB, &[]);
+    let img = image_of(&disk, 512, dir.path());
+    let out = restore_to(&img, 48 * MIB, dir.path()).unwrap();
+    assert!(out[..disk.len()] == disk[..], "everything is copied");
+    assert!(restore_to(&img, 24 * MIB, dir.path()).is_err());
+    let gpt = gpt_disk(32 * MIB, 512, &[], false);
+    let img = image_of(&gpt, 512, dir.path());
+    assert!(layout_of(&img).unwrap().plan(48 * MIB).is_err());
+}

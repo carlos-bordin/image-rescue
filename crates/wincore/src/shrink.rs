@@ -313,6 +313,8 @@ pub fn prepare_shrink(src: &ShrinkSource, disk: u32, part: Option<u32>, work: Op
     let target = check.disk.size;
     if target >= size {
         problems.push(format!("disk {disk} is not smaller than the {}'s disk; restore or clone normally", src.what()));
+    } else if layout.plan(target).is_ok() {
+        problems.push(format!("the partitions fit on disk {disk} as they are; restore or clone without shrinking"));
     }
     let new_len = match layout.shrink_room(target, p.number) {
         Ok(r) => r.min(p.len),

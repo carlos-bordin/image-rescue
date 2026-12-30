@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:11:42 -0300
+Subject: [PATCH] W6: cancel is seen while a backlog of packs is written
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/imgcore/src/writer.rs | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/crates/imgcore/src/writer.rs b/crates/imgcore/src/writer.rs
+index a0395fa..7a8bd03 100644
+--- a/crates/imgcore/src/writer.rs
++++ b/crates/imgcore/src/writer.rs
+@@ -311,6 +311,10 @@ pub fn create_image(
+             }
+             pending.insert(d.pack_id, d);
+             while let Some(d) = pending.remove(&next) {
++                // Many packs can wait here for a slow one.
++                if cancel_w.as_ref().is_some_and(|c| c.load(Relaxed)) {
++                    return Err(Error::Invalid("cancelled".into()));
++                }
+                 let off = rw.write_record(KIND_PACK, 0, &[&d.head_and_table, &d.compressed])?;
+                 dir.push(PackDirEntry {
+                     pack_id: d.pack_id,
+-- 
+2.55.0.windows.5
+

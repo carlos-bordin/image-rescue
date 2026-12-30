@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:13:11 -0300
+Subject: [PATCH] R6: cimg salvage says truly whether an image can be restored
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/cimg/src/main.rs | 7 +++----
+ 1 file changed, 3 insertions(+), 4 deletions(-)
+
+diff --git a/crates/cimg/src/main.rs b/crates/cimg/src/main.rs
+index d16bf9e..f0e42bf 100644
+--- a/crates/cimg/src/main.rs
++++ b/crates/cimg/src/main.rs
+@@ -911,11 +911,10 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+                     println!("missing or damaged: {what}");
+                 }
+             }
+-            match Image::open_or_recover(&PathBuf::from(pos[0])) {
++            // `maps` reads the disk map, stream and index: without them nothing can be restored.
++            match Image::open_or_recover(&PathBuf::from(pos[0])).and_then(|(img, notes)| Ok((img.maps()?.index.packs.len(), notes))) {
+                 Ok((_, notes)) if notes.is_empty() && r.damage.is_empty() => println!("the image is structurally intact"),
+-                Ok(_) if r.damage.iter().any(|d| r.packs.iter().any(|p| p.file_offset > d.0) && d.0 > 0) => {
+-                    println!("part of the disk's data is damaged: a restore stops at the first damaged pack")
+-                }
++                Ok((n, _)) if n != r.packs.len() => println!("part of the disk's data is damaged: a restore stops at the first damaged pack"),
+                 Ok(_) => println!("the image can still be restored (skip the verification before the restore)"),
+                 Err(e) => return Err(format!("the image cannot be restored: {e}").into()),
+             }
+-- 
+2.55.0.windows.5
+

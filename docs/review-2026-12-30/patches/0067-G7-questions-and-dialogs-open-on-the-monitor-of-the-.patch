@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:21:29 -0300
+Subject: [PATCH] G7: questions and dialogs open on the monitor of the main
+ window
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/gui/src/ask.rs     |  3 +--
+ crates/gui/src/dialogs.rs |  7 +++----
+ crates/gui/src/main.rs    |  3 +--
+ crates/gui/src/w.rs       | 12 ++++++++++++
+ 4 files changed, 17 insertions(+), 8 deletions(-)
+
+diff --git a/crates/gui/src/ask.rs b/crates/gui/src/ask.rs
+index b0d0706..6ed5be5 100644
+--- a/crates/gui/src/ask.rs
++++ b/crates/gui/src/ask.rs
+@@ -133,8 +133,7 @@ fn question(owner: HWND, a: &Ask, kind: Kind) -> Option<bool> {
+     let s = dpi_scale(owner);
+     let px = |v: f32| (v * s).round() as i32;
+     let f = theme::fonts(s);
+-    let mut work: RECT = unsafe { std::mem::zeroed() };
+-    unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut _, 0) };
++    let work = work_area(owner);
+     let m = px(20.0);
+     let w = px(600.0).min(work.right - work.left - px(20.0));
+     let inner = w - 2 * m;
+diff --git a/crates/gui/src/dialogs.rs b/crates/gui/src/dialogs.rs
+index 50c9631..2042be1 100644
+--- a/crates/gui/src/dialogs.rs
++++ b/crates/gui/src/dialogs.rs
+@@ -198,8 +198,7 @@ fn run_modal(owner: HWND, title: &str, w: f32, hgt: f32, dlg: Box<dyn Dialog>) -
+     let t = wide(title);
+     let mut rc: RECT = unsafe { std::mem::zeroed() };
+     unsafe { GetWindowRect(owner, &mut rc) };
+-    let mut work: RECT = unsafe { std::mem::zeroed() };
+-    unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut _, 0) };
++    let work = work_area(owner);
+     let (ww, hh) = (((w * s) as i32).min(work.right - work.left), ((hgt * s) as i32).min(work.bottom - work.top));
+     let h = unsafe {
+         CreateWindowExW(
+@@ -207,8 +206,8 @@ fn run_modal(owner: HWND, title: &str, w: f32, hgt: f32, dlg: Box<dyn Dialog>) -
+             class.as_ptr(),
+             t.as_ptr(),
+             WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN,
+-            rc.left + ((rc.right - rc.left) - ww) / 2,
+-            rc.top + ((rc.bottom - rc.top) - hh) / 3,
++            (rc.left + ((rc.right - rc.left) - ww) / 2).clamp(work.left, (work.right - ww).max(work.left)),
++            (rc.top + ((rc.bottom - rc.top) - hh) / 3).clamp(work.top, (work.bottom - hh).max(work.top)),
+             ww,
+             hh,
+             owner,
+diff --git a/crates/gui/src/main.rs b/crates/gui/src/main.rs
+index b62b56a..b6728e1 100644
+--- a/crates/gui/src/main.rs
++++ b/crates/gui/src/main.rs
+@@ -1735,8 +1735,7 @@ fn main() {
+         }));
+         // Size for the monitor's DPI.
+         let s = dpi_scale(hwnd);
+-        let mut work: RECT = std::mem::zeroed();
+-        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut _, 0);
++        let work = work_area(hwnd);
+         let (ww, wh) = ((1120.0 * s) as i32, (740.0 * s) as i32);
+         if ww > work.right - work.left || wh > work.bottom - work.top {
+             // Small screen (the rescue environment often runs at 1024 x 768): use all of it.
+diff --git a/crates/gui/src/w.rs b/crates/gui/src/w.rs
+index c4a0874..54c88d6 100644
+--- a/crates/gui/src/w.rs
++++ b/crates/gui/src/w.rs
+@@ -85,6 +85,18 @@ pub fn send(h: HWND, msg: u32, wp: usize, lp: isize) -> isize {
+     unsafe { SendMessageW(h, msg, wp, lp) }
+ }
+ 
++/// The monitor `h` is on, without the taskbar.
++pub fn work_area(h: HWND) -> RECT {
++    unsafe {
++        let mut m: MONITORINFO = std::mem::zeroed();
++        m.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
++        if GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut m) == 0 {
++            SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut m.rcWork as *mut RECT as *mut _, 0);
++        }
++        m.rcWork
++    }
++}
++
+ pub fn dpi_scale(h: HWND) -> f32 {
+     #[cfg(feature = "demo")]
+     if let Some(s) = std::env::var("IR_SCALE").ok().and_then(|s| s.parse().ok()) {
+-- 
+2.55.0.windows.5
+

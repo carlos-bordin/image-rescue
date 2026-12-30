@@ -1,0 +1,212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:11:42 -0300
+Subject: [PATCH] W4: progress counts zero runs
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/imgcore/src/source.rs      | 14 +++++++++++---
+ crates/imgcore/src/writer.rs      | 26 +++++++++++++++-----------
+ crates/imgcore/tests/container.rs | 11 +++++++++++
+ 3 files changed, 37 insertions(+), 14 deletions(-)
+
+diff --git a/crates/imgcore/src/source.rs b/crates/imgcore/src/source.rs
+index 13b114e..e3ee5b4 100644
+--- a/crates/imgcore/src/source.rs
++++ b/crates/imgcore/src/source.rs
+@@ -7,6 +7,7 @@ use crate::format::{Extent, ExtentKind};
+ use std::fs::File;
+ use std::io::{self, Read, Seek, SeekFrom};
+ use std::path::Path;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+ use std::sync::mpsc::{sync_channel, Receiver};
+ use std::sync::{Arc, Mutex};
+ 
+@@ -137,6 +138,8 @@ struct ZeroFilter {
+     run_known: bool,
+     ready: Vec<u8>,
+     extents: Vec<Extent>,
++    /// Bytes in long zero runs so far.
++    zeros: Arc<AtomicU64>,
+ }
+ 
+ impl ZeroFilter {
+@@ -160,7 +163,9 @@ impl ZeroFilter {
+                 self.run += n;
+                 if self.run_known {
+                     push_extent(&mut self.extents, off, n, ExtentKind::Zero);
++                    self.zeros.fetch_add(n, Relaxed);
+                 } else if self.run >= ZERO_RUN_MIN {
++                    self.zeros.fetch_add(self.run, Relaxed);
+                     self.run_known = true;
+                     push_extent(&mut self.extents, self.run_off, self.run, ExtentKind::Zero);
+                 }
+@@ -194,6 +199,8 @@ pub(crate) struct UsedStream {
+     next: Option<Piece>,
+     found: Arc<Mutex<Vec<Extent>>>,
+     other: Vec<Extent>,
++    /// Bytes read that are not in S because they became Zero extents (for the progress).
++    pub zeros: Arc<AtomicU64>,
+ }
+ 
+ impl UsedStream {
+@@ -203,9 +210,10 @@ impl UsedStream {
+         let found: Arc<Mutex<Vec<Extent>>> = Arc::default();
+         let (data, other): (Vec<Extent>, Vec<Extent>) = extents.into_iter().partition(|e| e.kind == ExtentKind::Data);
+         let ranges: Vec<(u64, u64)> = data.iter().map(|e| (e.offset, e.len)).collect();
+-        let (d, f) = (damage.clone(), found.clone());
++        let zeros: Arc<AtomicU64> = Arc::default();
++        let (d, f, zc) = (damage.clone(), found.clone(), zeros.clone());
+         let thread = std::thread::spawn(move || {
+-            let mut z = ZeroFilter { next: 0, run: 0, run_off: 0, run_known: false, ready: Vec::new(), extents: Vec::new() };
++            let mut z = ZeroFilter { next: 0, run: 0, run_off: 0, run_known: false, ready: Vec::new(), extents: Vec::new(), zeros: zc };
+             let mut segment = Some(0);
+             let stopped = || io::Error::from(io::ErrorKind::BrokenPipe);
+             let r = read_ranges(&mut *src, &ranges, SEGMENT, d.as_deref(), &mut |at, b| {
+@@ -234,7 +242,7 @@ impl UsedStream {
+             };
+             let _ = tx.send(last);
+         });
+-        UsedStream { rx: Some(rx), thread: Some(thread), damage, cur: Vec::new(), pos: 0, next: None, found, other }
++        UsedStream { rx: Some(rx), thread: Some(thread), damage, cur: Vec::new(), pos: 0, next: None, found, other, zeros }
+     }
+ 
+     fn receive(&mut self) -> io::Result<Option<Piece>> {
+diff --git a/crates/imgcore/src/writer.rs b/crates/imgcore/src/writer.rs
+index d45e78e..a0395fa 100644
+--- a/crates/imgcore/src/writer.rs
++++ b/crates/imgcore/src/writer.rs
+@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashMap};
+ use crate::retry::RetryFile;
+ use std::io::BufWriter;
+ use std::path::Path;
++use std::sync::atomic::Ordering::Relaxed;
+ use std::sync::mpsc::{channel, sync_channel};
+ use std::sync::{Arc, Mutex};
+ use std::thread;
+@@ -256,7 +257,7 @@ pub fn create_image(
+             };
+             match job {
+                 Ok(j) => {
+-                    if cancel_k.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
++                    if cancel_k.as_ref().is_some_and(|c| c.load(Relaxed)) {
+                         break;
+                     }
+                     let raw = j.data.len() as u64;
+@@ -291,7 +292,7 @@ pub fn create_image(
+         let mut pending: BTreeMap<u32, Done> = BTreeMap::new();
+         let mut next = 0u32;
+         loop {
+-            if cancel_w.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
++            if cancel_w.as_ref().is_some_and(|c| c.load(Relaxed)) {
+                 return Err(Error::Invalid("cancelled".into()));
+             }
+             let res = match done_rx.recv_timeout(std::time::Duration::from_millis(200)) {
+@@ -318,7 +319,7 @@ pub fn create_image(
+                     chunk_count: d.chunk_count,
+                     uncompressed_len: d.uncompressed_len,
+                 });
+-                written_w.store(d.processed_end, std::sync::atomic::Ordering::Relaxed);
++                written_w.store(d.processed_end, Relaxed);
+                 next += 1;
+                 room_w.release((d.compressed.len() as u64).min(d.uncompressed_len));
+             }
+@@ -346,6 +347,9 @@ pub fn create_image(
+     // Producer: chunk S, dedup, build packs.
+     // Reads the source ahead on its own thread, so reading and chunking overlap.
+     let mut stream = UsedStream::new(source, extents, opts.damage.clone(), 4);
++    let zeros = stream.zeros.clone();
++    // Half for reading, half for writing; long zero runs are never written.
++    let done = |processed: u64| (processed + written.load(Relaxed)) / 2 + zeros.load(Relaxed);
+     let mut seen: HashMap<[u8; 32], u64> = HashMap::new();
+     // In the order of the packs, which gives the chunks their final numbers. Until then a chunk
+     // has a number in the order of the stream; `final_id` translates.
+@@ -395,7 +399,7 @@ pub fn create_image(
+                     break 'outer;
+                 }
+             };
+-            if opts.cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
++            if opts.cancel.as_ref().is_some_and(|c| c.load(Relaxed)) {
+                 produce_err = Some(Error::Invalid("cancelled".into()));
+                 break 'outer;
+             }
+@@ -419,13 +423,13 @@ pub fn create_image(
+                 if !send(job) {
+                     break 'outer;
+                 }
+-                progress((processed + written.load(std::sync::atomic::Ordering::Relaxed)) / 2, total_data);
++                progress(done(processed), total_data);
+             }
+         }
+         segments.push((at, refs));
+     }
+     while produce_err.is_none() {
+-        if opts.cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
++        if opts.cancel.as_ref().is_some_and(|c| c.load(Relaxed)) {
+             produce_err = Some(Error::Invalid("cancelled".into()));
+             break;
+         }
+@@ -435,17 +439,17 @@ pub fn create_image(
+         if !send(job) {
+             break;
+         }
+-        progress((processed + written.load(std::sync::atomic::Ordering::Relaxed)) / 2, total_data);
++        progress(done(processed), total_data);
+     }
+     drop(waiting);
+     drop(job_tx);
+     while !writer_thread.is_finished() {
+-        progress((processed + written.load(std::sync::atomic::Ordering::Relaxed)) / 2, total_data);
++        progress(done(processed), total_data);
+         thread::sleep(std::time::Duration::from_millis(250));
+     }
+     // After a cancel, packs still being compressed are abandoned: those workers hold no file
+     // handle and exit on their own once their send fails.
+-    if !opts.cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
++    if !opts.cancel.as_ref().is_some_and(|c| c.load(Relaxed)) {
+         for w in workers {
+             let _ = w.join();
+         }
+@@ -453,7 +457,7 @@ pub fn create_image(
+     let writer_result = writer_thread
+         .join()
+         .map_err(|_| Error::Invalid("writer thread panicked".into()))?;
+-    if opts.cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
++    if opts.cancel.as_ref().is_some_and(|c| c.load(Relaxed)) {
+         return Err(Error::Invalid("cancelled".into()));
+     }
+     // First: when the image cannot be written, reading is stopped too, which can fail in turn.
+@@ -461,7 +465,7 @@ pub fn create_image(
+     if let Some(e) = produce_err {
+         return Err(e);
+     }
+-    progress(processed, total_data);
++    progress(processed + zeros.load(Relaxed), total_data);
+ 
+     // Trailing records.
+     let final_extents = stream.extents();
+diff --git a/crates/imgcore/tests/container.rs b/crates/imgcore/tests/container.rs
+index e99f287..8c1b2d9 100644
+--- a/crates/imgcore/tests/container.rs
++++ b/crates/imgcore/tests/container.rs
+@@ -334,6 +334,17 @@ fn uncached_verify_reads_the_file_without_the_os_cache() {
+         .expect("uncached full verify");
+ }
+ 
++#[test]
++fn progress_counts_zero_runs() {
++    let dir = tempfile::tempdir().unwrap();
++    let mut disk = Rng(5).bytes(MIB);
++    disk.resize(8 * MIB, 0);
++    let mut last = (0, 0);
++    let ext = vec![ext(0, 8 * MIB, ExtentKind::Data)];
++    create_image(Box::new(MemSource(disk)), ext, &dir.path().join("p.cimg"), &small_opts(), &mut |d, t| last = (d, t)).unwrap();
++    assert_eq!(last, (8 * MIB as u64, 8 * MIB as u64));
++}
++
+ #[test]
+ fn all_zero_and_tiny_disks_work() {
+     let dir = tempfile::tempdir().unwrap();
+-- 
+2.55.0.windows.5
+

@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:17:13 -0300
+Subject: [PATCH] J5: after an MBR shrink the target is brought online and
+ checked again
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/wincore/src/jobs.rs   |  2 +-
+ crates/wincore/src/shrink.rs | 14 +++++++++++---
+ 2 files changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/crates/wincore/src/jobs.rs b/crates/wincore/src/jobs.rs
+index 32370d2..becaabc 100644
+--- a/crates/wincore/src/jobs.rs
++++ b/crates/wincore/src/jobs.rs
+@@ -1811,7 +1811,7 @@ fn post_secure_boot(n: u32, ui: &dyn JobUi) -> Vec<String> {
+ }
+ 
+ /// Rescue environment: checks that the Windows just written to disk `n` can start on this PC.
+-fn post_boot_check(n: u32, ui: &dyn JobUi) -> Vec<String> {
++pub(crate) fn post_boot_check(n: u32, ui: &dyn JobUi) -> Vec<String> {
+     if !crate::pe::is_winpe() {
+         return Vec::new();
+     }
+diff --git a/crates/wincore/src/shrink.rs b/crates/wincore/src/shrink.rs
+index d1b1e7f..c51f355 100644
+--- a/crates/wincore/src/shrink.rs
++++ b/crates/wincore/src/shrink.rs
+@@ -568,11 +568,19 @@ pub fn restore_shrink(prep: &ShrinkPrep, readback: bool, ui: &dyn JobUi) -> JobR
+     // MBR: while the temporary copy was attached the target had its disk signature twice, so
+     // Windows kept it offline and the moved partitions' references could not be updated.
+     // Only when nothing was done (a partial run must not run twice: offsets could chain).
+-    if outcome.bootrefs.as_deref().is_some_and(|b| b.contains("boot entries were not updated")) {
++    if f.layout.scheme == Scheme::Mbr {
++        let _ = crate::target::clear_offline_readonly(n);
+         if let Some(plan) = cp.plan.as_ref() {
+-            let _ = crate::target::clear_offline_readonly(n);
+-            outcome.bootrefs = crate::jobs::remap_boot_refs(n, plan, ui);
++            if outcome.bootrefs.as_deref().is_some_and(|b| b.contains("boot entries were not updated")) {
++                outcome.bootrefs = crate::jobs::remap_boot_refs(n, plan, ui);
++            }
++            if outcome.grow.as_deref().is_some_and(|g| g.contains("grow was skipped")) {
++                let off = plan.target_parts.iter().find(|t| t.0 == prep.part).map_or(0, |t| t.1);
++                outcome.grow = Some(crate::target::extend_partition(&cp.check.disk, off).unwrap_or_else(|e| format!("grow was skipped: {e}")))
++                    .filter(|g| !g.contains("already uses all free space"));
++            }
+         }
++        outcome.boot = crate::jobs::post_boot_check(n, ui);
+     }
+     let msg = format!(
+         "partition {} was shrunk from {} to {} in a temporary copy ({}), then copied onto disk {n}",
+-- 
+2.55.0.windows.5
+

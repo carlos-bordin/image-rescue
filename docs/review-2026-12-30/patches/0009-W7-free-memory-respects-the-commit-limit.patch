@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:11:42 -0300
+Subject: [PATCH] W7: free memory respects the commit limit
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/imgcore/src/mem.rs | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/crates/imgcore/src/mem.rs b/crates/imgcore/src/mem.rs
+index 845de4b..b87e03e 100644
+--- a/crates/imgcore/src/mem.rs
++++ b/crates/imgcore/src/mem.rs
+@@ -2,7 +2,8 @@
+ 
+ use std::sync::{Condvar, Mutex};
+ 
+-/// Physical memory free right now (`None` when unknown).
++/// Memory this process can still use without paging (`None` when unknown): free physical memory,
++/// or what is left of the commit limit (`rest[1]`, ullAvailPageFile) when that is less.
+ #[cfg(windows)]
+ pub fn available() -> Option<u64> {
+     #[repr(C)]
+@@ -18,7 +19,7 @@ pub fn available() -> Option<u64> {
+         fn GlobalMemoryStatusEx(m: *mut MemoryStatusEx) -> i32;
+     }
+     let mut m = MemoryStatusEx { length: std::mem::size_of::<MemoryStatusEx>() as u32, load: 0, total_phys: 0, avail_phys: 0, rest: [0; 5] };
+-    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.avail_phys)
++    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.avail_phys.min(m.rest[1]))
+ }
+ 
+ #[cfg(not(windows))]
+-- 
+2.55.0.windows.5
+

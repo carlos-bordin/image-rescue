@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:13:10 -0300
+Subject: [PATCH] R3: restoring a Reflect image clears an old hibernation
+ header
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/imgcore/src/mrimg.rs   | 11 +++++++++++
+ crates/imgcore/src/ntfsmap.rs | 25 +++++++++++++++++++++++++
+ 2 files changed, 36 insertions(+)
+
+diff --git a/crates/imgcore/src/mrimg.rs b/crates/imgcore/src/mrimg.rs
+index 4bad23c..20d4e89 100644
+--- a/crates/imgcore/src/mrimg.rs
++++ b/crates/imgcore/src/mrimg.rs
+@@ -472,6 +472,17 @@ impl MrImage {
+             if &bs[3..11] != b"NTFS    " || bs[510] != 0x55 || bs[511] != 0xAA {
+                 continue;
+             }
++            // As in our own backups: a valid old header must not stay on the disk.
++            let base = p.offset;
++            let mut rd = |o: u64, b: &mut [u8]| -> Result<()> {
++                Ok(src.read_at(base.checked_add(o).ok_or_else(|| fmt_err("offset overflow"))?, b)?)
++            };
++            if let Ok(Some((o, l))) = crate::ntfsmap::root_file_start(&mut rd, "hiberfil.sys") {
++                let l = l.min(64 << 10);
++                if o.checked_add(l).is_some_and(|e| e <= p.len) {
++                    add.push((base + o, vec![0u8; l as usize]));
++                }
++            }
+             let Some(at) = le64(&bs, 0x28).checked_mul(SECTOR).filter(|a| a.checked_add(SECTOR).is_some_and(|e| e <= p.len)) else { continue };
+             let blk = (at / p.block) as usize;
+             if p.records.get(blk).is_none_or(|r| r.clen == 0) {
+diff --git a/crates/imgcore/src/ntfsmap.rs b/crates/imgcore/src/ntfsmap.rs
+index 54c7407..640bae4 100644
+--- a/crates/imgcore/src/ntfsmap.rs
++++ b/crates/imgcore/src/ntfsmap.rs
+@@ -333,6 +333,31 @@ pub fn table_ranges(read: &mut ReadVolume) -> Result<Vec<(u64, u64)>> {
+     Ok(v.mft.iter().filter_map(|m| Some((m.1?.checked_mul(v.cluster)?, m.2.checked_mul(v.cluster)?))).collect())
+ }
+ 
++/// First piece of the file `name` in the top folder: `(volume offset, length)`. None = no such
++/// file, or its place is not in its own record.
++pub fn root_file_start(read: &mut ReadVolume, name: &str) -> Result<Option<(u64, u64)>> {
++    let v = Volume::open(read)?;
++    let Some(root) = v.read_record(read, 5) else { return Ok(None) };
++    let mut all = Vec::new();
++    for a in &attrs(&root) {
++        if a.kind == 0x90 {
++            all.extend(a.value().and_then(|b| b.get(16..)).map(entries).unwrap_or_default());
++        } else if a.kind == 0xA0 {
++            let mut b = v.read_runs(read, &a.runs().unwrap_or_default(), 64 << 20);
++            for block in b.chunks_mut(4096) {
++                if block.len() == 4096 && fix_block(block, b"INDX") {
++                    all.extend(entries(&block[24..]));
++                }
++            }
++        }
++    }
++    let Some(no) = all.iter().find(|e| e.2.eq_ignore_ascii_case(name)).map(|e| e.0) else { return Ok(None) };
++    let Some(r) = v.read_record(read, no) else { return Ok(None) };
++    // Unnamed $DATA only.
++    let runs = attrs(&r).iter().find(|a| a.kind == 0x80 && a.body[9] == 0).and_then(|a| a.runs()).unwrap_or_default();
++    Ok(runs.first().filter(|r| r.0 == 0).and_then(|r| Some((r.1?.checked_mul(v.cluster)?, r.2.checked_mul(v.cluster)?))))
++}
++
+ /// The files that own the bytes in `holes` (volume offset, length; sorted, not overlapping).
+ /// `progress(done, total)` returns false to stop.
+ pub fn files_at(read: &mut ReadVolume, holes: &[(u64, u64)], progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<Report> {
+-- 
+2.55.0.windows.5
+

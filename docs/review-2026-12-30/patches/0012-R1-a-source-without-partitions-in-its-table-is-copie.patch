@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:13:10 -0300
+Subject: [PATCH] R1: a source without partitions in its table is copied whole
+ or refused, never skipped
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/imgcore/src/layout.rs   | 14 ++++++++++++++
+ crates/imgcore/tests/layout.rs | 14 ++++++++++++++
+ 2 files changed, 28 insertions(+)
+
+diff --git a/crates/imgcore/src/layout.rs b/crates/imgcore/src/layout.rs
+index ac35836..44fb8bc 100644
+--- a/crates/imgcore/src/layout.rs
++++ b/crates/imgcore/src/layout.rs
+@@ -269,6 +269,20 @@ impl SourceLayout {
+                 mbr_moves: None,
+             });
+         }
++        if self.parts.is_empty() {
++            // Nothing says where the data ends (a file system without a partition table, a wiped table).
++            if self.scheme == Scheme::Mbr && target_size > self.disk_size && grow.is_none() {
++                return Ok(LayoutPlan {
++                    target_size,
++                    regions: vec![Region { src: 0, len: self.disk_size, dst: 0 }],
++                    overrides: Vec::new(),
++                    target_parts: Vec::new(),
++                    notes: vec!["the source has no partitions in its table: everything is copied as it is".into()],
++                    mbr_moves: None,
++                });
++            }
++            return Err(bad("the source has no partitions in its table, so it is not known what must be kept: use a target of the same size"));
++        }
+         let (ldm_m, ldm_d) = (guid_bytes(LDM_METADATA), guid_bytes(LDM_DATA));
+         let dynamic = self.parts.iter().any(|p| match self.scheme {
+             Scheme::Mbr => p.type_raw[0] == 0x42,
+diff --git a/crates/imgcore/tests/layout.rs b/crates/imgcore/tests/layout.rs
+index 5379282..2e35c24 100644
+--- a/crates/imgcore/tests/layout.rs
++++ b/crates/imgcore/tests/layout.rs
+@@ -430,3 +430,17 @@ fn masked_write_pass_equals_plain_and_hash_readback_passes() {
+     let st = verify_written(&mut dev, recs, None, None, 1 << 20, &mut |_, _| {}, &|| false).unwrap();
+     assert!(st.compared > 0);
+ }
++
++/// A disk without partitions in its table: nothing may be left out without a word.
++#[test]
++fn no_partitions_in_the_table() {
++    let dir = tempfile::tempdir().unwrap();
++    let disk = mbr_disk(32 * MIB, &[]);
++    let img = image_of(&disk, 512, dir.path());
++    let out = restore_to(&img, 48 * MIB, dir.path()).unwrap();
++    assert!(out[..disk.len()] == disk[..], "everything is copied");
++    assert!(restore_to(&img, 24 * MIB, dir.path()).is_err());
++    let gpt = gpt_disk(32 * MIB, 512, &[], false);
++    let img = image_of(&gpt, 512, dir.path());
++    assert!(layout_of(&img).unwrap().plan(48 * MIB).is_err());
++}
+-- 
+2.55.0.windows.5
+

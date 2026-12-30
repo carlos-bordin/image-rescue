@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:15:48 -0300
+Subject: [PATCH] T3: relative image paths protect the disk they are on
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/wincore/src/target.rs | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/crates/wincore/src/target.rs b/crates/wincore/src/target.rs
+index 3bdce33..8fb0058 100644
+--- a/crates/wincore/src/target.rs
++++ b/crates/wincore/src/target.rs
+@@ -30,6 +30,8 @@ fn io_err(msg: String) -> io::Error {
+ 
+ /// Disks holding the volume that contains `path` (all extents).
+ pub(crate) fn disks_of_path(path: &Path) -> io::Result<Vec<u32>> {
++    // GetVolumePathNameW answers a relative path with the boot volume.
++    let path = &std::path::absolute(path)?;
+     let w = wide(&path.to_string_lossy());
+     let mut mount = [0u16; 1024];
+     let mut vol = [0u16; 128];
+-- 
+2.55.0.windows.5
+

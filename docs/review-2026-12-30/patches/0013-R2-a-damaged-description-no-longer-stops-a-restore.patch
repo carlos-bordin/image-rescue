@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:13:10 -0300
+Subject: [PATCH] R2: a damaged description no longer stops a restore
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/imgcore/src/format.rs    | 10 ++++++++++
+ crates/imgcore/src/reader.rs    |  8 +++++++-
+ crates/imgcore/src/recover.rs   |  3 +++
+ crates/imgcore/tests/recover.rs |  4 +++-
+ 4 files changed, 23 insertions(+), 2 deletions(-)
+
+diff --git a/crates/imgcore/src/format.rs b/crates/imgcore/src/format.rs
+index 1aa30a1..455e5fb 100644
+--- a/crates/imgcore/src/format.rs
++++ b/crates/imgcore/src/format.rs
+@@ -452,6 +452,16 @@ impl<R: Read> RecordReader<R> {
+         Ok(b)
+     }
+ 
++    /// Passes over `n` bytes unchecked (`hash_before_footer` is of no use afterwards).
++    pub fn skip(&mut self, n: u64) -> Result<()> {
++        let got = std::io::copy(&mut self.inner.by_ref().take(n), &mut std::io::sink())?;
++        if got != n {
++            return Err(Error::Format("the file ends before its first pack".into()));
++        }
++        self.pos += n;
++        Ok(())
++    }
++
+     /// Next record, or `None` at a clean end of file. A partial record is an error.
+     pub fn next_record(&mut self) -> Result<Option<Record>> {
+         let mut hdr = [0u8; REC_HDR_LEN];
+diff --git a/crates/imgcore/src/reader.rs b/crates/imgcore/src/reader.rs
+index afd66d2..ce437f5 100644
+--- a/crates/imgcore/src/reader.rs
++++ b/crates/imgcore/src/reader.rs
+@@ -413,6 +413,8 @@ impl Image {
+         let index = self.index_or_rebuild()?.0;
+         let placements = build_placements(&diskmap, &refs, &index.chunk_lens, self.footer.used_bytes)?;
+         drop(refs);
++        let pack_count = index.packs.len() as u64;
++        let first_pack = index.packs.first().map_or(HEADER_LEN as u64, |p| p.file_offset);
+         let mut report = RestoreReport::default();
+ 
+         for e in &diskmap {
+@@ -448,12 +450,16 @@ impl Image {
+                 sc.spawn(move || {
+                     let mut rr = RecordReader::new(reader);
+                     rr.set_limit(file_len);
+-                    if let Err(e) = rr.read_header_block() {
++                    // What lies before the first pack and after the last one is not needed here.
++                    if let Err(e) = rr.read_header_block().and_then(|_| rr.skip(first_pack.saturating_sub(HEADER_LEN as u64))) {
+                         let _ = done_tx.send((0, Err(e)));
+                         return;
+                     }
+                     let mut seq = 0u64;
+                     loop {
++                        if seq == pack_count {
++                            return;
++                        }
+                         let rec = match rr.next_record() {
+                             Ok(Some(r)) => r,
+                             Ok(None) => return,
+diff --git a/crates/imgcore/src/recover.rs b/crates/imgcore/src/recover.rs
+index 19032da..3a4b56f 100644
+--- a/crates/imgcore/src/recover.rs
++++ b/crates/imgcore/src/recover.rs
+@@ -349,6 +349,9 @@ impl Image {
+         if img.index_or_rebuild()?.1 {
+             notes.push("the image's index is damaged; it was rebuilt from the packs".into());
+         }
++        if matches!(img.meta_json(), Err(Error::Corrupt(_) | Error::Format(_))) {
++            notes.push("the image's description is damaged: its warnings about unreadable areas, if any, are not known".into());
++        }
+         Ok((img, notes))
+     }
+ }
+diff --git a/crates/imgcore/tests/recover.rs b/crates/imgcore/tests/recover.rs
+index bac4d3d..07941a2 100644
+--- a/crates/imgcore/tests/recover.rs
++++ b/crates/imgcore/tests/recover.rs
+@@ -115,7 +115,9 @@ fn damaged_index_footer_or_header_still_restores() {
+     let (disk, p) = sample(dir.path());
+     let good = Image::open(&p).unwrap();
+     let len = good.file_len;
+-    let cases: [(&str, Vec<u64>); 7] = [
++    let cases: [(&str, Vec<u64>); 9] = [
++        ("meta", vec![good.footer.meta_off + 20]),
++        ("meta-length", vec![good.footer.meta_off + 12]),
+         ("index", vec![good.footer.index_off + 30]),
+         ("index-sync", vec![good.footer.index_off]),
+         ("footer", vec![len - 60]),
+-- 
+2.55.0.windows.5
+

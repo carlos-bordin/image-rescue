@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:15:48 -0300
+Subject: [PATCH] T6: backups on a share of a PC with the same volume serial
+ are accepted in the rescue environment
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/wincore/src/target.rs | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/crates/wincore/src/target.rs b/crates/wincore/src/target.rs
+index 8fb0058..48da192 100644
+--- a/crates/wincore/src/target.rs
++++ b/crates/wincore/src/target.rs
+@@ -61,6 +61,8 @@ pub(crate) fn disks_of_path(path: &Path) -> io::Result<Vec<u32>> {
+             (ok != 0).then_some(sn)
+         };
+         match serial(&mount) {
++            // The rescue environment shares nothing itself; PCs restored from one image have equal serials.
++            Some(_) if crate::pe::is_winpe() && !m.starts_with(r"\\?\") && !m.starts_with(r"\\.\") => return Ok(Vec::new()),
+             Some(sn) => {
+                 let mut disks = Vec::new();
+                 for (guid, ext) in all_volumes() {
+-- 
+2.55.0.windows.5
+

@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:24:20 -0300
+Subject: [PATCH] D1: DESIGN: behaviour changed by the review of 2026-12-30
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ docs/DESIGN.md | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/docs/DESIGN.md b/docs/DESIGN.md
+index c42ca21..9036277 100644
+--- a/docs/DESIGN.md
++++ b/docs/DESIGN.md
+@@ -221,6 +221,17 @@ Session log (2026-12-22, owner request; `wincore::trace`, `wincore::sysinfo`): o
+ - Never in it: what is typed into a field, passwords, recovery keys. It does hold serial numbers, the computer name, IP addresses and paths.
+ - Tested in Windows (backup, restore, refusal, window, forced crash). Not tested in the rescue environment; every DLL needed is on the existing media.
+ 
++Whole-project review (2026-12-30, findings and tests: `docs/review-2026-12-30/README.md`), behaviour that changed:
++- A disk whose partitions are unknown (no table, Linux LVM/LUKS on the whole disk) is stored whole, with a warning. Free space of FAT is left out only in partitions of a FAT type.
++- An unlocked BitLocker partition must hold NTFS; ReFS, exFAT and FAT inside are refused with that reason. BitLocker To Go is recognized.
++- Stop during the read-back of a restore or clone: the disk is written completely, so growing and the boot entries are still done. The job ends as stopped and no FINISHED line is written.
++- A source without partitions in its table is restored onto another disk size whole, or refused.
++- Restoring a `.mrimg` clears the first 64 KiB of `hiberfil.sys`, as a `.cimg` backup does. A moved MBR partition gets its new start in its boot sector.
++- The temporary VHDX of a shrink is attached only while the program runs; the next shrink deletes leftovers in the same work folder.
++- In the rescue environment a rescue stick is never erased (an update of its rescue files stays possible), and drivers are loaded only from rescue media.
++- Read retries after a dropout stop when another connected disk looks exactly like the lost one.
++- `cimg`: Ctrl+C stops at a safe point; options and arguments without effect are errors; `boot-check` fails when it could not check.
++
+ ## 11. Build order
+ 
+ Image engine -> restore engine -> ISO builder -> GUI. Implementation must run from an elevated session.
+-- 
+2.55.0.windows.5
+

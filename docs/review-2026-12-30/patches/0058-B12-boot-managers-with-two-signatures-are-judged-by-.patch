@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:19:34 -0300
+Subject: [PATCH] B12: boot managers with two signatures are judged by all of
+ them
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/wincore/src/secboot.rs | 65 +++++++++++++++++++++++++++--------
+ 1 file changed, 51 insertions(+), 14 deletions(-)
+
+diff --git a/crates/wincore/src/secboot.rs b/crates/wincore/src/secboot.rs
+index 7be6b46..e7cdbca 100644
+--- a/crates/wincore/src/secboot.rs
++++ b/crates/wincore/src/secboot.rs
+@@ -161,16 +161,23 @@ fn pe_layout(b: &[u8]) -> Option<Pe> {
+     Some(Pe { checksum_at: opt + 64, secdir_at, cert_off: u32_at(secdir_at)? as usize, cert_len: u32_at(secdir_at + 4)? as usize })
+ }
+ 
+-/// The PKCS#7 blob of the first WIN_CERTIFICATE (type PKCS_SIGNED_DATA).
+-pub fn pe_pkcs7(b: &[u8]) -> Option<&[u8]> {
+-    let p = pe_layout(b)?;
+-    let w = b.get(p.cert_off..p.cert_off.checked_add(p.cert_len)?)?;
+-    let len = u32::from_le_bytes(w.get(0..4)?.try_into().unwrap()) as usize;
+-    let ty = u16::from_le_bytes(w.get(6..8)?.try_into().unwrap());
+-    if ty != 2 || len < 8 {
+-        return None;
++/// The PKCS#7 blobs of the file (WIN_CERTIFICATE entries of type PKCS_SIGNED_DATA).
++fn pe_signatures(b: &[u8]) -> Vec<&[u8]> {
++    let mut v = Vec::new();
++    let Some(p) = pe_layout(b) else { return v };
++    let mut w = p.cert_off.checked_add(p.cert_len).and_then(|e| b.get(p.cert_off..e)).unwrap_or_default();
++    while w.len() >= 8 {
++        let len = u32::from_le_bytes(w[0..4].try_into().unwrap()) as usize;
++        if len < 8 || len > w.len() {
++            break;
++        }
++        if u16::from_le_bytes(w[6..8].try_into().unwrap()) == 2 {
++            v.push(&w[8..len]);
++        }
++        // Entries are 8-byte aligned.
++        w = w.get(len.next_multiple_of(8)..).unwrap_or_default();
+     }
+-    w.get(8..len)
++    v
+ }
+ 
+ #[link(name = "bcrypt")]
+@@ -303,16 +310,21 @@ pub struct Check {
+ 
+ /// Checks boot manager `file` (bytes) against `fw`.
+ pub fn check(file: &[u8], fw: &Firmware) -> Check {
+-    let Some(sig) = pe_pkcs7(file).and_then(parse_pkcs7) else {
++    let sigs: Vec<Signature> = pe_signatures(file).into_iter().filter_map(parse_pkcs7).collect();
++    let Some(first) = sigs.first() else {
+         return Check { verdict: Verdict::Unsigned, signer_ca: String::new(), hash_unchecked: true };
+     };
++    let in_db = |s: &&Signature| s.certs.iter().any(|c| fw.db.certs.iter().any(|d| d.der == c.der || d.subject == c.issuer));
++    // Firmware starts a file when one of its signatures is trusted.
++    let good = sigs.iter().find(in_db);
++    let sig = good.unwrap_or(first);
+     // The CA that issued the signing (leaf) certificate: the one that issued no other.
+     let leaf = sig.certs.iter().find(|c| !sig.certs.iter().any(|o| o.issuer == c.subject && o.der != c.der)).or(sig.certs.first());
+     let signer_ca = leaf.map(|c| Cert::cn(&c.issuer)).unwrap_or_default();
+     let hash = authenticode_sha256(file);
+-    let hash_ok = hash.is_some() && sig.digest.is_some() && hash == sig.digest;
+-    let revoked = (hash_ok && fw.dbx.sha256.contains(&hash.unwrap())) || sig.certs.iter().any(|c| fw.dbx.certs.iter().any(|x| x.der == c.der));
+-    let trusted = sig.certs.iter().any(|c| fw.db.certs.iter().any(|d| d.der == c.der || d.subject == c.issuer));
++    let hash_ok = hash.is_some() && sigs.iter().any(|s| s.digest == hash);
++    let revoked = (hash_ok && fw.dbx.sha256.contains(&hash.unwrap())) || sigs.iter().flat_map(|s| &s.certs).any(|c| fw.dbx.certs.iter().any(|x| x.der == c.der));
++    let trusted = good.is_some();
+     let verdict = if revoked {
+         Verdict::Revoked
+     } else if trusted {
+@@ -407,7 +419,7 @@ mod tests {
+             (r"C:\Windows\Boot\EFI_EX\bootmgfw_EX.efi", "Windows UEFI CA 2023"),
+         ] {
+             let Ok(b) = std::fs::read(path) else { continue };
+-            let sig = parse_pkcs7(pe_pkcs7(&b).expect("signature")).expect("pkcs7");
++            let sig = parse_pkcs7(pe_signatures(&b)[0]).expect("pkcs7");
+             assert!(!sig.certs.is_empty(), "{path}");
+             assert_eq!(authenticode_sha256(&b), sig.digest, "{path}");
+             let fw = Firmware { secure_boot_on: true, db: SigDb::default(), dbx: SigDb::default() };
+@@ -420,4 +432,29 @@ mod tests {
+             assert_eq!(check(&b, &fw).verdict, Verdict::Revoked);
+         }
+     }
++
++    /// A file signed by the 2011 and the 2023 CA: both signatures are read, and trust in either is enough.
++    #[test]
++    fn second_signature_counts() {
++        let read = |p: &str| std::fs::read(p).ok();
++        let (Some(a), Some(b)) = (read(r"C:\Windows\Boot\EFI\bootmgfw.efi"), read(r"C:\Windows\Boot\EFI_EX\bootmgfw_EX.efi")) else { return };
++        let p = pe_layout(&a).unwrap();
++        let mut file = a[..p.cert_off].to_vec();
++        for s in [pe_signatures(&a)[0], pe_signatures(&b)[0]] {
++            file.extend_from_slice(&(s.len() as u32 + 8).to_le_bytes());
++            file.extend_from_slice(&[0, 2, 2, 0]);
++            file.extend_from_slice(s);
++            file.resize(file.len().next_multiple_of(8), 0);
++        }
++        let len = (file.len() - p.cert_off) as u32;
++        file[p.secdir_at + 4..p.secdir_at + 8].copy_from_slice(&len.to_le_bytes());
++        assert_eq!(pe_signatures(&file).len(), 2);
++        let certs = parse_pkcs7(pe_signatures(&b)[0]).unwrap().certs;
++        let fw = Firmware { secure_boot_on: true, db: SigDb { certs, sha256: Vec::new() }, dbx: SigDb::default() };
++        let c = check(&file, &fw);
++        assert_eq!(c.verdict, Verdict::Trusted);
++        assert_eq!(c.signer_ca, "Windows UEFI CA 2023");
++        assert!(!c.hash_unchecked);
++        assert_eq!(check(&a, &fw).verdict, Verdict::NotInDb);
++    }
+ }
+-- 
+2.55.0.windows.5
+

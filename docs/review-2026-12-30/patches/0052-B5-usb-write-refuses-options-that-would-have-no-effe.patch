@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:19:33 -0300
+Subject: [PATCH] B5: usb-write refuses options that would have no effect
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/cimg/src/main.rs | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/crates/cimg/src/main.rs b/crates/cimg/src/main.rs
+index 6495b9f..7762e8b 100644
+--- a/crates/cimg/src/main.rs
++++ b/crates/cimg/src/main.rs
+@@ -740,6 +740,14 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+             if pos.len() != if build { 1 } else { 2 } {
+                 return Err(USAGE.into());
+             }
++            for f in ["--bootex", "--drivers", "--no-pc-drivers", "--winre"] {
++                if !build && flag(rest, f) {
++                    return Err(format!("{f} works only with --build: an ISO is written as it is").into());
++                }
++            }
++            if flag(rest, "--update") && flag(rest, "--no-data") {
++                return Err("--no-data cannot be used with --update (the Images partition is kept)".into());
++            }
+             let n: u32 = pos[pos.len() - 1].parse().map_err(|_| "disk number expected")?;
+             let source = if build {
+                 let exe = std::env::current_exe()?;
+-- 
+2.55.0.windows.5
+

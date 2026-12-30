@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:21:41 -0300
+Subject: [PATCH] P3: fields nobody reads
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/imgcore/src/reader.rs | 2 --
+ crates/wincore/src/ntfs.rs   | 4 ----
+ 2 files changed, 6 deletions(-)
+
+diff --git a/crates/imgcore/src/reader.rs b/crates/imgcore/src/reader.rs
+index 6d9b0b5..b9b58e4 100644
+--- a/crates/imgcore/src/reader.rs
++++ b/crates/imgcore/src/reader.rs
+@@ -442,7 +442,6 @@ impl Image {
+                         zeroed += n;
+                         progress(zeroed, total)
+                     })?;
+-                    report.unallocated_zeroed_bytes += e.len;
+                 }
+                 _ => {}
+             }
+@@ -725,5 +724,4 @@ pub struct RestoreOptions {
+ pub struct RestoreReport {
+     pub data_bytes: u64,
+     pub zero_bytes: u64,
+-    pub unallocated_zeroed_bytes: u64,
+ }
+diff --git a/crates/wincore/src/ntfs.rs b/crates/wincore/src/ntfs.rs
+index 12a79f4..2f77909 100644
+--- a/crates/wincore/src/ntfs.rs
++++ b/crates/wincore/src/ntfs.rs
+@@ -6,10 +6,8 @@ use windows_sys::Win32::System::Ioctl::*;
+ 
+ #[derive(Clone, Debug)]
+ pub struct NtfsData {
+-    pub bytes_per_sector: u32,
+     pub bytes_per_cluster: u32,
+     pub total_clusters: u64,
+-    pub total_sectors: u64,
+ }
+ 
+ fn i64le(b: &[u8], o: usize) -> i64 {
+@@ -23,9 +21,7 @@ pub fn volume_data(h: &Handle) -> io::Result<NtfsData> {
+     let mut b = vec![0u8; 256];
+     ioctl(h, FSCTL_GET_NTFS_VOLUME_DATA, &[], &mut b)?;
+     Ok(NtfsData {
+-        total_sectors: i64le(&b, 8) as u64,
+         total_clusters: i64le(&b, 16) as u64,
+-        bytes_per_sector: u32le(&b, 40),
+         bytes_per_cluster: u32le(&b, 44),
+     })
+ }
+-- 
+2.55.0.windows.5
+

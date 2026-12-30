@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:21:30 -0300
+Subject: [PATCH] G17: leftovers in the GUI; "Same size as a backup" also takes
+ .mrimg
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/gui/src/actions.rs |  4 ++--
+ crates/gui/src/dialogs.rs | 40 +++++++++++++++++++--------------------
+ docs/DESIGN.md            |  2 +-
+ 3 files changed, 23 insertions(+), 23 deletions(-)
+
+diff --git a/crates/gui/src/actions.rs b/crates/gui/src/actions.rs
+index 2c05205..e22fdac 100644
+--- a/crates/gui/src/actions.rs
++++ b/crates/gui/src/actions.rs
+@@ -219,8 +219,8 @@ pub fn act_clone(hwnd: HWND) {
+     }
+     let (prep, snapshot, readback) = match dialogs::confirm_clone(hwnd, src.number, dst.number) {
+         Some(dialogs::CloneChoice::Clone(p, s, r)) => (p, s, r),
+-        Some(dialogs::CloneChoice::Shrink(t)) => {
+-            shrink_job(hwnd, wincore::shrink::ShrinkSource::Disk(src.number), t);
++        Some(dialogs::CloneChoice::Shrink) => {
++            shrink_job(hwnd, wincore::shrink::ShrinkSource::Disk(src.number), dst.number);
+             return;
+         }
+         None => {
+diff --git a/crates/gui/src/dialogs.rs b/crates/gui/src/dialogs.rs
+index cc1e925..91b548a 100644
+--- a/crates/gui/src/dialogs.rs
++++ b/crates/gui/src/dialogs.rs
+@@ -320,7 +320,7 @@ struct ConfirmRestore {
+     result: Option<(Prep, bool, bool)>,
+     /// Clone onto a target too small for the layout: OK hands it to the shrink dialog.
+     shrink: bool,
+-    shrink_chosen: Option<u32>,
++    shrink_chosen: bool,
+     l_from: HWND,
+     from: HWND,
+     l_onto: HWND,
+@@ -524,7 +524,7 @@ impl Dialog for ConfirmRestore {
+             }
+             ID_OK => {
+                 if self.shrink {
+-                    self.shrink_chosen = Some(self.disk);
++                    self.shrink_chosen = true;
+                     return true;
+                 }
+                 if !self.typed_ok() {
+@@ -549,7 +549,7 @@ impl Dialog for ConfirmRestore {
+     }
+ }
+ 
+-fn run_confirm(owner: HWND, title: &str, src: Src, disk: u32, parts: Vec<(u32, u64, u64, bool)>) -> Option<(Option<(Prep, bool, bool)>, Option<u32>)> {
++fn run_confirm(owner: HWND, title: &str, src: Src, disk: u32, parts: Vec<(u32, u64, u64, bool)>) -> Option<(Option<(Prep, bool, bool)>, bool)> {
+     let n = null_hwnd();
+     let d = ConfirmRestore {
+         src,
+@@ -558,7 +558,7 @@ fn run_confirm(owner: HWND, title: &str, src: Src, disk: u32, parts: Vec<(u32, u
+         prep: None,
+         result: None,
+         shrink: false,
+-        shrink_chosen: None,
++        shrink_chosen: false,
+         l_from: n,
+         from: n,
+         l_onto: n,
+@@ -583,8 +583,8 @@ fn run_confirm(owner: HWND, title: &str, src: Src, disk: u32, parts: Vec<(u32, u
+ pub enum CloneChoice {
+     /// Plan, VSS snapshot, read back.
+     Clone(ClonePrep, bool, bool),
+-    /// The target (too small) was chosen for a shrink-and-clone.
+-    Shrink(u32),
++    /// The target is too small: shrink and clone.
++    Shrink,
+ }
+ 
+ /// Shows the restore summary for `image` -> disk `disk`. Returns the confirmed plan and
+@@ -614,8 +614,8 @@ pub fn confirm_clone(owner: HWND, source: u32, target: u32) -> Option<CloneChoic
+         }
+     };
+     let (r, shrink) = run_confirm(owner, "Confirm clone", Src::Disk(source), target, parts)?;
+-    if let Some(t) = shrink {
+-        return Some(CloneChoice::Shrink(t));
++    if shrink {
++        return Some(CloneChoice::Shrink);
+     }
+     match r? {
+         (Prep::Clone(p), v, r) => Some(CloneChoice::Clone(p, v, r)),
+@@ -689,17 +689,21 @@ impl Dialog for NewDisk {
+                 false
+             }
+             ID_MATCH => {
+-                let filter = [("Disk images (*.cimg)", "*.cimg")];
+-                if let Some(img) = file_dialog(h, false, "Choose the image the disk is for", &filter, "cimg", "") {
+-                    match imgcore::Image::open(&img) {
+-                        Ok(i) => {
+-                            let bytes = wincore::vhd::round_size(i.header.disk_size);
++                if let Some(img) = file_dialog(h, false, "Choose the backup the disk is for", crate::ANY_IMAGE, "cimg", "") {
++                    let size = if wincore::jobs::is_mrimg(&img) {
++                        imgcore::mrimg::MrImage::open(&img).map(|i| (i.disk_size, 512))
++                    } else {
++                        imgcore::Image::open(&img).map(|i| (i.header.disk_size, i.header.sector_size))
++                    };
++                    match size {
++                        Ok((size, sector)) => {
++                            let bytes = wincore::vhd::round_size(size);
+                             let text = format!("{:.3}", bytes as f64 / (1u64 << 30) as f64);
+                             set_text(self.size, &text);
+                             combo_set(
+                                 self.sector,
+                                 &["512 bytes (normal)".into(), "4096 bytes (4Kn)".into()],
+-                                if i.header.sector_size == 4096 { 1 } else { 0 },
++                                if sector == 4096 { 1 } else { 0 },
+                             );
+                             self.exact = Some((bytes, text));
+                         }
+@@ -2106,10 +2110,7 @@ impl ImagePicker {
+             lv_add(self.list, &image_cells(e));
+         }
+         if !self.entries.is_empty() {
+-            let mut it: windows_sys::Win32::UI::Controls::LVITEMW = unsafe { std::mem::zeroed() };
+-            it.stateMask = windows_sys::Win32::UI::Controls::LVIS_SELECTED | windows_sys::Win32::UI::Controls::LVIS_FOCUSED;
+-            it.state = it.stateMask;
+-            send(self.list, windows_sys::Win32::UI::Controls::LVM_SETITEMSTATE, 0, &it as *const _ as isize);
++            lv_select(self.list, 0);
+         }
+         set_text(
+             self.intro,
+@@ -2175,8 +2176,7 @@ impl Dialog for ImagePicker {
+                 }
+             },
+             ID_PICK_OTHER => {
+-                let filter = &[("Backups (*.cimg; *.mrimg)", "*.cimg;*.mrimg"), ("Image Rescue backups (*.cimg)", "*.cimg"), ("Macrium Reflect backups (*.mrimg)", "*.mrimg"), ("All files", "*.*")];
+-                match file_dialog(h, false, &self.title, filter, "cimg", "") {
++                match file_dialog(h, false, &self.title, crate::ANY_IMAGE, "cimg", "") {
+                     Some(p) => {
+                         self.result = Some(p);
+                         true
+diff --git a/docs/DESIGN.md b/docs/DESIGN.md
+index 8be6835..c42ca21 100644
+--- a/docs/DESIGN.md
++++ b/docs/DESIGN.md
+@@ -163,7 +163,7 @@ Owner test steps: `docs/BATCH2-TEST.md`.
+ 
+ UI overhaul (2026-12-21, owner: "overhaul the UI/UX"): sidebar with a page per task (Back up, Restore, Images, Repair, Rescue media, Tools, Activity) instead of 17 equal buttons; disks as cards with a partition map (`wincore::diskview`: letter, label, used space, Windows); a grey card says why a disk cannot be written to; progress, result and log on the Activity page instead of message boxes; questions name the action on the button (`ask.rs`), red when data is lost. Still plain Win32: real controls (keyboard, screen readers) with GDI painting of our own (`theme.rs`), so it looks the same in Windows PE, where there is no theme service and Segoe UI exists in italics only (`w::font` then takes Tahoma). Light colors only; dark mode not done. The restore gates, summaries and the typed disk number are unchanged. `.mrimg` files can be verified in the GUI. Owner steps: `docs/UI-TEST.md`.
+ 
+-UI names and grouping (2026-12-21, owner: "a little more literal with the labelling, and more intuitive"): sidebar in groups, Backups (Back up a disk, Restore a backup, Backup files), Disks (Clone a disk, Fix Windows startup, Install Windows), Tools (Rescue USB stick, Other tools), then Progress and log. Clone and Install Windows (.wim) got their own pages. Rules: buttons say what they do ("Check for damage", "Rebuild boot files...", "Add drivers for this PC..."); the user's file is a "backup", not an "image"; steps are numbered where there are several; the line beside the main button says what comes next or why it is grey (`hint` in the GUI's `main.rs`). Names and page texts: `PAGES`, `page_text`, `disk_step`. A backup whose files changed while being read (no snapshot) now ends as "Done, with warnings".
++UI names and grouping (2026-12-21, owner: "a little more literal with the labelling, and more intuitive"): sidebar in groups, Backups (Back up a disk, Restore a backup, Backup files), Disks (Clone a disk, Fix Windows startup, Install Windows), Tools (Rescue USB stick, Other tools), then Progress and log. Clone and Install Windows (.wim) got their own pages. Rules: buttons say what they do ("Check for damage", "Rebuild boot files...", "Add drivers for this PC..."); the user's file is a "backup", not an "image"; steps are numbered where there are several; the line beside the main button says what comes next or why it is grey (`hint` in the GUI's `main.rs`). Names and page texts: `PAGES`, `notice`, `disk_heads`. A backup whose files changed while being read (no snapshot) now ends as "Done, with warnings".
+ 
+ UI layout (2026-12-23, owner: "too cluttered and polluted ... organize the UI/UX flow in such way that the elements visual organization infer it's purpose"): every page has the same three zones: title with the side actions as plain links at its right end; what to choose; a grey bar at the bottom with the hint at the left and the main button at the right (dialogs and questions have the same bar, with the warning, the typed disk number and the buttons in it). Two disk lists instead of one: `ID_LIST` for the disk that is read (blue), `ID_TARGETS` for the disk that is written (red heading and selection where it is erased). Clone shows them side by side, so the target list in its dialog is gone. A disk to overwrite is never preselected, and a choice is dropped on another page (`TARGET_PAGE`). Disks that cannot be used are small grey cards with the reason; the serial number appears only where two disks have the same model and size. Explanations sit inside the button they belong to (`Role::Tile`), the "While Windows is running" limit in one strip, compression notes in the list itself. "View files inside" and "Convert to .cimg" share one place, depending on the file. The "From" and "Onto" lines of the restore and clone confirmations are read from the disk just then, not from the list. The USB dialog starts with the stick and shows only the rows that apply. Safety checks, refusals and the typed disk number are unchanged. Demo build: `IR_DEMO=dlg-<name>` shows a dialog with scratch virtual disks, `IR_TYPED=1` the disk number field.
+ 
+-- 
+2.55.0.windows.5
+

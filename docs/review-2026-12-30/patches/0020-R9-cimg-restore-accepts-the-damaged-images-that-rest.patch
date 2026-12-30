@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:13:11 -0300
+Subject: [PATCH] R9: cimg restore accepts the damaged images that restore-disk
+ accepts
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/cimg/src/main.rs | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/crates/cimg/src/main.rs b/crates/cimg/src/main.rs
+index f0e42bf..6258fcd 100644
+--- a/crates/cimg/src/main.rs
++++ b/crates/cimg/src/main.rs
+@@ -365,10 +365,16 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+                 return Err(USAGE.into());
+             }
+             let target = PathBuf::from(pos[1]);
++            if pos[1].starts_with(r"\\.\") || pos[1].starts_with(r"\\?\") {
++                return Err("the target must be a plain file; use restore-disk for a disk".into());
++            }
+             if same_file(&PathBuf::from(pos[0]), &target) {
+                 return Err("the restored disk would replace the image itself; choose another name".into());
+             }
+-            let img = Image::open(&PathBuf::from(pos[0]))?;
++            let (img, notes) = Image::open_or_recover(&PathBuf::from(pos[0]))?;
++            for n in &notes {
++                println!("warning: {n}");
++            }
+             if !flag(rest, "--skip-verify") {
+                 let mut p = progress_printer("pre-check");
+                 img.verify(VerifyLevel::Full, true, &mut p)?;
+-- 
+2.55.0.windows.5
+

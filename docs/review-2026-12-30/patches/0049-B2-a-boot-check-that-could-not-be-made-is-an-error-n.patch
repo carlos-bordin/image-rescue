@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:19:33 -0300
+Subject: [PATCH] B2: a boot check that could not be made is an error, not "no
+ problem found"
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/cimg/src/main.rs        |  4 ++--
+ crates/wincore/src/jobs.rs     |  5 ++++-
+ crates/wincore/src/redeploy.rs | 40 +++++++++++++++++-----------------
+ 3 files changed, 26 insertions(+), 23 deletions(-)
+
+diff --git a/crates/cimg/src/main.rs b/crates/cimg/src/main.rs
+index ea2e98d..e43eab0 100644
+--- a/crates/cimg/src/main.rs
++++ b/crates/cimg/src/main.rs
+@@ -794,9 +794,9 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+         }
+         "boot-check" => {
+             let n: u32 = pos.first().ok_or(USAGE)?.parse().map_err(|_| "disk number expected")?;
+-            let v = wincore::redeploy::boot_check(n, flag(rest, "--allow-physical"));
++            let v = wincore::redeploy::boot_check(n, flag(rest, "--allow-physical"))?;
+             if v.is_empty() {
+-                println!("no problem found for this PC's storage controllers (or no single Windows on disk {n})");
++                println!("no problem found for this PC's storage controllers");
+             }
+             for l in v {
+                 println!("warning: {l}");
+diff --git a/crates/wincore/src/jobs.rs b/crates/wincore/src/jobs.rs
+index 7ff12d8..c426801 100644
+--- a/crates/wincore/src/jobs.rs
++++ b/crates/wincore/src/jobs.rs
+@@ -1826,7 +1826,10 @@ pub(crate) fn post_boot_check(n: u32, ui: &dyn JobUi) -> Vec<String> {
+         return Vec::new();
+     }
+     ui.message("checking that the restored Windows can start on this PC...");
+-    let v = crate::redeploy::boot_check(n, true);
++    let v = crate::redeploy::boot_check(n, true).unwrap_or_else(|e| {
++        ui.message(&format!("note: not checked whether Windows can start on this PC: {e}"));
++        Vec::new()
++    });
+     for l in &v {
+         ui.message(&format!("warning: {l}"));
+     }
+diff --git a/crates/wincore/src/redeploy.rs b/crates/wincore/src/redeploy.rs
+index ea0942c..b943cd3 100644
+--- a/crates/wincore/src/redeploy.rs
++++ b/crates/wincore/src/redeploy.rs
+@@ -503,41 +503,41 @@ impl Drop for OfflineHive {
+ 
+ /// After a restore / clone in the rescue environment: would the Windows now on disk `n` start
+ /// on this PC? Read-only (loads its SYSTEM hive for reading). Returns warnings (empty = no
+-/// problem found, or nothing to check: no single Windows on it). `allow_physical`: as for a
++/// problem found); an error says why it could not be checked. `allow_physical`: as for a
+ /// restore (outside WinPE only virtual disks are checked).
+-pub fn boot_check(n: u32, allow_physical: bool) -> Vec<String> {
+-    let Ok(prep) = prepare_hw(n, None, allow_physical) else { return Vec::new() };
+-    let Some(w) = prep.windows.filter(|_| prep.check.refusals.is_empty()) else { return Vec::new() };
++pub fn boot_check(n: u32, allow_physical: bool) -> Result<Vec<String>, String> {
++    let prep = prepare_hw(n, None, allow_physical)?;
++    if !prep.check.refusals.is_empty() {
++        return Err(prep.check.refusals.join("; "));
++    }
++    let w = prep.windows.ok_or_else(|| prep.problems.join("; "))?;
+     let mut issues = Vec::new();
+     for c in prep.controllers.iter().filter(|c| c.driver.is_none()) {
+         issues.push(format!("no driver for this PC's {} controller {} in that Windows", c.kind, c.desc));
+     }
+-    let Some(vol) = volume_at(n, w) else { return issues };
+-    let Ok(l) = TempLetter::mount(&vol) else { return issues };
+-    let root = PathBuf::from(l.root());
+-    if let Ok(hive) = OfflineHive::load(&root.join("Windows\\System32\\config\\SYSTEM")) {
+-        if let Some(cs) = hive.dword("Select", "Current") {
+-            for c in prep.controllers.iter().filter(|c| c.driver.is_some()) {
+-                for svc in &c.services {
+-                    let key = format!("ControlSet{cs:03}\\Services\\{svc}");
+-                    let start = hive.dword(&key, "Start");
+-                    let over = hive.exists(&format!("{key}\\StartOverride"));
+-                    if start != Some(0) || over {
+-                        issues.push(format!("the driver of this PC's {} controller ({svc}) does not start at boot in that Windows", c.kind));
+-                    }
+-                }
++    let vol = volume_at(n, w).ok_or("the Windows partition is not a volume")?;
++    let l = TempLetter::mount(&vol)?;
++    let hive = OfflineHive::load(&PathBuf::from(l.root()).join("Windows\\System32\\config\\SYSTEM"))?;
++    let cs = hive.dword("Select", "Current").ok_or("the registry of that Windows has no current control set")?;
++    for c in prep.controllers.iter().filter(|c| c.driver.is_some()) {
++        for svc in &c.services {
++            let key = format!("ControlSet{cs:03}\\Services\\{svc}");
++            let start = hive.dword(&key, "Start");
++            let over = hive.exists(&format!("{key}\\StartOverride"));
++            if start != Some(0) || over {
++                issues.push(format!("the driver of this PC's {} controller ({svc}) does not start at boot in that Windows", c.kind));
+             }
+         }
+     }
+     let mut seen = std::collections::BTreeSet::new();
+     issues.retain(|i| seen.insert(i.clone()));
+     if issues.is_empty() {
+-        return issues;
++        return Ok(issues);
+     }
+     issues.push(format!(
+         "Windows on disk {n} may stop with INACCESSIBLE_BOOT_DEVICE on this PC. Run \"Add drivers for this PC...\" for disk {n} (cimg prepare-hw {n}) before restarting"
+     ));
+-    issues
++    Ok(issues)
+ }
+ 
+ pub fn prepare_for_hardware(prep: &HwPrep, ui: &dyn JobUi) -> Result<String, String> {
+-- 
+2.55.0.windows.5
+

@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:17:13 -0300
+Subject: [PATCH] J8: a clone made without a snapshot says so in its result
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/wincore/src/jobs.rs   | 5 +++++
+ crates/wincore/src/shrink.rs | 2 ++
+ 2 files changed, 7 insertions(+)
+
+diff --git a/crates/wincore/src/jobs.rs b/crates/wincore/src/jobs.rs
+index 644362c..7ff12d8 100644
+--- a/crates/wincore/src/jobs.rs
++++ b/crates/wincore/src/jobs.rs
+@@ -910,6 +910,8 @@ pub fn prepare_clone(src: u32, dst: u32, grow: Option<u32>, allow_physical: bool
+     Ok(ClonePrep { source, check, plan, grow, allow_physical, compat, delta })
+ }
+ 
++pub(crate) const NO_SNAPSHOT: &str = "the source was copied without a snapshot while Windows was running: files that changed meanwhile may be damaged in the copy";
++
+ /// Clones a confirmed `prep`: re-checks right before writing, plans the source like a backup
+ /// (VSS snapshots when `snapshot`, used clusters only) and streams it through
+ /// the layout remap onto the target. No image file is involved.
+@@ -941,6 +943,9 @@ pub fn clone_disk(prep: &ClonePrep, snapshot: bool, zero_unallocated: bool, read
+         ui.message(&format!("warning: {w}"));
+     }
+     let mut copy_warnings: Vec<String> = sp.warnings.iter().filter(|w| w.contains("power cut") || spoils_files(w)).cloned().collect();
++    if !snapshot && !crate::pe::is_winpe() {
++        copy_warnings.push(NO_SNAPSHOT.into());
++    }
+     let extents = std::mem::take(&mut sp.extents);
+     let damage = damage_settings(&fresh.source, &mut sp, crate::damage::LIMIT, false);
+     let mut source = CancelSource { inner: std::mem::replace(&mut sp.source, CompositeSource::empty()), cancel: ui.cancel_flag() };
+diff --git a/crates/wincore/src/shrink.rs b/crates/wincore/src/shrink.rs
+index c51f355..261ad73 100644
+--- a/crates/wincore/src/shrink.rs
++++ b/crates/wincore/src/shrink.rs
+@@ -559,6 +559,8 @@ pub fn restore_shrink(prep: &ShrinkPrep, readback: bool, ui: &dyn JobUi) -> JobR
+         return Err(format!("disk {n} changed since you confirmed; nothing was written"));
+     }
+     let mut outcome = crate::jobs::clone_disk(&cp, false, false, readback, &CopyUi(ui))?;
++    // Its source was the read-only copy.
++    outcome.copy_warnings.retain(|w| w != crate::jobs::NO_SNAPSHOT);
+     outcome.seconds = started.elapsed().as_secs_f64();
+     outcome.copy_warnings.splice(0..0, copy_warnings);
+     if outcome.grow.as_deref().is_some_and(|g| g.contains("already uses all free space")) {
+-- 
+2.55.0.windows.5
+

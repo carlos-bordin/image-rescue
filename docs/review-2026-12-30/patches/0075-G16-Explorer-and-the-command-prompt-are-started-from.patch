@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:21:30 -0300
+Subject: [PATCH] G16: Explorer and the command prompt are started from the
+ Windows folder
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/gui/src/actions.rs | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/crates/gui/src/actions.rs b/crates/gui/src/actions.rs
+index 90225ca..2c05205 100644
+--- a/crates/gui/src/actions.rs
++++ b/crates/gui/src/actions.rs
+@@ -289,7 +289,7 @@ pub fn act_browse(hwnd: HWND, img: PathBuf) {
+             let r = wincore::jobs::export_vhdx(&img, &out, true, ui)?;
+             if !pe {
+                 for c in &r.letters {
+-                    let _ = std::process::Command::new("explorer.exe").arg(format!("{c}:\\")).spawn();
++                    let _ = std::process::Command::new(windows_dir().join("explorer.exe")).arg(format!("{c}:\\")).spawn();
+                 }
+             }
+             Ok(format!(
+@@ -560,7 +560,7 @@ pub fn act_cancel(hwnd: HWND) {
+ 
+ pub fn act_tool(hwnd: HWND) {
+     if wincore::pe::is_winpe() {
+-        let r = std::process::Command::new("cmd.exe").args(["/c", "start", "Command prompt", "cmd.exe", "/k", "cd /d X:\\"]).spawn();
++        let r = std::process::Command::new(windows_dir().join("System32\\cmd.exe")).args(["/c", "start", "Command prompt", "cmd.exe", "/k", "cd /d X:\\"]).spawn();
+         if let Err(e) = r {
+             error(hwnd, &format!("Cannot start the command prompt: {e}"));
+         }
+@@ -597,6 +597,11 @@ pub fn start_driver_load() {
+     );
+ }
+ 
++/// Programs are started by full path: this one runs as administrator, and its own folder is searched first.
++fn windows_dir() -> PathBuf {
++    std::env::var_os("SystemRoot").map_or_else(|| "C:\\Windows".into(), PathBuf::from)
++}
++
+ pub fn date_stamp() -> String {
+     let st = unsafe {
+         let mut t: windows_sys::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
+-- 
+2.55.0.windows.5
+

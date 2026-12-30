@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:13:11 -0300
+Subject: [PATCH] R4: the boot sector of a moved MBR partition gets its new
+ start
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/imgcore/src/layout.rs | 16 ++++++++++++++++
+ crates/wincore/src/jobs.rs   |  1 +
+ 2 files changed, 17 insertions(+)
+
+diff --git a/crates/imgcore/src/layout.rs b/crates/imgcore/src/layout.rs
+index 44fb8bc..ec7bd2b 100644
+--- a/crates/imgcore/src/layout.rs
++++ b/crates/imgcore/src/layout.rs
+@@ -446,6 +446,22 @@ impl SourceLayout {
+     }
+ }
+ 
++impl LayoutPlan {
++    /// MBR: NTFS and FAT boot sectors hold their partition's start, which the BIOS startup code
++    /// uses. Those of moved partitions get the new one. `read` returns source-disk bytes.
++    pub fn move_boot_sectors(&mut self, sector: u64, read: &mut dyn FnMut(u64, usize) -> Result<Vec<u8>>) {
++        let Some((_, moves)) = &self.mbr_moves else { return };
++        for &(old, new) in moves {
++            let Ok(mut b) = read(old, sector as usize) else { continue };
++            let fs = &b[3..11] == b"NTFS    " || &b[54..57] == b"FAT" || &b[82..87] == b"FAT32";
++            if fs && b[510..512] == [0x55, 0xAA] && le32(&b, 0x1C) as u64 == old / sector {
++                put32(&mut b, 0x1C, (new / sector) as u32);
++                self.overrides.push((new, b));
++            }
++        }
++    }
++}
++
+ /// Independent-of-the-planner sanity check of a GPT disk image in memory (used by tests): both headers valid, consistent, entries identical.
+ pub fn check_gpt(disk: &[u8], sector: usize) -> std::result::Result<(), String> {
+     let last = disk.len() / sector - 1;
+diff --git a/crates/wincore/src/jobs.rs b/crates/wincore/src/jobs.rs
+index 4af9c7d..5b154b6 100644
+--- a/crates/wincore/src/jobs.rs
++++ b/crates/wincore/src/jobs.rs
+@@ -1603,6 +1603,7 @@ fn plan_layout(
+         }
+     }
+     let mut plan = src.plan_with(target_size, grow).map_err(s)?;
++    plan.move_boot_sectors(sector as u64, &mut *read);
+     let recovery = guid_bytes("DE94BBA4-06D1-4D40-A16A-BFD50179D6AC");
+     if src
+         .parts
+-- 
+2.55.0.windows.5
+

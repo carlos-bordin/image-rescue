@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:15:47 -0300
+Subject: [PATCH] T1: in the rescue environment no rescue stick is erased
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/wincore/src/usb.rs | 20 +++++++++++++++++++-
+ 1 file changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/crates/wincore/src/usb.rs b/crates/wincore/src/usb.rs
+index ddfc1c5..3f921ec 100644
+--- a/crates/wincore/src/usb.rs
++++ b/crates/wincore/src/usb.rs
+@@ -396,6 +396,11 @@ fn bus_problem(disk: &DiskInfo, allow_physical: bool) -> Option<String> {
+     }
+ }
+ 
++/// Reasons that forbid rewriting: an older rescue stick may be rewritten, but only outside WinPE.
++fn hard_reasons(why: &[String], winpe: bool) -> Vec<&String> {
++    why.iter().filter(|w| winpe || w.as_str() != "rescue media").collect()
++}
++
+ /// Read-only: inspects the ISO (mounted read-only for a moment) or estimates the media to
+ /// build, and checks disk `n`.
+ pub fn prepare_usb(source: &UsbSource, n: u32, data_partition: bool, allow_physical: bool) -> Result<UsbPrep, String> {
+@@ -426,7 +431,7 @@ pub fn prepare_usb(source: &UsbSource, n: u32, data_partition: bool, allow_physi
+     let (prot, problems) = protected_disks(&iso_or_build);
+     if let Some(why) = prot.get(&n) {
+         // An older Image Rescue stick may be rewritten; the stick WinPE booted from may not.
+-        let hard: Vec<&String> = why.iter().filter(|w| w.as_str() != "rescue media").collect();
++        let hard = hard_reasons(why, crate::pe::is_winpe());
+         if hard.is_empty() {
+             warnings.push(format!("disk {n} is an Image Rescue stick; it will be rewritten"));
+         } else {
+@@ -957,3 +962,16 @@ fn update_usb(prep: &UsbPrep, ui: &dyn JobUi) -> Result<String, String> {
+     std::mem::forget(boot);
+     Ok(msg)
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_rescue_stick_is_rewritten_only_in_windows() {
++        let why = vec!["rescue media".to_string()];
++        assert!(hard_reasons(&why, false).is_empty());
++        assert_eq!(hard_reasons(&why, true).len(), 1);
++        assert_eq!(hard_reasons(&["image file".to_string()], false).len(), 1);
++    }
++}
+-- 
+2.55.0.windows.5
+

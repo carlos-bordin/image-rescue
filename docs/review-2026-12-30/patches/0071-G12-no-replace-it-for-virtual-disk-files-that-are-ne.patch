@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:21:30 -0300
+Subject: [PATCH] G12: no "replace it?" for virtual disk files that are never
+ replaced
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/gui/src/actions.rs | 4 ++++
+ crates/gui/src/w.rs       | 7 ++++++-
+ 2 files changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/crates/gui/src/actions.rs b/crates/gui/src/actions.rs
+index 294e450..1226fb5 100644
+--- a/crates/gui/src/actions.rs
++++ b/crates/gui/src/actions.rs
+@@ -260,6 +260,10 @@ pub fn act_browse(hwnd: HWND, img: PathBuf) {
+     else {
+         return;
+     };
++    if out.exists() {
++        error(hwnd, &format!("{} already exists. Choose another name.", out.display()));
++        return;
++    }
+     let msg = format!(
+         "{}\n\nTo view the files, the backup is unpacked into a new virtual disk file\n{}\n(a {} disk; the file grows to about {}, so that much free space is needed there), \
+          then attached read-only and opened in Explorer. Copy out any files you need.\n\n\
+diff --git a/crates/gui/src/w.rs b/crates/gui/src/w.rs
+index 79c2083..9d3e699 100644
+--- a/crates/gui/src/w.rs
++++ b/crates/gui/src/w.rs
+@@ -287,7 +287,12 @@ pub fn file_dialog_ex(parent: HWND, save: bool, title: &str, filter: &[(&str, &s
+     o.nMaxFile = buf.len() as u32;
+     o.lpstrTitle = t.as_ptr();
+     o.lpstrDefExt = de.as_ptr();
+-    o.Flags = OFN_NOCHANGEDIR | OFN_EXPLORER | if save { OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST } else { OFN_FILEMUSTEXIST };
++    o.Flags = OFN_NOCHANGEDIR | OFN_EXPLORER | match (save, def_ext) {
++        // An existing virtual disk is never replaced: no question about it.
++        (true, "vhdx") => OFN_PATHMUSTEXIST,
++        (true, _) => OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST,
++        _ => OFN_FILEMUSTEXIST,
++    };
+     let ok = unsafe { if save { GetSaveFileNameW(&mut o) } else { GetOpenFileNameW(&mut o) } };
+     if ok == 0 {
+         return None;
+-- 
+2.55.0.windows.5
+

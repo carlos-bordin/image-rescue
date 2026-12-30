@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:19:34 -0300
+Subject: [PATCH] B14: a damaged registry hive cannot make the reader run for
+ minutes
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/wincore/src/regf.rs | 19 ++++++++++---------
+ 1 file changed, 10 insertions(+), 9 deletions(-)
+
+diff --git a/crates/wincore/src/regf.rs b/crates/wincore/src/regf.rs
+index be312a8..9815717 100644
+--- a/crates/wincore/src/regf.rs
++++ b/crates/wincore/src/regf.rs
+@@ -88,11 +88,9 @@ impl Hive {
+         Ok(name_of(nk.get(0x4C..0x4C + n).ok_or_else(bad)?, ascii))
+     }
+ 
+-    /// Subkey cell offsets listed by the list cell at `off` (recursing through "ri").
+-    fn list(&self, off: u32, out: &mut Vec<u32>, depth: u32) -> io::Result<()> {
+-        if depth > 4 {
+-            return Err(bad());
+-        }
++    /// Subkey cell offsets listed by the list cell at `off`, at most `max`. An "ri" list
++    /// holds the other kinds, never another "ri".
++    fn list(&self, off: u32, out: &mut Vec<u32>, depth: u32, max: usize) -> io::Result<()> {
+         let l = self.cell(off)?;
+         let n = u16_at(&l, 2)? as usize;
+         match l.get(0..2) {
+@@ -106,13 +104,16 @@ impl Hive {
+                     out.push(u32_at(&l, 4 + i * 4)?);
+                 }
+             }
+-            Some(b"ri") => {
++            Some(b"ri") if depth == 0 => {
+                 for i in 0..n {
+-                    self.list(u32_at(&l, 4 + i * 4)?, out, depth + 1)?;
++                    self.list(u32_at(&l, 4 + i * 4)?, out, depth + 1, max)?;
+                 }
+             }
+             _ => return Err(bad()),
+         }
++        if out.len() > max {
++            return Err(bad());
++        }
+         Ok(())
+     }
+ 
+@@ -122,7 +123,7 @@ impl Hive {
+             return Ok(None);
+         }
+         let mut subs = Vec::new();
+-        self.list(u32_at(&nk, 0x1C)?, &mut subs, 0)?;
++        self.list(u32_at(&nk, 0x1C)?, &mut subs, 0, u32_at(&nk, 0x14)? as usize)?;
+         for s in subs {
+             if self.key_name(&self.cell(s)?)?.eq_ignore_ascii_case(name) {
+                 return Ok(Some(s));
+@@ -151,7 +152,7 @@ impl Hive {
+             return Ok(Vec::new());
+         }
+         let mut subs = Vec::new();
+-        self.list(u32_at(&nk, 0x1C)?, &mut subs, 0)?;
++        self.list(u32_at(&nk, 0x1C)?, &mut subs, 0, u32_at(&nk, 0x14)? as usize)?;
+         subs.into_iter().map(|s| self.key_name(&self.cell(s)?)).collect()
+     }
+ 
+-- 
+2.55.0.windows.5
+

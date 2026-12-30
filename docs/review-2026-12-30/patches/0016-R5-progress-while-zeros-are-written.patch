@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:13:11 -0300
+Subject: [PATCH] R5: progress while zeros are written
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/imgcore/src/reader.rs    | 27 ++++++++++++++++++++++-----
+ crates/imgcore/tests/recover.rs | 15 +++++++++++++++
+ 2 files changed, 37 insertions(+), 5 deletions(-)
+
+diff --git a/crates/imgcore/src/reader.rs b/crates/imgcore/src/reader.rs
+index ce437f5..6d9b0b5 100644
+--- a/crates/imgcore/src/reader.rs
++++ b/crates/imgcore/src/reader.rs
+@@ -417,14 +417,31 @@ impl Image {
+         let first_pack = index.packs.first().map_or(HEADER_LEN as u64, |p| p.file_offset);
+         let mut report = RestoreReport::default();
+ 
++        let zero_total: u64 = diskmap
++            .iter()
++            .filter(|e| match e.kind {
++                ExtentKind::Zero => !opts.target_is_zeroed,
++                ExtentKind::Unallocated => opts.zero_unallocated,
++                ExtentKind::Data => false,
++            })
++            .map(|e| e.len)
++            .sum();
++        let total = self.footer.used_bytes + zero_total;
++        let mut zeroed = 0u64;
+         for e in &diskmap {
+             match e.kind {
+                 ExtentKind::Zero if !opts.target_is_zeroed => {
+-                    write_zeros(sink, e.offset, e.len)?;
++                    write_zeros(sink, e.offset, e.len, &mut |n| {
++                        zeroed += n;
++                        progress(zeroed, total)
++                    })?;
+                     report.zero_bytes += e.len;
+                 }
+                 ExtentKind::Unallocated if opts.zero_unallocated => {
+-                    write_zeros(sink, e.offset, e.len)?;
++                    write_zeros(sink, e.offset, e.len, &mut |n| {
++                        zeroed += n;
++                        progress(zeroed, total)
++                    })?;
+                     report.unallocated_zeroed_bytes += e.len;
+                 }
+                 _ => {}
+@@ -434,7 +451,6 @@ impl Image {
+         let workers = self.decode_workers();
+         let gate = Gate::new(workers as u64 + 2); // packs between the reader and the writer (memory)
+         let reader = uncached::open_reader(&self.path, false)?;
+-        let total = self.footer.used_bytes;
+         let file_len = self.file_len;
+         let mut cursor = 0usize;
+         let mut next_chunk = 0u64;
+@@ -531,7 +547,7 @@ impl Image {
+                             sink.write_at(off, &d.data[from..to])?;
+                             report.data_bytes += (to - from) as u64;
+                         }
+-                        progress(report.data_bytes, total);
++                        progress(zeroed + report.data_bytes, total);
+                         next_seq += 1;
+                         gate.release(1);
+                     }
+@@ -684,13 +700,14 @@ impl BlockSink for FileSink {
+     }
+ }
+ 
+-fn write_zeros(sink: &mut dyn BlockSink, offset: u64, len: u64) -> io::Result<()> {
++fn write_zeros(sink: &mut dyn BlockSink, offset: u64, len: u64, wrote: &mut dyn FnMut(u64)) -> io::Result<()> {
+     static Z: [u8; 1 << 20] = [0u8; 1 << 20];
+     let mut at = 0u64;
+     while at < len {
+         let n = ((len - at) as usize).min(Z.len());
+         sink.write_at(offset + at, &Z[..n])?;
+         at += n as u64;
++        wrote(n as u64);
+     }
+     Ok(())
+ }
+diff --git a/crates/imgcore/tests/recover.rs b/crates/imgcore/tests/recover.rs
+index 07941a2..86d30a2 100644
+--- a/crates/imgcore/tests/recover.rs
++++ b/crates/imgcore/tests/recover.rs
+@@ -146,6 +146,21 @@ fn damaged_index_footer_or_header_still_restores() {
+     }
+ }
+ 
++/// Zeros are written first, which can take long: they count too.
++#[test]
++fn restore_progress_counts_zeros() {
++    let dir = tempfile::tempdir().unwrap();
++    let (disk, p) = sample(dir.path());
++    let img = Image::open(&p).unwrap();
++    let mut sink = FileSink::create(&dir.path().join("t.bin"), disk.len() as u64).unwrap();
++    let mut seen = Vec::new();
++    let rep = img.restore(&mut sink, &RestoreOptions::default(), &mut |d, t| seen.push((d, t))).unwrap();
++    let total = rep.data_bytes + rep.zero_bytes;
++    assert!(rep.zero_bytes > 0 && seen.windows(2).all(|w| w[0].0 <= w[1].0));
++    assert!(seen[0].0 <= rep.zero_bytes && seen.iter().all(|s| s.1 == total));
++    assert_eq!(*seen.last().unwrap(), (total, total));
++}
++
+ #[test]
+ fn unfinished_file_is_not_recovered() {
+     let dir = tempfile::tempdir().unwrap();
+-- 
+2.55.0.windows.5
+

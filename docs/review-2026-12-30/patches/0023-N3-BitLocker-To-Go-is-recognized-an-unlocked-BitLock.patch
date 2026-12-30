@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:14:20 -0300
+Subject: [PATCH] N3: BitLocker To Go is recognized; an unlocked BitLocker
+ drive without NTFS gets a true message
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/wincore/src/analyze.rs   | 27 +++++++++++++++++++++++----
+ crates/wincore/src/bitlocker.rs | 13 +++++++++----
+ 2 files changed, 32 insertions(+), 8 deletions(-)
+
+diff --git a/crates/wincore/src/analyze.rs b/crates/wincore/src/analyze.rs
+index 34c4172..1ec647b 100644
+--- a/crates/wincore/src/analyze.rs
++++ b/crates/wincore/src/analyze.rs
+@@ -399,6 +399,11 @@ pub(crate) fn detect_fs(boot: &[u8]) -> &'static str {
+         if &boot[3..11] == b"-FVE-FS-" {
+             return "BitLocker";
+         }
++        // BitLocker To Go: looks like FAT32 to old systems.
++        const TO_GO: [u8; 16] = [0x3B, 0xD6, 0x67, 0x49, 0x29, 0x2E, 0xD8, 0x4A, 0x83, 0x99, 0xF6, 0xA3, 0x39, 0xE3, 0xD0, 0x01];
++        if boot.get(424..440) == Some(&TO_GO[..]) {
++            return "BitLocker";
++        }
+         if &boot[3..11] == b"EXFAT   " {
+             return "exFAT";
+         }
+@@ -554,13 +559,18 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions, ui: &dyn JobUi) -> io::Res
+             *f = "unknown";
+             continue;
+         }
+-        let unlocked = vol_of(p).is_some_and(|v| {
++        let seen = vol_of(p).and_then(|v| {
+             let path = v.guid_path.trim_end_matches('\\');
+             let mut b = vec![0u8; sector as usize];
+-            RawDisk::open_path(path, sector as u64, sector)
+-                .and_then(|mut d| d.read_at(0, &mut b))
+-                .is_ok_and(|_| &b[3..11] == b"NTFS    ")
++            RawDisk::open_path(path, sector as u64, sector).and_then(|mut d| d.read_at(0, &mut b)).ok().map(|_| detect_fs(&b))
+         });
++        if let Some(inner @ ("ReFS" | "exFAT" | "FAT32" | "FAT")) = seen {
++            return Err(io::Error::other(format!(
++                "partition {} is an unlocked BitLocker drive with {inner} on it. Only NTFS can be copied from BitLocker drives: turn BitLocker off for it first",
++                p.number
++            )));
++        }
++        let unlocked = seen == Some("NTFS");
+         if !unlocked {
+             return Err(io::Error::other(if crate::pe::is_winpe() {
+                 format!("partition {} is BitLocker-encrypted and locked. Unlock it with its recovery key first (\"Back up disk...\" asks for it)", p.number)
+@@ -1080,6 +1090,15 @@ mod tests {
+         assert_eq!(logical_tables(4000 * 512, 512, &mut read).unwrap(), vec![100 * 512, 2100 * 512]);
+     }
+ 
++    #[test]
++    fn bitlocker_to_go_is_not_fat32() {
++        let mut b = vec![0u8; 512];
++        b[82..90].copy_from_slice(b"FAT32   ");
++        assert_eq!(detect_fs(&b), "FAT32");
++        b[424..440].copy_from_slice(&[0x3B, 0xD6, 0x67, 0x49, 0x29, 0x2E, 0xD8, 0x4A, 0x83, 0x99, 0xF6, 0xA3, 0x39, 0xE3, 0xD0, 0x01]);
++        assert_eq!(detect_fs(&b), "BitLocker");
++    }
++
+     struct Flaky(Vec<u64>);
+     impl BlockSource for Flaky {
+         fn size(&self) -> u64 {
+diff --git a/crates/wincore/src/bitlocker.rs b/crates/wincore/src/bitlocker.rs
+index 3d3efef..1ed101f 100644
+--- a/crates/wincore/src/bitlocker.rs
++++ b/crates/wincore/src/bitlocker.rs
+@@ -36,8 +36,13 @@ pub struct BitLockerPart {
+     pub unlocked: bool,
+ }
+ 
++/// Whether the first sector of an (unlocked) volume shows a file system.
++fn has_fs(boot: &[u8]) -> bool {
++    matches!(crate::analyze::detect_fs(boot), "NTFS" | "ReFS" | "exFAT" | "FAT32" | "FAT")
++}
++
+ /// BitLocker partitions of disk `n` and whether each is unlocked (its volume device shows
+-/// NTFS). Read-only.
++/// a file system). Read-only.
+ pub fn partitions(n: u32) -> Vec<BitLockerPart> {
+     let Ok(d) = query_disk(n) else { return Vec::new() };
+     let Ok(mut raw) = RawDisk::open_disk(n) else { return Vec::new() };
+@@ -46,13 +51,13 @@ pub fn partitions(n: u32) -> Vec<BitLockerPart> {
+     let mut out = Vec::new();
+     for p in &d.partitions {
+         let mut b = vec![0u8; 512.max(sector as usize)];
+-        if p.len < b.len() as u64 || raw.read_at(p.offset, &mut b).is_err() || &b[3..11] != b"-FVE-FS-" {
++        if p.len < b.len() as u64 || raw.read_at(p.offset, &mut b).is_err() || crate::analyze::detect_fs(&b) != "BitLocker" {
+             continue;
+         }
+         let volume = vols.iter().find(|v| v.offset == p.offset && v.len == p.len).map(|v| v.guid_path.trim_end_matches('\\').to_string());
+         let unlocked = volume.as_deref().is_some_and(|path| {
+             let mut s = vec![0u8; sector as usize];
+-            RawDisk::open_path(path, sector as u64, sector).and_then(|mut v| v.read_at(0, &mut s)).is_ok_and(|_| &s[3..11] == b"NTFS    ")
++            RawDisk::open_path(path, sector as u64, sector).and_then(|mut v| v.read_at(0, &mut s)).is_ok_and(|_| has_fs(&s))
+         });
+         out.push(BitLockerPart { number: p.number, len: p.len, volume, unlocked });
+     }
+@@ -97,7 +102,7 @@ pub fn unlock(volume: &str, key: &str) -> Result<(), String> {
+     for _ in 0..10 {
+         // 4096 bytes: a whole sector on 4Kn disks too.
+         let mut s = vec![0u8; 4096];
+-        if RawDisk::open_path(&target[..target.len() - 1], 4096, 4096).and_then(|mut v| v.read_at(0, &mut s)).is_ok_and(|_| &s[3..11] == b"NTFS    ") {
++        if RawDisk::open_path(&target[..target.len() - 1], 4096, 4096).and_then(|mut v| v.read_at(0, &mut s)).is_ok_and(|_| has_fs(&s)) {
+             return Ok(());
+         }
+         std::thread::sleep(std::time::Duration::from_millis(300));
+-- 
+2.55.0.windows.5
+

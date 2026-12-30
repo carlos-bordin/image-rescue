@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:19:33 -0300
+Subject: [PATCH] B4: cimg restore-disk shows what it will do before it
+ verifies the image
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/cimg/src/main.rs | 6 +-----
+ 1 file changed, 1 insertion(+), 5 deletions(-)
+
+diff --git a/crates/cimg/src/main.rs b/crates/cimg/src/main.rs
+index f9e588d..6495b9f 100644
+--- a/crates/cimg/src/main.rs
++++ b/crates/cimg/src/main.rs
+@@ -466,10 +466,6 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+                 wincore::jobs::restore_mrimg(&prep, !flag(rest, "--skip-verify"), flag(rest, "--zero-unallocated"), !flag(rest, "--no-readback"), &ui)?;
+                 return Ok(());
+             }
+-            // Verify first so check -> lock -> write happen back to back (disk numbers get reused).
+-            if go && !flag(rest, "--skip-verify") {
+-                wincore::jobs::verify(&img_path, &ui)?;
+-            }
+             let mut prep = wincore::jobs::prepare_restore(&img_path, n, grow_opt(rest)?, flag(rest, "--allow-physical"))?;
+             prep.delta = delta_opt(rest, prep.delta);
+             show(&prep.summary());
+@@ -480,7 +476,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+                 println!("EVERYTHING ON DISK {n} WILL BE OVERWRITTEN. Re-run with --yes to restore.");
+                 return Ok(());
+             }
+-            wincore::jobs::restore_to_disk(&prep, false, flag(rest, "--zero-unallocated"), !flag(rest, "--no-readback"), &ui)?;
++            wincore::jobs::restore_to_disk(&prep, !flag(rest, "--skip-verify"), flag(rest, "--zero-unallocated"), !flag(rest, "--no-readback"), &ui)?;
+             Ok(())
+         }
+         "disks" => {
+-- 
+2.55.0.windows.5
+

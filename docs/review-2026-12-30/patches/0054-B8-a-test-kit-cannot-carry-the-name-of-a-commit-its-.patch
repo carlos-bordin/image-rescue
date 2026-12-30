@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:19:33 -0300
+Subject: [PATCH] B8: a test kit cannot carry the name of a commit its programs
+ were not built from
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tools/make-kit.ps1 | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/tools/make-kit.ps1 b/tools/make-kit.ps1
+index 624bfa2..8d5baf9 100644
+--- a/tools/make-kit.ps1
++++ b/tools/make-kit.ps1
+@@ -12,6 +12,10 @@ foreach ($f in 'ImageRescue.exe', 'cimg.exe') {
+     if (-not (Test-Path (Join-Path $rel $f))) { throw "$f not found in $rel. Build first: cargo build --release" }
+ }
+ $commit = (git -C $repo rev-parse --short HEAD).Trim()
++foreach ($f in 'ImageRescue.exe', 'cimg.exe') {
++    $t = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Join-Path $rel $f)))
++    if (-not $t.Contains("commit=$commit")) { throw "$f was not built from $commit. Build first: cargo build --release" }
++}
+ $dirty = if (git -C $repo status --porcelain -- crates Cargo.toml Cargo.lock) { '-modified' } else { '' }
+ $kit = Join-Path $repo "dist\ImageRescue-$commit$dirty"
+ if (Test-Path $kit) { Remove-Item $kit -Recurse -Force }
+-- 
+2.55.0.windows.5
+

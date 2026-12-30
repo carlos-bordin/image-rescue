@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:13:11 -0300
+Subject: [PATCH] R8: Macrium images with a path of 255 characters or more can
+ be read back
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/imgcore/src/mrimg.rs         | 21 ++++++++++++++++-----
+ crates/imgcore/src/ntfsmap.rs       |  1 +
+ crates/imgcore/tests/layout.rs      | 23 +++++++++++++++++++++++
+ crates/imgcore/tests/mrimg_write.rs | 16 +++++++++++-----
+ 4 files changed, 51 insertions(+), 10 deletions(-)
+
+diff --git a/crates/imgcore/src/mrimg.rs b/crates/imgcore/src/mrimg.rs
+index 3212e9f..91062cb 100644
+--- a/crates/imgcore/src/mrimg.rs
++++ b/crates/imgcore/src/mrimg.rs
+@@ -239,8 +239,12 @@ impl MrImage {
+             return Err(Error::Corrupt("Macrium image: its index is damaged (MD5 mismatch)".into()));
+         }
+         let image_id: String = get(&m, 512, 8)?.iter().map(|b| format!("{b:02X}")).collect();
+-        let plen = *get(&m, 524, 1)?.first().unwrap() as usize;
+-        let ipath = get(&m, 525, plen)?.to_vec();
++        // Length: one byte, or FF and two bytes.
++        let (head, plen) = match get(&m, 524, 1)?[0] {
++            0xff => (3, le16(get(&m, 525, 2)?, 0)),
++            n => (1, n as usize),
++        };
++        let anchor = get(&m, 524, head + plen)?.to_vec();
+ 
+         let xs = find(&m, b"<?xml", 0).ok_or_else(|| fmt_err("backup definition missing"))?;
+         let xe = find(&m, b"</backup_definition>", xs).ok_or_else(|| fmt_err("backup definition truncated"))? + 20;
+@@ -364,11 +368,9 @@ impl MrImage {
+ 
+         // Partition descriptors: each contains the image path, then 03 00 00 00 01 00 00 00,
+         // 30 more bytes, the u32 record count and the 30-byte records.
+-        let mut anchor = vec![plen as u8];
+-        anchor.extend_from_slice(&ipath);
+         let mut parts: Vec<MrPart> = Vec::new();
+         let mut prev_end = xe;
+-        let mut at = find(&m, &anchor, 525 + plen);
++        let mut at = find(&m, &anchor, 524 + anchor.len());
+         while let Some(a) = at {
+             let after = a + anchor.len();
+             if get(&m, after, 8)? != [3, 0, 0, 0, 1, 0, 0, 0] {
+@@ -964,6 +966,15 @@ mod tests {
+         assert_eq!(h(&vec![0u8; 65536]), "fcd6bcb56c1689fcef28b57c22475bad");
+     }
+ 
++    #[test]
++    fn tags_with_attributes() {
++        let x = r#"<password Type="Clear"/><aes>0</aes>"#;
++        assert_eq!(xml_tag(x, "password"), None);
++        assert_eq!(xml_tag(x, "aes").as_deref(), Some("0"));
++        assert_eq!(xml_tag(r#"<password Type="Clear">x</password>"#, "password").as_deref(), Some("x"));
++        assert_eq!(xml_tag("<passwords>y</passwords><password>x</password>", "password").as_deref(), Some("x"));
++    }
++
+     /// One stream exercising every token form; expected output built by hand.
+     #[test]
+     fn decompress_all_forms() {
+diff --git a/crates/imgcore/src/ntfsmap.rs b/crates/imgcore/src/ntfsmap.rs
+index 640bae4..97ac2e8 100644
+--- a/crates/imgcore/src/ntfsmap.rs
++++ b/crates/imgcore/src/ntfsmap.rs
+@@ -557,6 +557,7 @@ mod tests {
+                 Ok(())
+             };
+             let _ = files_at(&mut read, &[(4096, 8192)], &mut |_, _| true);
++            let _ = root_file_start(&mut read, "hiberfil.sys");
+         }
+     }
+ }
+diff --git a/crates/imgcore/tests/layout.rs b/crates/imgcore/tests/layout.rs
+index 2e35c24..7a3254a 100644
+--- a/crates/imgcore/tests/layout.rs
++++ b/crates/imgcore/tests/layout.rs
+@@ -431,6 +431,29 @@ fn masked_write_pass_equals_plain_and_hash_readback_passes() {
+     assert!(st.compared > 0);
+ }
+ 
++/// BIOS startup code adds the partition start kept in its boot sector.
++#[test]
++fn a_moved_mbr_partition_gets_its_new_start() {
++    let dir = tempfile::tempdir().unwrap();
++    let mut disk = mbr_disk(32 * MIB, &[(MIB, 8 * MIB, 7), (9 * MIB, 8 * MIB, 7)]);
++    let at = 9 * MIB as usize;
++    disk[at + 3..at + 11].copy_from_slice(b"NTFS    ");
++    disk[at + 0x1C..at + 0x20].copy_from_slice(&((9 * MIB / 512) as u32).to_le_bytes());
++    disk[at + 510..at + 512].copy_from_slice(&[0x55, 0xAA]);
++    let img = image_of(&disk, 512, dir.path());
++    let mut plan = layout_of(&img).unwrap().plan_with(48 * MIB, Some(1)).unwrap();
++    plan.move_boot_sectors(512, &mut |o, l| img.read_disk_range(o, l));
++    let new = plan.target_parts[1].1 as usize;
++    assert!(new > at);
++    let t = dir.path().join("moved.bin");
++    let mut fs = FileSink::create(&t, 48 * MIB).unwrap();
++    img.restore(&mut RemapSink::new(&mut fs, &plan), &RestoreOptions::default(), &mut |_, _| {}).unwrap();
++    let out = std::fs::read(&t).unwrap();
++    assert_eq!(out[new + 0x1C..new + 0x20], ((new / 512) as u32).to_le_bytes());
++    let len = 8 * MIB as usize;
++    assert!(out[new..new + 0x1C] == disk[at..at + 0x1C] && out[new + 0x20..new + len] == disk[at + 0x20..at + len]);
++}
++
+ /// A disk without partitions in its table: nothing may be left out without a word.
+ #[test]
+ fn no_partitions_in_the_table() {
+diff --git a/crates/imgcore/tests/mrimg_write.rs b/crates/imgcore/tests/mrimg_write.rs
+index 6986eca..a74ccd5 100644
+--- a/crates/imgcore/tests/mrimg_write.rs
++++ b/crates/imgcore/tests/mrimg_write.rs
+@@ -116,7 +116,7 @@ fn mrdisk(size: u64) -> MrDisk {
+     }
+ }
+ 
+-fn check(compression: u8) {
++fn check(compression: u8, recorded: Option<String>) {
+     let d = disk();
+     let dir = tempfile::tempdir().unwrap();
+     let out = dir.path().join("t-00-00.mrimg");
+@@ -126,7 +126,7 @@ fn check(compression: u8) {
+         unix_time: 1_797_216_575,
+         name: "t".into(),
+         uuid: "975eaa8b-b58a-4b1e-a99b-3c7b6c893671".into(),
+-        recorded_path: out.to_string_lossy().to_string(),
++        recorded_path: recorded.unwrap_or_else(|| out.to_string_lossy().to_string()),
+         threads: 3,
+         damage: None,
+         cancel: None,
+@@ -183,17 +183,23 @@ fn blocks_of_huge_partitions_can_be_read_back() {
+     }
+ }
+ 
++/// The path is stored with a longer length field from 255 characters on.
++#[test]
++fn write_then_read_with_a_long_path() {
++    check(1, Some(format!("C:\\{}\\t.mrimg", "x".repeat(300))));
++}
++
+ #[test]
+ fn write_then_read_none() {
+-    check(0);
++    check(0, None);
+ }
+ 
+ #[test]
+ fn write_then_read_medium() {
+-    check(1);
++    check(1, None);
+ }
+ 
+ #[test]
+ fn write_then_read_high() {
+-    check(2);
++    check(2, None);
+ }
+-- 
+2.55.0.windows.5
+

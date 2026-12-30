@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:17:13 -0300
+Subject: [PATCH] J4: the shrink confirmation shows what is on the target and
+ the same warnings
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/wincore/src/jobs.rs   | 22 +++++++++++++++++-----
+ crates/wincore/src/shrink.rs | 11 +++++++++++
+ 2 files changed, 28 insertions(+), 5 deletions(-)
+
+diff --git a/crates/wincore/src/jobs.rs b/crates/wincore/src/jobs.rs
+index bae19bb..32370d2 100644
+--- a/crates/wincore/src/jobs.rs
++++ b/crates/wincore/src/jobs.rs
+@@ -384,7 +384,7 @@ pub fn check_backup_for(disk: u32, out: &Path, mr_compression: u8, snapshot: boo
+     c
+ }
+ 
+-fn health_warning(info: &DiskInfo, h: &Health) -> Option<String> {
++pub(crate) fn health_warning(info: &DiskInfo, h: &Health) -> Option<String> {
+     let Health::Problems(p) = h else { return None };
+     Some(format!(
+         "disk {} reports problems and may be failing: {}. Use it as little as possible until it is copied, and do not repair it (chkdsk) before{}",
+@@ -1500,6 +1500,14 @@ fn boot_compat(sector: u64, disk_size: u64, read: &mut dyn FnMut(u64, usize) ->
+         return Vec::new();
+     }
+     let Ok(src) = SourceLayout::parse(sector, disk_size, &mut |o, l| read(o, l)) else { return Vec::new() };
++    boot_mode_lines(&src)
++}
++
++/// Rescue environment: how the source starts, against how this PC started.
++pub(crate) fn boot_mode_lines(src: &SourceLayout) -> Vec<String> {
++    if !crate::pe::is_winpe() {
++        return Vec::new();
++    }
+     let (Some(img), Some(pc)) = (src.boot_mode(), crate::pe::firmware_mode()) else { return Vec::new() };
+     vec![match (img, pc) {
+         (a, b) if a == b => format!("Boot mode: the image starts in {a} mode, as this PC did: OK"),
+@@ -1566,6 +1574,13 @@ pub fn volume_detail(vols: &[crate::volume::Volume], disk: u32, offset: u64) ->
+     format!(": {line}")
+ }
+ 
++/// What is on disk `d` now, one line per partition.
++pub(crate) fn current_lines(d: &DiskInfo) -> Vec<String> {
++    let vols = crate::volume::list_volumes();
++    let line = |p: &crate::disk::Partition| format!("  now: partition {} at {} size {} {}{}", p.number, p.offset, fmt_bytes(p.len), p.name, volume_detail(&vols, d.number, p.offset));
++    d.partitions.iter().map(line).collect()
++}
++
+ /// Confirmation-screen lines shared by restore and clone: target disk, what gets dismounted,
+ /// the source line, layout notes, resulting partitions, refusals.
+ fn target_summary(check: &TargetCheck, plan: Option<&LayoutPlan>, source_line: String, compat: &[String], delta: bool) -> Vec<String> {
+@@ -1581,10 +1596,7 @@ fn target_summary(check: &TargetCheck, plan: Option<&LayoutPlan>, source_line: S
+         d.sector_size,
+         if d.partitions.is_empty() { "empty (no partitions)".to_string() } else { format!("{:?} with {} partitions", d.style, d.partitions.len()) }
+     )];
+-    let vols = crate::volume::list_volumes();
+-    for p in &d.partitions {
+-        v.push(format!("  now: partition {} at {} size {} {}{}", p.number, p.offset, fmt_bytes(p.len), p.name, volume_detail(&vols, d.number, p.offset)));
+-    }
++    v.extend(current_lines(d));
+     for vol in &check.volumes {
+         v.push(format!("  volume {vol} will be locked and dismounted"));
+     }
+diff --git a/crates/wincore/src/shrink.rs b/crates/wincore/src/shrink.rs
+index 73fedd3..d1b1e7f 100644
+--- a/crates/wincore/src/shrink.rs
++++ b/crates/wincore/src/shrink.rs
+@@ -73,6 +73,8 @@ pub struct ShrinkPrep {
+     /// Space the temporary VHDX may take in the work folder.
+     pub work_need: u64,
+     pub problems: Vec<String>,
++    /// Boot mode of the source vs this PC, and a failing source disk.
++    pub compat: Vec<String>,
+ }
+ 
+ impl ShrinkPrep {
+@@ -92,6 +94,7 @@ impl ShrinkPrep {
+             fmt_bytes(d.size),
+             self.source.what()
+         )];
++        v.extend(crate::jobs::current_lines(d));
+         for vol in &self.check.volumes {
+             v.push(format!("  volume {vol} will be locked and dismounted"));
+         }
+@@ -115,6 +118,7 @@ impl ShrinkPrep {
+         for w in &self.check.warnings {
+             v.push(format!("Layout: {w}"));
+         }
++        v.extend(self.compat.iter().cloned());
+         for p in &self.problems {
+             v.push(format!("REFUSED: {p}"));
+         }
+@@ -379,6 +383,12 @@ pub fn prepare_shrink(src: &ShrinkSource, disk: u32, part: Option<u32>, work: Op
+             _ => {}
+         }
+     }
++    let mut compat = crate::jobs::boot_mode_lines(layout);
++    if let ShrinkSource::Disk(s) = src {
++        if let Ok(d) = crate::disk::query_source(*s) {
++            compat.extend(crate::jobs::health_warning(&d, &crate::damage::health(&d)).map(|w| format!("WARNING: {w}")));
++        }
++    }
+     Ok(ShrinkPrep {
+         source: src.clone(),
+         work: work.to_path_buf(),
+@@ -391,6 +401,7 @@ pub fn prepare_shrink(src: &ShrinkSource, disk: u32, part: Option<u32>, work: Op
+         new_len,
+         work_need,
+         problems,
++        compat,
+     })
+ }
+ 
+-- 
+2.55.0.windows.5
+

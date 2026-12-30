@@ -1,0 +1,133 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:21:28 -0300
+Subject: [PATCH] G1: an old "Stop?" question cannot stop the next job
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/gui/src/actions.rs |  4 ++--
+ crates/gui/src/ask.rs     | 39 ++++++++++++++++++++++++++++++++++++---
+ crates/gui/src/main.rs    |  3 ++-
+ 3 files changed, 40 insertions(+), 6 deletions(-)
+
+diff --git a/crates/gui/src/actions.rs b/crates/gui/src/actions.rs
+index 455e937..d4c8bab 100644
+--- a/crates/gui/src/actions.rs
++++ b/crates/gui/src/actions.rs
+@@ -514,10 +514,10 @@ pub fn act_cancel(hwnd: HWND) {
+         }
+     }
+     let (title, body, yes) = stop_question(kind);
+-    if ask(hwnd, &Ask { title, body, warnings: &[], yes, no: "Keep running", danger: true }) {
++    if ask::ask_stop(hwnd, &Ask { title, body, warnings: &[], yes, no: "Keep running", danger: true }) {
+         with_app(|a| {
+             if let Some(j) = &a.job {
+-                // Another job cannot have started meanwhile: this window was blocked.
++                // The same job: the question goes away when its job ends (`dismiss_stop`).
+                 j.cancel.store(true, Ordering::Relaxed);
+                 append_line(a.c.log, "cancelling...");
+                 set_text(a.c.detail, "Stopping...");
+diff --git a/crates/gui/src/ask.rs b/crates/gui/src/ask.rs
+index 5eb2cab..b0d0706 100644
+--- a/crates/gui/src/ask.rs
++++ b/crates/gui/src/ask.rs
+@@ -79,9 +79,30 @@ pub fn register() {
+     unsafe { RegisterClassExW(&wc) };
+ }
+ 
++#[derive(Clone, Copy, PartialEq)]
++enum Kind {
++    Plain,
++    Three,
++    Stop,
++}
++
+ thread_local! {
+     /// The open question of `ask3`, so that it can be taken back.
+     static OPEN: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
++    /// The open question of `ask_stop`.
++    static STOP: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
++}
++
++/// Closes an open `ask_stop` question: the job it is about has ended.
++pub fn dismiss_stop() {
++    let h = STOP.replace(std::ptr::null_mut());
++    if !h.is_null() {
++        unsafe {
++            // Now, not when its loop ends: the end of the job may open the next question.
++            EnableWindow(GetWindow(h, GW_OWNER), 1);
++            DestroyWindow(h);
++        }
++    }
+ }
+ 
+ /// Closes an open `ask3` question without an answer (it no longer matters).
+@@ -94,15 +115,21 @@ pub fn dismiss() {
+ 
+ /// Asks and waits. Closing the window or Esc = no; "no" has the keyboard focus.
+ pub fn ask(owner: HWND, a: &Ask) -> bool {
+-    question(owner, a, false) == Some(true)
++    question(owner, a, Kind::Plain) == Some(true)
++}
++
++/// Like `ask`, about the running job: `dismiss_stop` closes it.
++pub fn ask_stop(owner: HWND, a: &Ask) -> bool {
++    question(owner, a, Kind::Stop) == Some(true)
+ }
+ 
+ /// Like `ask`, but closing the window is no answer (None), and `dismiss` closes it.
+ pub fn ask3(owner: HWND, a: &Ask) -> Option<bool> {
+-    question(owner, a, true)
++    question(owner, a, Kind::Three)
+ }
+ 
+-fn question(owner: HWND, a: &Ask, open: bool) -> Option<bool> {
++fn question(owner: HWND, a: &Ask, kind: Kind) -> Option<bool> {
++    let open = kind == Kind::Three;
+     let s = dpi_scale(owner);
+     let px = |v: f32| (v * s).round() as i32;
+     let f = theme::fonts(s);
+@@ -168,6 +195,9 @@ fn question(owner: HWND, a: &Ask, open: bool) -> Option<bool> {
+         if open {
+             OPEN.set(h);
+         }
++        if kind == Kind::Stop {
++            STOP.set(h);
++        }
+         EnableWindow(owner, 0);
+         ShowWindow(h, SW_SHOW);
+         SetFocus(no);
+@@ -181,6 +211,9 @@ fn question(owner: HWND, a: &Ask, open: bool) -> Option<bool> {
+         if open {
+             OPEN.set(std::ptr::null_mut());
+         }
++        if kind == Kind::Stop {
++            STOP.set(std::ptr::null_mut());
++        }
+         EnableWindow(owner, 1);
+         SetForegroundWindow(owner);
+     }
+diff --git a/crates/gui/src/main.rs b/crates/gui/src/main.rs
+index 198c41d..34abbdc 100644
+--- a/crates/gui/src/main.rs
++++ b/crates/gui/src/main.rs
+@@ -578,6 +578,7 @@ pub fn trying_damaged() -> Option<(imgcore::DamageStatus, Arc<imgcore::Damage>)>
+ 
+ fn on_done(kind: JobKind, r: Result<String, String>) {
+     ask::dismiss();
++    ask::dismiss_stop();
+     let offer = HW_OFFER.lock().unwrap().take();
+     let quiet = kind == JobKind::Drivers && r.is_ok();
+     let ok = r.is_ok();
+@@ -1600,7 +1601,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+                 Some(k) if !can_stop(k) => info(hwnd, "Please wait for the current task to finish."),
+                 Some(k) => {
+                     let (title, body, _) = stop_question(k);
+-                    if ask(hwnd, &Ask { title, body, warnings: &[], yes: "Stop and close", no: "Keep running", danger: true }) {
++                    if ask::ask_stop(hwnd, &Ask { title, body, warnings: &[], yes: "Stop and close", no: "Keep running", danger: true }) {
+                         let running = with_app(|a| {
+                             if let Some(j) = &mut a.job {
+                                 j.cancel.store(true, Ordering::Relaxed);
+-- 
+2.55.0.windows.5
+

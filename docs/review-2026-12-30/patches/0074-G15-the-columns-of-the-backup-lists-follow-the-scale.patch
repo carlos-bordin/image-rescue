@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:21:30 -0300
+Subject: [PATCH] G15: the columns of the backup lists follow the scale of the
+ monitor
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/gui/src/dialogs.rs | 4 ++++
+ crates/gui/src/main.rs    | 1 +
+ crates/gui/src/w.rs       | 6 ++++++
+ 3 files changed, 11 insertions(+)
+
+diff --git a/crates/gui/src/dialogs.rs b/crates/gui/src/dialogs.rs
+index 5ee6558..cc1e925 100644
+--- a/crates/gui/src/dialogs.rs
++++ b/crates/gui/src/dialogs.rs
+@@ -2124,6 +2124,10 @@ impl ImagePicker {
+ }
+ 
+ impl Dialog for ImagePicker {
++    fn fonts(&mut self, s: f32) {
++        lv_widths(self.list, &IMAGE_COLUMNS.map(|(_, w)| (w * s) as i32));
++    }
++
+     fn create(&mut self, h: HWND) {
+         self.intro = label(h, "");
+         self.list = lv_create(h, 0);
+diff --git a/crates/gui/src/main.rs b/crates/gui/src/main.rs
+index d1953f7..2727d75 100644
+--- a/crates/gui/src/main.rs
++++ b/crates/gui/src/main.rs
+@@ -1559,6 +1559,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+             with_app(|a| {
+                 a.scale = dpi_scale(hwnd);
+                 a.c.set_fonts(hwnd, a.scale);
++                lv_widths(a.c.images, &dialogs::IMAGE_COLUMNS.map(|(_, w)| (w * a.scale) as i32));
+             });
+             SetWindowPos(hwnd, null_hwnd(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+             // Cards, lists and columns in the new scale.
+diff --git a/crates/gui/src/w.rs b/crates/gui/src/w.rs
+index 9d3e699..26abba5 100644
+--- a/crates/gui/src/w.rs
++++ b/crates/gui/src/w.rs
+@@ -330,6 +330,12 @@ pub fn lv_columns(h: HWND, cols: &[(&str, i32)]) {
+     }
+ }
+ 
++pub fn lv_widths(h: HWND, widths: &[i32]) {
++    for (i, w) in widths.iter().enumerate() {
++        send(h, LVM_SETCOLUMNWIDTH, i, *w as isize);
++    }
++}
++
+ /// Makes the last column as wide as the room that is left (at least as wide as its heading).
+ pub fn lv_fill(h: HWND, last: usize) {
+     send(h, LVM_SETCOLUMNWIDTH, last, LVSCW_AUTOSIZE_USEHEADER as isize);
+-- 
+2.55.0.windows.5
+

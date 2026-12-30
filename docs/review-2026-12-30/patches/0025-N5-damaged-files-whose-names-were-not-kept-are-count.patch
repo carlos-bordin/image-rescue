@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:14:21 -0300
+Subject: [PATCH] N5: damaged files whose names were not kept are counted
+ before a restore
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/wincore/src/damage.rs | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/crates/wincore/src/damage.rs b/crates/wincore/src/damage.rs
+index d3a0e97..bf6e59f 100644
+--- a/crates/wincore/src/damage.rs
++++ b/crates/wincore/src/damage.rs
+@@ -95,6 +95,9 @@ pub fn lines(d: &[PartDamage], max: usize) -> Vec<String> {
+         let mut names = |kind: Kind, what: &str, more: u64| {
+             let all: Vec<&Hit> = r.hits.iter().filter(|h| h.kind == kind).collect();
+             if all.is_empty() {
++                if more > 0 {
++                    v.push(format!("partition {}: {more} more damaged files or folders are not listed here", p.partition));
++                }
+                 return false;
+             }
+             let shown: Vec<String> = all.iter().take(max).map(|h| if kind == Kind::Gone { h.path.clone() } else { format!("{} ({} lost)", h.path, fmt_bytes(h.lost)) }).collect();
+-- 
+2.55.0.windows.5
+

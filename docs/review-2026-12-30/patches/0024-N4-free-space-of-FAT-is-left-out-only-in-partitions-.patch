@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:14:21 -0300
+Subject: [PATCH] N4: free space of FAT is left out only in partitions of a FAT
+ type
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/wincore/src/analyze.rs | 19 ++++++++++++++++++-
+ 1 file changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/crates/wincore/src/analyze.rs b/crates/wincore/src/analyze.rs
+index 1ec647b..d76b6f1 100644
+--- a/crates/wincore/src/analyze.rs
++++ b/crates/wincore/src/analyze.rs
+@@ -391,6 +391,15 @@ fn outline(disk: &DiskInfo, gap_max: u64, tables: Option<&[u64]>) -> Vec<Extent>
+     v
+ }
+ 
++/// Partition types that Windows and firmware use for FAT. Others are stored whole: an old FAT boot
++/// sector can survive under something else (Linux RAID).
++fn fat_type(p: &Partition) -> bool {
++    match p.type_guid.to_ascii_uppercase().as_str() {
++        "" => matches!(p.mbr_type, 0x01 | 0x04 | 0x06 | 0x07 | 0x0B | 0x0C | 0x0E | 0x11 | 0x14 | 0x16 | 0x17 | 0x1B | 0x1C | 0x1E | 0x27 | 0xEF),
++        g => ["EBD0A0A2-B9E5-4433-87C0-68B6B72699C7", "C12A7328-F81F-11D2-BA4B-00A0C93EC93B", "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC"].contains(&g),
++    }
++}
++
+ pub(crate) fn detect_fs(boot: &[u8]) -> &'static str {
+     if boot.len() >= 90 {
+         if &boot[3..11] == b"NTFS    " {
+@@ -807,7 +816,7 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions, ui: &dyn JobUi) -> io::Res
+                         tables.extend(m.frozen.iter().map(|(o, b)| (p.number, p.offset + o, b.len(), imgcore::mrimg::md5(b))));
+                         frozen = m.frozen;
+                     }
+-                    if opts.fat_used {
++                    if opts.fat_used && fat_type(p) {
+                         note.stored_bytes = m.extents.iter().filter(|e| e.kind == ExtentKind::Data).map(|e| e.len).sum();
+                         splice(&mut extents, p.offset, p.len, m.extents.iter().map(|e| Extent::new(p.offset + e.offset, e.len, e.kind)).collect());
+                     }
+@@ -1099,6 +1108,14 @@ mod tests {
+         assert_eq!(detect_fs(&b), "BitLocker");
+     }
+ 
++    #[test]
++    fn fat_only_in_its_partition_types() {
++        assert!(fat_type(&disk("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7", 0).partitions[0]));
++        assert!(fat_type(&disk("", 0x0C).partitions[0]));
++        assert!(!fat_type(&disk("A19D880F-05FC-4D3B-A006-743F0F84911E", 0).partitions[0]));
++        assert!(!fat_type(&disk("", 0xFD).partitions[0]));
++    }
++
+     struct Flaky(Vec<u64>);
+     impl BlockSource for Flaky {
+         fn size(&self) -> u64 {
+-- 
+2.55.0.windows.5
+

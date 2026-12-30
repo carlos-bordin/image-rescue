@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:11:42 -0300
+Subject: [PATCH] W2: chunk lengths of the index are compared with the packs
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/imgcore/src/format.rs    |  2 +-
+ crates/imgcore/src/reader.rs    | 10 ++++++++++
+ crates/imgcore/tests/recover.rs | 25 +++++++++++++++++++++++++
+ 3 files changed, 36 insertions(+), 1 deletion(-)
+
+diff --git a/crates/imgcore/src/format.rs b/crates/imgcore/src/format.rs
+index d84e4ac..1aa30a1 100644
+--- a/crates/imgcore/src/format.rs
++++ b/crates/imgcore/src/format.rs
+@@ -626,7 +626,7 @@ pub fn decode_index(b: &[u8], unique_chunks: u64) -> Result<IndexData> {
+     }
+     let mut chunk_lens = Vec::with_capacity((unique_chunks as usize).min(b.len()));
+     for _ in 0..unique_chunks {
+-        chunk_lens.push(get_varint(b, &mut pos)? as u32);
++        chunk_lens.push(u32::try_from(get_varint(b, &mut pos)?).map_err(|_| Error::Format("impossible chunk length in the index".into()))?);
+     }
+     if pos != b.len() {
+         return Err(Error::Format("index record has trailing bytes".into()));
+diff --git a/crates/imgcore/src/reader.rs b/crates/imgcore/src/reader.rs
+index 237a646..afd66d2 100644
+--- a/crates/imgcore/src/reader.rs
++++ b/crates/imgcore/src/reader.rs
+@@ -248,6 +248,7 @@ impl Image {
+         let mut index: Option<IndexData> = None;
+         let mut pack_dir: Vec<PackDirEntry> = Vec::new();
+         let mut chunks_total = 0u64;
++        let mut lens: Vec<u32> = Vec::new();
+         let mut saw_footer = false;
+ 
+         while let Some(rec) = rr.next_record()? {
+@@ -289,6 +290,7 @@ impl Image {
+                         uncompressed_len: pv.head.uncompressed_len,
+                     });
+                     chunks_total += pv.head.chunk_count as u64;
++                    lens.extend(pv.table.iter().map(|c| c.1));
+                     let id = report.packs;
+                     report.packs += 1;
+                     if level == VerifyLevel::Full {
+@@ -369,6 +371,9 @@ impl Image {
+         {
+             return Err(Error::Corrupt("index does not match the packs in the file".into()));
+         }
++        if index.chunk_lens != lens {
++            return Err(Error::Corrupt("chunk lengths in the index do not match the packs".into()));
++        }
+         let mut sum = 0u64;
+         for &r in &refs {
+             let len = *index
+@@ -493,6 +498,11 @@ impl Image {
+                         if d.first_chunk_id != next_chunk {
+                             return Err(Error::Corrupt("chunk ids are not consecutive".into()));
+                         }
++                        // The placements were made with the lengths of the index.
++                        let a = next_chunk as usize;
++                        if index.chunk_lens.get(a..a + d.lens.len()) != Some(&d.lens[..]) {
++                            return Err(Error::Corrupt("chunk lengths in the index do not match the packs".into()));
++                        }
+                         let mut writes: Vec<(u64, usize, usize)> = Vec::new(); // (disk_offset, from, to) in `data`
+                         let mut at = 0usize;
+                         for (i, len) in d.lens.iter().enumerate() {
+diff --git a/crates/imgcore/tests/recover.rs b/crates/imgcore/tests/recover.rs
+index af11cc4..bac4d3d 100644
+--- a/crates/imgcore/tests/recover.rs
++++ b/crates/imgcore/tests/recover.rs
+@@ -66,6 +66,31 @@ fn restored(img: &Image, size: usize) -> Result<Vec<u8>> {
+     Ok(fs::read(&t).unwrap())
+ }
+ 
++/// Valid checksums, but two chunk lengths in the index are wrong (their sum is right).
++#[test]
++fn wrong_chunk_lengths_in_the_index_are_found() {
++    let dir = tempfile::tempdir().unwrap();
++    let (disk, p) = sample(dir.path());
++    let img = Image::open(&p).unwrap();
++    let mut ix = img.index().unwrap();
++    let mut uses = vec![0; ix.chunk_lens.len()];
++    img.stream_refs().unwrap().iter().for_each(|&r| uses[r as usize] += 1);
++    let once: Vec<usize> = (0..uses.len()).filter(|&i| uses[i] == 1).take(2).collect();
++    ix.chunk_lens[once[0]] += 1;
++    ix.chunk_lens[once[1]] -= 1;
++    let b = fs::read(&p).unwrap();
++    let mut w = RecordWriter::new(Vec::new());
++    w.write_raw(&b[..img.footer.index_off as usize]).unwrap();
++    w.write_record(KIND_INDEX, 0, &[&encode_index(&ix.packs, &ix.chunk_lens)]).unwrap();
++    let f = Footer { file_hash: w.hash_so_far(), ..img.footer.clone() };
++    w.write_record(KIND_FOOTER, 0, &[&f.encode()]).unwrap();
++    let q = dir.path().join("lens.cimg");
++    fs::write(&q, w.into_inner()).unwrap();
++    let bad = Image::open(&q).unwrap();
++    assert!(bad.verify(VerifyLevel::Full, false, &mut |_, _| {}).is_err());
++    assert!(restored(&bad, disk.len()).is_err());
++}
++
+ #[test]
+ fn salvage_goes_on_after_a_damaged_pack() {
+     let dir = tempfile::tempdir().unwrap();
+-- 
+2.55.0.windows.5
+

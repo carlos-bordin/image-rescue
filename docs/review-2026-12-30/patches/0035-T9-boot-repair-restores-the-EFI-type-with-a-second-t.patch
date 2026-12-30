@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:15:48 -0300
+Subject: [PATCH] T9: boot repair restores the EFI type with a second try
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/wincore/src/wim.rs | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/crates/wincore/src/wim.rs b/crates/wincore/src/wim.rs
+index 8997673..d978419 100644
+--- a/crates/wincore/src/wim.rs
++++ b/crates/wincore/src/wim.rs
+@@ -629,9 +629,10 @@ pub fn repair_boot(prep: &BootRepairPrep, ui: &dyn JobUi) -> Result<String, Stri
+     drop(w);
+     drop(s);
+     remove_letter(&esp_vol);
+-    std::mem::forget(guard);
+     ui.message("marking the partition as the EFI system partition again...");
++    // On failure the guard stays and tries once more.
+     set_gpt_type(d, esp, ESP_TYPE)?;
++    std::mem::forget(guard);
+     ui.progress(Stage::Apply, 3, 3);
+     let mut msg = format!("Boot files rebuilt on disk {n} (bcdboot succeeded); the firmware boot menu of this computer was {}.", if args.contains(&"/nofirmwaresync") { "not changed" } else { "given an entry for it" });
+     for l in &secure {
+-- 
+2.55.0.windows.5
+

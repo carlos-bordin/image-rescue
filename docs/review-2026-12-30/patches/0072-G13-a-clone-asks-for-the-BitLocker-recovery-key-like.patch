@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matheus-96 <63057717+Matheus-96@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:21:30 -0300
+Subject: [PATCH] G13: a clone asks for the BitLocker recovery key like a
+ backup does
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/gui/src/actions.rs       | 4 ++++
+ crates/gui/src/dialogs.rs       | 2 +-
+ crates/wincore/src/bitlocker.rs | 2 +-
+ 3 files changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/crates/gui/src/actions.rs b/crates/gui/src/actions.rs
+index 1226fb5..90225ca 100644
+--- a/crates/gui/src/actions.rs
++++ b/crates/gui/src/actions.rs
+@@ -213,6 +213,10 @@ pub fn act_clone(hwnd: HWND) {
+     if !still_there(hwnd, &src) || !still_there(hwnd, &dst) {
+         return;
+     }
++    if !dialogs::unlock_bitlocker(hwnd, src.number) {
++        log_line("clone cancelled: a BitLocker partition is still locked");
++        return;
++    }
+     let (prep, snapshot, readback) = match dialogs::confirm_clone(hwnd, src.number, dst.number) {
+         Some(dialogs::CloneChoice::Clone(p, s, r)) => (p, s, r),
+         Some(dialogs::CloneChoice::Shrink(t)) => {
+diff --git a/crates/gui/src/dialogs.rs b/crates/gui/src/dialogs.rs
+index d3e2d61..a3f4403 100644
+--- a/crates/gui/src/dialogs.rs
++++ b/crates/gui/src/dialogs.rs
+@@ -1205,7 +1205,7 @@ impl Dialog for BitLockerUnlock {
+         self.intro = label(
+             h,
+             &format!(
+-                "Partition {} of disk {} ({}) is encrypted with BitLocker and locked, so it cannot be backed up.\r\n\r\n\
++                "Partition {} of disk {} ({}) is encrypted with BitLocker and locked, so it cannot be read.\r\n\r\n\
+                  Enter its 48-digit recovery key (8 groups of 6 digits). It is in the Microsoft account of the PC's owner \
+                  (aka.ms/myrecoverykey), on a printout or a USB stick saved when BitLocker was turned on. The key is not stored anywhere.",
+                 self.part.number,
+diff --git a/crates/wincore/src/bitlocker.rs b/crates/wincore/src/bitlocker.rs
+index 1ed101f..18f3ca1 100644
+--- a/crates/wincore/src/bitlocker.rs
++++ b/crates/wincore/src/bitlocker.rs
+@@ -107,7 +107,7 @@ pub fn unlock(volume: &str, key: &str) -> Result<(), String> {
+         }
+         std::thread::sleep(std::time::Duration::from_millis(300));
+     }
+-    Err("manage-bde reported success, but the drive still does not show NTFS".into())
++    Err("manage-bde reported success, but the drive still shows no file system".into())
+ }
+ 
+ #[cfg(test)]
+-- 
+2.55.0.windows.5
+

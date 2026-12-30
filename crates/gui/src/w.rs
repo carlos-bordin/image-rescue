@@ -85,6 +85,18 @@ pub fn send(h: HWND, msg: u32, wp: usize, lp: isize) -> isize {
     unsafe { SendMessageW(h, msg, wp, lp) }
 }
 
+/// The monitor `h` is on, without the taskbar.
+pub fn work_area(h: HWND) -> RECT {
+    unsafe {
+        let mut m: MONITORINFO = std::mem::zeroed();
+        m.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut m) == 0 {
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut m.rcWork as *mut RECT as *mut _, 0);
+        }
+        m.rcWork
+    }
+}
+
 pub fn dpi_scale(h: HWND) -> f32 {
     #[cfg(feature = "demo")]
     if let Some(s) = std::env::var("IR_SCALE").ok().and_then(|s| s.parse().ok()) {

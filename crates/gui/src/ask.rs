@@ -133,8 +133,7 @@ fn question(owner: HWND, a: &Ask, kind: Kind) -> Option<bool> {
     let s = dpi_scale(owner);
     let px = |v: f32| (v * s).round() as i32;
     let f = theme::fonts(s);
-    let mut work: RECT = unsafe { std::mem::zeroed() };
-    unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut _, 0) };
+    let work = work_area(owner);
     let m = px(20.0);
     let w = px(600.0).min(work.right - work.left - px(20.0));
     let inner = w - 2 * m;

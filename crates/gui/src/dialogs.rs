@@ -198,8 +198,7 @@ fn run_modal(owner: HWND, title: &str, w: f32, hgt: f32, dlg: Box<dyn Dialog>) -
     let t = wide(title);
     let mut rc: RECT = unsafe { std::mem::zeroed() };
     unsafe { GetWindowRect(owner, &mut rc) };
-    let mut work: RECT = unsafe { std::mem::zeroed() };
-    unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut _, 0) };
+    let work = work_area(owner);
     let (ww, hh) = (((w * s) as i32).min(work.right - work.left), ((hgt * s) as i32).min(work.bottom - work.top));
     let h = unsafe {
         CreateWindowExW(
@@ -207,8 +206,8 @@ fn run_modal(owner: HWND, title: &str, w: f32, hgt: f32, dlg: Box<dyn Dialog>) -
             class.as_ptr(),
             t.as_ptr(),
             WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN,
-            rc.left + ((rc.right - rc.left) - ww) / 2,
-            rc.top + ((rc.bottom - rc.top) - hh) / 3,
+            (rc.left + ((rc.right - rc.left) - ww) / 2).clamp(work.left, (work.right - ww).max(work.left)),
+            (rc.top + ((rc.bottom - rc.top) - hh) / 3).clamp(work.top, (work.bottom - hh).max(work.top)),
             ww,
             hh,
             owner,

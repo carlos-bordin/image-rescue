@@ -1735,8 +1735,7 @@ fn main() {
         }));
         // Size for the monitor's DPI.
         let s = dpi_scale(hwnd);
-        let mut work: RECT = std::mem::zeroed();
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut _, 0);
+        let work = work_area(hwnd);
         let (ww, wh) = ((1120.0 * s) as i32, (740.0 * s) as i32);
         if ww > work.right - work.left || wh > work.bottom - work.top {
             // Small screen (the rescue environment often runs at 1024 x 768): use all of it.

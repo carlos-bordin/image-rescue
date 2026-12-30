@@ -911,11 +911,10 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     println!("missing or damaged: {what}");
                 }
             }
-            match Image::open_or_recover(&PathBuf::from(pos[0])) {
+            // `maps` reads the disk map, stream and index: without them nothing can be restored.
+            match Image::open_or_recover(&PathBuf::from(pos[0])).and_then(|(img, notes)| Ok((img.maps()?.index.packs.len(), notes))) {
                 Ok((_, notes)) if notes.is_empty() && r.damage.is_empty() => println!("the image is structurally intact"),
-                Ok(_) if r.damage.iter().any(|d| r.packs.iter().any(|p| p.file_offset > d.0) && d.0 > 0) => {
-                    println!("part of the disk's data is damaged: a restore stops at the first damaged pack")
-                }
+                Ok((n, _)) if n != r.packs.len() => println!("part of the disk's data is damaged: a restore stops at the first damaged pack"),
                 Ok(_) => println!("the image can still be restored (skip the verification before the restore)"),
                 Err(e) => return Err(format!("the image cannot be restored: {e}").into()),
             }

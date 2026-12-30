@@ -467,3 +467,19 @@ fn no_partitions_in_the_table() {
     let img = image_of(&gpt, 512, dir.path());
     assert!(layout_of(&img).unwrap().plan(48 * MIB).is_err());
 }
+
+/// The same without any table (first sector not signed); a GPT that lost its MBR is not that case.
+#[test]
+fn no_table_at_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut disk = mbr_disk(32 * MIB, &[]);
+    disk[..512].fill(0);
+    let img = image_of(&disk, 512, dir.path());
+    let out = restore_to(&img, 48 * MIB, dir.path()).unwrap();
+    assert!(out[..disk.len()] == disk[..], "everything is copied");
+    assert!(restore_to(&img, 24 * MIB, dir.path()).is_err());
+    let mut gpt = gpt_disk(32 * MIB, 512, &[], false);
+    gpt[..512].fill(0);
+    let img = image_of(&gpt, 512, dir.path());
+    assert!(layout_of(&img).is_err());
+}

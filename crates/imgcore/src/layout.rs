@@ -127,7 +127,19 @@ impl SourceLayout {
         }
         let mbr = read(0, sector as usize)?;
         if mbr[510] != 0x55 || mbr[511] != 0xAA {
-            return Err(bad("no partition table (MBR signature missing)"));
+            if disk_size > sector && &read(sector, sector as usize)?[0..8] == GPT_SIG {
+                return Err(bad("the partition table is damaged (GPT without its protective MBR)"));
+            }
+            // No table at all (LUKS, LVM, ext4 on the whole disk, a wiped table): no partitions are known.
+            return Ok(SourceLayout {
+                scheme: Scheme::Mbr,
+                sector,
+                disk_size,
+                parts: Vec::new(),
+                mbr,
+                gpt_header: Vec::new(),
+                gpt_entries: Vec::new(),
+            });
         }
         let has_ee = (0..4).any(|i| mbr[446 + 16 * i + 4] == 0xEE);
         if !has_ee {

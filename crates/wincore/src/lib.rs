@@ -7,6 +7,7 @@ pub mod bootfix;
 pub mod damage;
 pub mod disk;
 pub mod diskview;
+mod drive_layout;
 pub mod handle;
 pub mod harvest;
 pub mod images;

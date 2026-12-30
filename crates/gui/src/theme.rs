@@ -177,7 +177,10 @@ pub fn text_size(h: HWND, s: &str, f: HFONT, width: i32) -> (i32, i32) {
 // ---------------------------------------------------------------- messages every window shares
 
 /// Handles the painting messages of our controls. None = not ours.
-pub fn paint_message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+///
+/// # Safety
+/// Only for a message Windows just delivered to a window procedure: `lp` of WM_NOTIFY is a pointer.
+pub unsafe fn paint_message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     match msg {
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
             let dc = wp as HDC;

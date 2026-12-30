@@ -9,6 +9,7 @@ use windows_sys::Win32::UI::Controls::Dialogs::*;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
+use windows_sys::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy, ShutdownBlockReasonQuery};
 use windows_sys::Win32::System::SystemServices::{SS_LEFT, SS_NOPREFIX};
 use windows_sys::core::BOOL;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -41,6 +42,30 @@ pub fn child(parent: HWND, class: &str, text: &str, style: u32, ex: u32, id: i32
             null(),
         )
     }
+}
+
+/// Windows asks before it restarts, shuts down or signs out, and shows `reason`, until
+/// `allow_shutdown`. Both only on the thread of the window.
+pub fn block_shutdown(h: HWND, reason: &str) {
+    // Longer texts are refused (MAX_STR_BLOCKREASON is 256).
+    let t = wide(&reason.chars().take(200).collect::<String>());
+    // SAFETY: `t` ends with 0 and outlives the call.
+    if unsafe { ShutdownBlockReasonCreate(h, t.as_ptr()) } == 0 {
+        wincore::trace::line("power", &format!("a restart cannot be held back: {}", std::io::Error::last_os_error()));
+    }
+}
+
+pub fn allow_shutdown(h: HWND) {
+    // SAFETY: no pointers; without a reason it does nothing.
+    unsafe { ShutdownBlockReasonDestroy(h) };
+}
+
+/// Answer to WM_QUERYENDSESSION: 0 = not now, 1 = go on.
+pub fn may_end_session(h: HWND) -> LRESULT {
+    let mut n = 0u32;
+    // SAFETY: without a buffer only the length is asked for.
+    let blocked = unsafe { ShutdownBlockReasonQuery(h, null_mut(), &mut n) } != 0;
+    !blocked as LRESULT
 }
 
 pub fn button(parent: HWND, text: &str, id: i32) -> HWND {
@@ -461,4 +486,28 @@ pub fn busy<T: Send>(h: HWND, f: impl FnOnce() -> T + Send) -> T {
 
 pub fn null_hwnd() -> HWND {
     null_mut()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only asks this program's own hidden window; nothing is shut down.
+    #[test]
+    fn a_running_job_holds_back_a_restart_until_it_ends() {
+        let (class, none) = (wide("STATIC"), wide(""));
+        let h = unsafe { CreateWindowExW(0, class.as_ptr(), none.as_ptr(), WS_OVERLAPPED, 0, 0, 10, 10, null_mut(), null_mut(), hinstance(), null()) };
+        assert!(!h.is_null());
+        assert_eq!(may_end_session(h), 1);
+        block_shutdown(h, &format!("Backup of disk 1 {}", "ü".repeat(400)));
+        assert_eq!(may_end_session(h), 0);
+        let mut b = [0u16; 257];
+        let mut n = b.len() as u32;
+        assert!(unsafe { ShutdownBlockReasonQuery(h, b.as_mut_ptr(), &mut n) } != 0);
+        assert!(String::from_utf16_lossy(&b).starts_with("Backup of disk 1"));
+        allow_shutdown(h);
+        assert_eq!(may_end_session(h), 1);
+        allow_shutdown(h);
+        unsafe { DestroyWindow(h) };
+    }
 }

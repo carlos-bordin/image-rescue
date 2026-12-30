@@ -119,7 +119,7 @@ struct Partial {
     out: PathBuf,
 }
 
-fn partial_path(out: &Path) -> PathBuf {
+pub(crate) fn partial_path(out: &Path) -> PathBuf {
     let mut n = out.as_os_str().to_owned();
     n.push(".partial");
     PathBuf::from(n)
@@ -968,6 +968,15 @@ pub fn clone_disk(prep: &ClonePrep, snapshot: bool, zero_unallocated: bool, read
     let extents = std::mem::take(&mut sp.extents);
     let damage = damage_settings(&fresh.source, &mut sp, crate::damage::LIMIT, false);
     let mut source = CancelSource { inner: std::mem::replace(&mut sp.source, CompositeSource::empty()), cancel: ui.cancel_flag() };
+    // The layout was planned from the disk itself, where an unlocked BitLocker partition is
+    // encrypted. What is copied is decrypted, and so must its moved boot sector be.
+    let mut a = a.clone();
+    a.move_boot_sectors(fresh.source.sector_size as u64, &mut |o, l| {
+        let mut b = vec![0u8; l];
+        source.read_at(o, &mut b)?;
+        Ok(b)
+    });
+    let a = &a;
     let d: &DiskInfo = &fresh.check.disk;
     let n = d.number;
     let mut log = Log::open_file(&clone_log_path());
@@ -1425,6 +1434,17 @@ pub(crate) fn restore_into_new_vhd(prep: &RestorePrep, ui: &dyn JobUi) -> JobRes
     restore_impl(prep, true, false, true, false, ui)
 }
 
+/// Detaches and deletes the unfinished virtual disk `out`; says so when it is still there.
+fn discard_vhd(out: &Path) -> Option<String> {
+    let detached = crate::vhd::detach(out);
+    let e = std::fs::remove_file(out).err().filter(|e| e.kind() != io::ErrorKind::NotFound)?;
+    let how = match detached {
+        Err(d) if d.kind() != io::ErrorKind::NotFound => format!("detached ({d})"),
+        _ => format!("deleted ({e})"),
+    };
+    Some(format!("The unfinished virtual disk {} could not be {how}. Delete the file yourself (detach it in Disk Management first, or restart the PC).", out.display()))
+}
+
 /// Restores an image into a new dynamic VHDX (only the image's data is written to the file),
 /// the same gated path as a restore onto a test virtual disk. With `browse`, the VHDX is then
 /// re-attached read-only so the volumes can be opened in Explorer; otherwise it is left
@@ -1442,11 +1462,7 @@ pub fn export_vhdx(image: &Path, out: &Path, browse: bool, ui: &dyn JobUi) -> Jo
     drop(img);
     ui.message(&format!("creating {} ({} virtual disk, grows with the data written)", out.display(), fmt_bytes(size)));
     let disk = crate::vhd::create_and_attach(out, size, sector).map_err(|e| format!("cannot create {}: {e}", out.display()))?;
-    let cleanup = |why: String| -> String {
-        let _ = crate::vhd::detach(out);
-        let _ = std::fs::remove_file(out);
-        why
-    };
+    let cleanup = |why: String| -> String { [Some(why), discard_vhd(out)].into_iter().flatten().collect::<Vec<_>>().join("\n") };
     let prep = prepare_restore(image, disk, None, false).map_err(&cleanup)?;
     if prep.refused() {
         return Err(cleanup(format!("the new virtual disk was refused: {}", prep.check.refusals.join("; "))));
@@ -2239,6 +2255,20 @@ mod resume_tests {
 #[cfg(test)]
 mod result_tests {
     use super::*;
+
+    #[test]
+    fn an_unfinished_virtual_disk_that_stays_is_named() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let p = std::env::temp_dir().join(format!("ir-discard-{}.vhdx", std::process::id()));
+        std::fs::write(&p, b"x").unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap();
+        let t = discard_vhd(&p).unwrap();
+        assert!(t.contains(&p.display().to_string()), "{t}");
+        drop(held);
+        assert_eq!(discard_vhd(&p), None);
+        assert!(!p.exists());
+        assert_eq!(discard_vhd(&p), None, "nothing there");
+    }
 
     #[test]
     fn an_unknown_disk_of_the_destination_is_a_warning() {

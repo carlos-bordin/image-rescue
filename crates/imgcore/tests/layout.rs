@@ -1,5 +1,5 @@
 use imgcore::format::{Extent, ExtentKind};
-use imgcore::layout::{check_gpt, guid_bytes, RemapSink, SourceLayout};
+use imgcore::layout::{check_gpt, guid_bytes, LayoutPlan, RemapSink, SourceLayout};
 use imgcore::*;
 
 const MIB: u64 = 1 << 20;
@@ -452,6 +452,39 @@ fn a_moved_mbr_partition_gets_its_new_start() {
     assert_eq!(out[new + 0x1C..new + 0x20], ((new / 512) as u32).to_le_bytes());
     let len = 8 * MIB as usize;
     assert!(out[new..new + 0x1C] == disk[at..at + 0x1C] && out[new + 0x20..new + len] == disk[at + 0x20..at + len]);
+}
+
+/// BitLocker To Go looks like FAT32 on the disk: its encrypted sector must not replace the
+/// decrypted one, which is read when the copy is made.
+#[test]
+fn a_moved_bitlocker_to_go_partition_keeps_its_sector() {
+    let dir = tempfile::tempdir().unwrap();
+    let disk = mbr_disk(32 * MIB, &[(MIB, 8 * MIB, 7), (9 * MIB, 8 * MIB, 0x0C)]);
+    let mut plan = layout_of(&image_of(&disk, 512, dir.path())).unwrap().plan_with(48 * MIB, Some(1)).unwrap();
+    let new = plan.target_parts[1].1;
+    let start = (9 * MIB / 512) as u32;
+    let sector = |name: &[u8], at: usize, id: bool| {
+        let mut b = vec![0u8; 512];
+        b[at..at + name.len()].copy_from_slice(name);
+        b[0x1C..0x20].copy_from_slice(&start.to_le_bytes());
+        if id {
+            b[424..440].copy_from_slice(&[0x3B, 0xD6, 0x67, 0x49, 0x29, 0x2E, 0xD8, 0x4A, 0x83, 0x99, 0xF6, 0xA3, 0x39, 0xE3, 0xD0, 0x01]);
+        }
+        b[510..].copy_from_slice(&[0x55, 0xAA]);
+        b
+    };
+    let at_new = |p: &LayoutPlan| p.overrides.iter().filter(|o| o.0 == new).map(|o| o.1.clone()).collect::<Vec<_>>();
+    plan.move_boot_sectors(512, &mut |_, _| Ok(sector(b"FAT32   ", 82, true)));
+    assert!(at_new(&plan).is_empty(), "the encrypted sector would be written");
+    for _ in 0..2 {
+        plan.move_boot_sectors(512, &mut |_, _| Ok(sector(b"NTFS    ", 3, false)));
+        let v = at_new(&plan);
+        assert_eq!(v.len(), 1, "written once");
+        assert_eq!((&v[0][3..11], &v[0][0x1C..0x20]), (&b"NTFS    "[..], &((new / 512) as u32).to_le_bytes()[..]));
+    }
+    // Not readable now: what was known stays.
+    plan.move_boot_sectors(512, &mut |_, _| Err(Error::Invalid("x".into())));
+    assert_eq!(at_new(&plan).len(), 1);
 }
 
 /// A disk without partitions in its table: nothing may be left out without a word.

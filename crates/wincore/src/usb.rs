@@ -533,12 +533,18 @@ fn verify_file(orig: &Path, copy: &Path, done: &mut u64, total: u64, ui: &dyn Jo
 
 /// The confirmed `prep` against a fresh check of the disk (and the ISO / estimate).
 fn recheck(prep: &UsbPrep) -> Result<UsbPrep, String> {
+    check_again(prep, false)
+}
+
+/// `recheck`; `new_volumes`: the disk was just brought online, so its volumes may be new. The disk
+/// and its partitions must still be the confirmed ones.
+fn check_again(prep: &UsbPrep, new_volumes: bool) -> Result<UsbPrep, String> {
     let n = prep.check.disk.number;
     let fresh = prepare_usb(&prep.source, n, prep.data_partition, prep.allow_physical)?;
     if fresh.refused() {
         return Err(format!("disk {n} is now refused:\n{}\nNothing was written.", fresh.check.refusals.join("\n")));
     }
-    if fresh.check.disk != prep.check.disk || fresh.check.volumes != prep.check.volumes || fresh.layout != prep.layout || fresh.info != prep.info {
+    if fresh.check.disk != prep.check.disk || (!new_volumes && fresh.check.volumes != prep.check.volumes) || fresh.layout != prep.layout || fresh.info != prep.info {
         return Err(format!("disk {n} or the rescue media changed since you confirmed; nothing was written"));
     }
     Ok(fresh)
@@ -660,16 +666,20 @@ pub fn write_usb(prep: &UsbPrep, ui: &dyn JobUi) -> Result<String, String> {
         }
     }
     // Again right before writing: the build took minutes and sticks get swapped.
-    let fresh = recheck(prep)?;
+    recheck(prep)?;
     if ui.cancelled() {
         return Err(format!("cancelled; nothing was written to disk {n}"));
     }
+    // An offline stick shows its volumes only now: they are no change of the stick, but the last
+    // check must see them.
+    let notes = crate::target::bring_online(&prep.check.disk).map_err(|e| format!("{e}; nothing was written"))?;
+    for note in &notes {
+        ui.message(note);
+    }
+    let fresh = check_again(prep, !notes.is_empty())?;
 
     ui.progress(Stage::Usb, 0, info.bytes);
     ui.message(&format!("writing a new partition table to disk {n}..."));
-    for note in crate::target::clear_offline_readonly(n).map_err(|e| format!("disk {n}: {e}; nothing was written"))? {
-        ui.message(&note);
-    }
     for note in fresh.check.volumes.iter().filter_map(|v| crate::trace::keep_logs_of(v)) {
         ui.message(&note);
     }

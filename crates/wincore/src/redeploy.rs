@@ -662,7 +662,8 @@ pub fn prepare_for_hardware(prep: &HwPrep, ui: &dyn JobUi) -> Result<String, Str
         let mut sets: Vec<u32> = sets.into_iter().flatten().collect();
         sets.dedup();
         if sets.is_empty() {
-            return Err("that Windows' registry has no Select\\Current; nothing was changed".into());
+            let drivers = if fresh.drivers.is_some() { "; the drivers were added" } else { "" };
+            return Err(format!("that Windows' registry has no Select\\Current; the registry was not changed{drivers}"));
         }
         let mut lines = Vec::new();
         for cs in sets {

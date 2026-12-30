@@ -492,13 +492,25 @@ impl SourceLayout {
     }
 }
 
+/// First sector of a BitLocker To Go partition: it looks like FAT32 to old systems.
+pub fn is_to_go(boot: &[u8]) -> bool {
+    const TO_GO: [u8; 16] = [0x3B, 0xD6, 0x67, 0x49, 0x29, 0x2E, 0xD8, 0x4A, 0x83, 0x99, 0xF6, 0xA3, 0x39, 0xE3, 0xD0, 0x01];
+    boot.get(424..440) == Some(&TO_GO[..])
+}
+
 impl LayoutPlan {
     /// MBR: NTFS and FAT boot sectors hold their partition's start, which the BIOS startup code
-    /// uses. Those of moved partitions get the new one. `read` returns source-disk bytes.
+    /// uses. Those of moved partitions get the new one. `read` returns source-disk bytes, as they
+    /// are copied; called again with a better `read`, what that returns counts.
     pub fn move_boot_sectors(&mut self, sector: u64, read: &mut dyn FnMut(u64, usize) -> Result<Vec<u8>>) {
         let Some((_, moves)) = &self.mbr_moves else { return };
         for &(old, new) in moves {
             let Ok(mut b) = read(old, sector as usize) else { continue };
+            self.overrides.retain(|o| o.0 != new);
+            // Encrypted: it only looks like FAT32, and its own sector must stay as it is.
+            if is_to_go(&b) {
+                continue;
+            }
             let fs = &b[3..11] == b"NTFS    " || &b[54..57] == b"FAT" || &b[82..87] == b"FAT32";
             if fs && b[510..512] == [0x55, 0xAA] && le32(&b, 0x1C) as u64 == old / sector {
                 put32(&mut b, 0x1C, (new / sector) as u32);

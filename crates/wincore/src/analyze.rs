@@ -514,9 +514,7 @@ pub(crate) fn detect_fs(boot: &[u8]) -> &'static str {
         if &boot[3..11] == b"-FVE-FS-" {
             return "BitLocker";
         }
-        // BitLocker To Go: looks like FAT32 to old systems.
-        const TO_GO: [u8; 16] = [0x3B, 0xD6, 0x67, 0x49, 0x29, 0x2E, 0xD8, 0x4A, 0x83, 0x99, 0xF6, 0xA3, 0x39, 0xE3, 0xD0, 0x01];
-        if boot.get(424..440) == Some(&TO_GO[..]) {
+        if imgcore::layout::is_to_go(boot) {
             return "BitLocker";
         }
         if &boot[3..11] == b"EXFAT   " {

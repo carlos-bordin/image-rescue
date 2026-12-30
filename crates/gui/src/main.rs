@@ -453,6 +453,8 @@ fn start_job(kind: JobKind, what: &str, f: JobFn) {
         set_page(Page::Activity);
     }
     update_buttons();
+    // Until WM_JOB_DONE, which comes however the job ends.
+    block_shutdown(hwnd as HWND, &format!("A job is running and would be lost: {what}"));
     let what = what.to_string();
     std::thread::spawn(move || {
         unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
@@ -1590,6 +1592,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_JOB_PROGRESS | WM_JOB_MESSAGE | WM_JOB_DAMAGE | WM_JOB_DONE | WM_IMAGES => {
+            // Also while a question is open.
+            if msg == WM_JOB_DONE {
+                allow_shutdown(hwnd);
+            }
             // If the state is busy (a modal box is up), try again shortly instead of dropping it.
             let busy = APP.with(|a| a.try_borrow_mut().is_err());
             if busy {
@@ -1666,6 +1672,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // 4: going to sleep, 7 and 18: back, 10: battery or mains.
             trace::line("power", &format!("event={wp}"));
             1
+        }
+        WM_QUERYENDSESSION => {
+            let go = may_end_session(hwnd);
+            trace::line("power", &format!("Windows wants to shut down or sign out, held_back={}", 1 - go));
+            go
         }
         WM_ENDSESSION => {
             if wp != 0 {

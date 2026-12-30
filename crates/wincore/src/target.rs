@@ -5,6 +5,7 @@
 //! -> only then release the volume locks (else a volume could remount on the stale layout).
 
 use crate::disk::{disk_path, query_disk, query_handle, DiskInfo, Style};
+use crate::drive_layout::DriveLayout;
 use crate::handle::*;
 use crate::volume::{all_volumes, has_no_disk, volume_extents, volumes_on_disks};
 use imgcore::SectorDevice;
@@ -423,25 +424,17 @@ impl DiskTarget {
         ioctl(h, IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut [])?;
 
         // Read back the usable range CREATE_DISK chose, then set our entries.
-        let mut cur = vec![0u8; 64 * 1024];
-        ioctl(h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut cur)?;
-        let cur_li = unsafe { &*(cur.as_ptr() as *const DRIVE_LAYOUT_INFORMATION_EX) };
-        let gpt = unsafe { cur_li.Anonymous.Gpt };
+        let cur = DriveLayout::read(h, 64 * 1024)?;
+        let gpt = unsafe { cur.head().Anonymous.Gpt };
         let usable_end = gpt.StartingUsableOffset as u64 + gpt.UsableLength as u64;
         for (off, len, _, _) in parts {
             if *off < gpt.StartingUsableOffset as u64 || off + len > usable_end {
                 return Err(io_err(format!("partition {off}+{len} is outside the usable area")));
             }
         }
-        let hdr = std::mem::offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry);
-        let esz = std::mem::size_of::<PARTITION_INFORMATION_EX>();
-        let mut buf = vec![0u8; hdr + esz * parts.len().max(1)];
-        let li = unsafe { &mut *(buf.as_mut_ptr() as *mut DRIVE_LAYOUT_INFORMATION_EX) };
-        li.PartitionStyle = PARTITION_STYLE_GPT as u32;
-        li.PartitionCount = parts.len() as u32;
-        li.Anonymous.Gpt = gpt;
-        for (i, (off, len, ty, name)) in parts.iter().enumerate() {
-            let e = unsafe { &mut *(buf.as_mut_ptr().add(hdr + i * esz) as *mut PARTITION_INFORMATION_EX) };
+        let mut new = DriveLayout::new(PARTITION_STYLE_GPT, parts.len());
+        new.head_mut().Anonymous.Gpt = gpt;
+        for (i, (e, (off, len, ty, name))) in new.entries_mut().iter_mut().zip(parts).enumerate() {
             e.PartitionStyle = PARTITION_STYLE_GPT;
             e.StartingOffset = *off as i64;
             e.PartitionLength = *len as i64;
@@ -456,7 +449,7 @@ impl DiskTarget {
             e.Anonymous.Gpt = g;
         }
         let h = self.h()?;
-        ioctl(h, IOCTL_DISK_SET_DRIVE_LAYOUT_EX, &buf, &mut []).map_err(|e| io_err(format!("writing the partition table failed: {e}")))?;
+        new.write(h).map_err(|e| io_err(format!("writing the partition table failed: {e}")))?;
         // Only now: earlier, the old volumes would come online unlocked.
         for note in self.make_online_writable()? {
             crate::trace::line("target", &note);
@@ -522,9 +515,7 @@ impl DiskTarget {
         }
         let h = self.h()?;
         let signature = new_guid().data1 | 1;
-        let mut cur = vec![0u8; 64 * 1024];
-        let is_mbr = ioctl(h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut cur).is_ok()
-            && unsafe { (*(cur.as_ptr() as *const DRIVE_LAYOUT_INFORMATION_EX)).PartitionStyle } == PARTITION_STYLE_MBR as u32;
+        let is_mbr = DriveLayout::read(h, 64 * 1024).is_ok_and(|l| l.style() == PARTITION_STYLE_MBR);
         if !is_mbr {
             let mut create: CREATE_DISK = unsafe { std::mem::zeroed() };
             create.PartitionStyle = PARTITION_STYLE_MBR;
@@ -533,15 +524,9 @@ impl DiskTarget {
             ioctl(h, IOCTL_DISK_CREATE_DISK, cb, &mut []).map_err(|e| io_err(format!("creating the MBR failed: {e}")))?;
         }
         // MBR layouts are passed in groups of 4 entries; all 4 rewritten (old ones cleared).
-        let hdr = std::mem::offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry);
-        let esz = std::mem::size_of::<PARTITION_INFORMATION_EX>();
-        let mut buf = vec![0u8; hdr + esz * 4];
-        let li = unsafe { &mut *(buf.as_mut_ptr() as *mut DRIVE_LAYOUT_INFORMATION_EX) };
-        li.PartitionStyle = PARTITION_STYLE_MBR as u32;
-        li.PartitionCount = 4;
-        li.Anonymous.Mbr = DRIVE_LAYOUT_INFORMATION_MBR { Signature: signature, CheckSum: 0 };
-        for i in 0..4 {
-            let e = unsafe { &mut *(buf.as_mut_ptr().add(hdr + i * esz) as *mut PARTITION_INFORMATION_EX) };
+        let mut new = DriveLayout::new(PARTITION_STYLE_MBR, 4);
+        new.head_mut().Anonymous.Mbr = DRIVE_LAYOUT_INFORMATION_MBR { Signature: signature, CheckSum: 0 };
+        for (i, e) in new.entries_mut().iter_mut().enumerate() {
             e.PartitionStyle = PARTITION_STYLE_MBR;
             e.RewritePartition = 1;
             if let Some((off, len, ty, active)) = parts.get(i) {
@@ -556,7 +541,7 @@ impl DiskTarget {
                 e.Anonymous.Mbr = m;
             }
         }
-        ioctl(h, IOCTL_DISK_SET_DRIVE_LAYOUT_EX, &buf, &mut []).map_err(|e| io_err(format!("writing the partition table failed: {e}")))?;
+        new.write(h).map_err(|e| io_err(format!("writing the partition table failed: {e}")))?;
         self.flush()?;
         notes.extend(self.io_note());
         Ok(notes)
@@ -637,8 +622,6 @@ impl SectorDevice for DiskTarget {
     }
 }
 
-const IOCTL_DISK_GET_DRIVE_LAYOUT_EX: u32 = 0x0007_0050;
-
 /// Opens the disk of `expected` for writing; the identity is checked on that same handle.
 fn open_same(expected: &DiskInfo) -> Result<(Handle, DiskInfo), String> {
     let n = expected.number;
@@ -657,21 +640,12 @@ pub fn set_gpt_type(expected: &DiskInfo, offset: u64, ty: GUID) -> Result<(), St
     use windows_sys::Win32::System::Ioctl::*;
     let n = expected.number;
     let (h, _) = open_same(expected)?;
-    let mut cur = vec![0u8; 64 * 1024];
-    ioctl(&h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut cur).map_err(|e| e.to_string())?;
-    let li = unsafe { &*(cur.as_ptr() as *const DRIVE_LAYOUT_INFORMATION_EX) };
-    if li.PartitionStyle as i32 != PARTITION_STYLE_GPT {
+    let mut l = DriveLayout::read(&h, 64 * 1024).map_err(|e| e.to_string())?;
+    if l.style() != PARTITION_STYLE_GPT {
         return Err(format!("disk {n} is not GPT"));
     }
-    let hdr = std::mem::offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry);
-    let esz = std::mem::size_of::<PARTITION_INFORMATION_EX>();
-    let count = li.PartitionCount as usize;
-    let mut buf = cur[..hdr + esz * count].to_vec();
-    let li2 = unsafe { &mut *(buf.as_mut_ptr() as *mut DRIVE_LAYOUT_INFORMATION_EX) };
-    let first = li2.PartitionEntry.as_mut_ptr();
     let mut found = false;
-    for i in 0..count {
-        let p = unsafe { &mut *first.add(i) };
+    for p in l.entries_mut() {
         if p.StartingOffset as u64 == offset {
             p.Anonymous.Gpt.PartitionType = ty;
             found = true;
@@ -681,7 +655,7 @@ pub fn set_gpt_type(expected: &DiskInfo, offset: u64, ty: GUID) -> Result<(), St
     if !found {
         return Err(format!("no partition at offset {offset} on disk {n}"));
     }
-    ioctl(&h, IOCTL_DISK_SET_DRIVE_LAYOUT_EX, &buf, &mut []).map_err(|e| format!("changing the partition type failed: {e}"))?;
+    l.write(&h).map_err(|e| format!("changing the partition type failed: {e}"))?;
     let _ = ioctl(&h, IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut []);
     Ok(())
 }
@@ -706,14 +680,12 @@ const MIB: u64 = 1 << 20;
 
 /// End of the GPT usable area (`StartingUsableOffset + UsableLength`), or None if not GPT.
 fn gpt_usable_end(h: &Handle) -> Option<u64> {
-    use windows_sys::Win32::System::Ioctl::{DRIVE_LAYOUT_INFORMATION_EX, PARTITION_STYLE_GPT};
-    let mut buf = vec![0u8; 64 * 1024];
-    ioctl(h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut buf).ok()?;
-    let li = unsafe { &*(buf.as_ptr() as *const DRIVE_LAYOUT_INFORMATION_EX) };
-    if li.PartitionStyle as i32 != PARTITION_STYLE_GPT {
+    use windows_sys::Win32::System::Ioctl::{PARTITION_STYLE_GPT};
+    let l = DriveLayout::read(h, 64 * 1024).ok()?;
+    if l.style() != PARTITION_STYLE_GPT {
         return None;
     }
-    let g = unsafe { &li.Anonymous.Gpt };
+    let g = unsafe { &l.head().Anonymous.Gpt };
     Some(g.StartingUsableOffset as u64 + g.UsableLength as u64)
 }
 
@@ -835,6 +807,28 @@ pub(crate) fn clear_disk_marks(h: &Handle) -> io::Result<Vec<String>> {
     Ok(v)
 }
 
+/// Before the last check of a disk that is to be erased: brings it online when Windows holds it
+/// offline (its identity is checked on the same handle) and waits for its volumes, which show up
+/// only then. Returns notes; empty = it was online.
+pub(crate) fn bring_online(expected: &DiskInfo) -> Result<Vec<String>, String> {
+    let (h, _) = open_same(expected)?;
+    let notes = clear_disk_marks(&h).map_err(|e| format!("disk {}: {e}", expected.number))?;
+    drop(h);
+    if !notes.is_empty() {
+        // Settled: the same volumes twice in a row (none at all: a few seconds longer).
+        let mut before = None;
+        for i in 0..10 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let now = volumes_on_disk(expected.number).ok();
+            if now.is_some() && now == before && (i > 4 || now.as_ref().is_some_and(|v| !v.is_empty())) {
+                break;
+            }
+            before = now;
+        }
+    }
+    Ok(notes)
+}
+
 /// Clears Windows' offline / read-only marks of disk `n` (to be erased) before its volumes
 /// are locked: a read-only disk's volumes cannot be locked for writing.
 pub fn clear_offline_readonly(n: u32) -> io::Result<Vec<String>> {
@@ -877,16 +871,12 @@ pub fn reset_partition_attributes(n: u32, count: usize) -> Vec<String> {
 pub fn mbr_active(n: u32) -> io::Result<Option<u64>> {
     use windows_sys::Win32::System::Ioctl::*;
     let h = open(&disk_path(n), GENERIC_READ, 0)?;
-    let mut cur = vec![0u8; 64 * 1024];
-    ioctl(&h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut cur)?;
-    let li = unsafe { &*(cur.as_ptr() as *const DRIVE_LAYOUT_INFORMATION_EX) };
-    if li.PartitionStyle as i32 != PARTITION_STYLE_MBR {
+    let l = DriveLayout::read(&h, 64 * 1024)?;
+    if l.style() != PARTITION_STYLE_MBR {
         return Ok(None);
     }
-    let first = li.PartitionEntry.as_ptr();
-    for i in 0..li.PartitionCount as usize {
-        let p = unsafe { &*first.add(i) };
-        if unsafe { p.Anonymous.Mbr.PartitionType } != 0 && unsafe { p.Anonymous.Mbr.BootIndicator } as u8 != 0 {
+    for p in l.entries() {
+        if unsafe { p.Anonymous.Mbr.PartitionType } != 0 && unsafe { p.Anonymous.Mbr.BootIndicator } != 0 {
             return Ok(Some(p.StartingOffset as u64));
         }
     }
@@ -899,21 +889,12 @@ pub fn set_mbr_active(expected: &DiskInfo, offset: u64) -> Result<(), String> {
     use windows_sys::Win32::System::Ioctl::*;
     let n = expected.number;
     let (h, _) = open_same(expected)?;
-    let mut cur = vec![0u8; 64 * 1024];
-    ioctl(&h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut cur).map_err(|e| e.to_string())?;
-    let li = unsafe { &*(cur.as_ptr() as *const DRIVE_LAYOUT_INFORMATION_EX) };
-    if li.PartitionStyle as i32 != PARTITION_STYLE_MBR {
+    let mut l = DriveLayout::read(&h, 64 * 1024).map_err(|e| e.to_string())?;
+    if l.style() != PARTITION_STYLE_MBR {
         return Err(format!("disk {n} is not MBR"));
     }
-    let hdr = std::mem::offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry);
-    let esz = std::mem::size_of::<PARTITION_INFORMATION_EX>();
-    let count = li.PartitionCount as usize;
-    let mut buf = cur[..hdr + esz * count].to_vec();
-    let li2 = unsafe { &mut *(buf.as_mut_ptr() as *mut DRIVE_LAYOUT_INFORMATION_EX) };
-    let first = li2.PartitionEntry.as_mut_ptr();
     let mut found = false;
-    for i in 0..count {
-        let p = unsafe { &mut *first.add(i) };
+    for p in l.entries_mut() {
         if unsafe { p.Anonymous.Mbr.PartitionType } == 0 {
             continue;
         }
@@ -925,7 +906,7 @@ pub fn set_mbr_active(expected: &DiskInfo, offset: u64) -> Result<(), String> {
     if !found {
         return Err(format!("no partition at offset {offset} on disk {n}"));
     }
-    ioctl(&h, IOCTL_DISK_SET_DRIVE_LAYOUT_EX, &buf, &mut []).map_err(|e| format!("marking the partition active failed: {e}"))?;
+    l.write(&h).map_err(|e| format!("marking the partition active failed: {e}"))?;
     let _ = ioctl(&h, IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut []);
     Ok(())
 }

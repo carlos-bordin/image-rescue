@@ -1,5 +1,6 @@
 //! Physical disks: enumeration, partition layout, raw block access.
 
+use crate::drive_layout::DriveLayout;
 use crate::handle::*;
 use imgcore::BlockSource;
 use std::io;
@@ -153,18 +154,14 @@ pub fn query_handle(h: &Handle, n: u32) -> io::Result<DiskInfo> {
     let mut table_error = None;
     let mut cap = 16 * 1024;
     loop {
-        let mut buf = vec![0u8; cap];
-        match ioctl(h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut buf) {
-            Ok(_) => {
-                let li = unsafe { &*(buf.as_ptr() as *const DRIVE_LAYOUT_INFORMATION_EX) };
-                style = match li.PartitionStyle as i32 {
+        match DriveLayout::read(h, cap) {
+            Ok(l) => {
+                style = match l.style() {
                     x if x == PARTITION_STYLE_MBR => Style::Mbr,
                     x if x == PARTITION_STYLE_GPT => Style::Gpt,
                     _ => Style::Raw,
                 };
-                let first = li.PartitionEntry.as_ptr();
-                for i in 0..li.PartitionCount as usize {
-                    let p = unsafe { &*first.add(i) };
+                for p in l.entries() {
                     let (type_guid, mbr_type, name) = unsafe {
                         if style == Style::Gpt {
                             let g = &p.Anonymous.Gpt;
@@ -237,15 +234,12 @@ pub(crate) fn guid_text(b: &[u8; 16]) -> String {
 /// logical partitions (their chain of tables is not known) or no table at all.
 fn known_mbr(d: &DiskInfo) -> Option<Vec<u8>> {
     let h = open(&disk_path(d.number), GENERIC_READ, 0).ok()?;
-    let mut buf = vec![0u8; 64 * 1024];
-    ioctl(&h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut buf).ok()?;
-    let li = unsafe { &*(buf.as_ptr() as *const DRIVE_LAYOUT_INFORMATION_EX) };
-    if li.PartitionStyle as i32 != PARTITION_STYLE_MBR {
+    let l = DriveLayout::read(&h, 64 * 1024).ok()?;
+    if l.style() != PARTITION_STYLE_MBR {
         return None;
     }
     let mut v = Vec::new();
-    for i in 0..li.PartitionCount as usize {
-        let p = unsafe { &*li.PartitionEntry.as_ptr().add(i) };
+    for (i, p) in l.entries().iter().enumerate() {
         let m = unsafe { &p.Anonymous.Mbr };
         if p.PartitionLength == 0 {
             continue;
@@ -257,7 +251,7 @@ fn known_mbr(d: &DiskInfo) -> Option<Vec<u8>> {
         let s = d.sector_size as u64;
         v.push((i, m.BootIndicator != 0, m.PartitionType, u32::try_from(p.StartingOffset as u64 / s).ok()?, u32::try_from(p.PartitionLength as u64 / s).ok()?));
     }
-    let signature = unsafe { li.Anonymous.Mbr.Signature };
+    let signature = unsafe { l.head().Anonymous.Mbr.Signature };
     (!v.is_empty()).then(|| imgcore::spare::mbr_sector(d.sector_size as u64, signature, &v))
 }
 

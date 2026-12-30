@@ -580,6 +580,17 @@ pub fn build_media(opts: &RescueOptions, total: u64, ui: &dyn JobUi) -> Result<B
     }
 }
 
+/// Lets `write` make the file under another name and gives it the name `out` only then: an older
+/// file of that name survives when it fails (drive full).
+fn replace_when_done(out: &Path, write: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+    let tmp = crate::jobs::partial_path(out);
+    let _ = std::fs::remove_file(&tmp);
+    write(&tmp).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
+    std::fs::rename(&tmp, out).map_err(|e| format!("cannot replace {}: {e}. The new file is complete: {}", out.display(), tmp.display()))
+}
+
 /// Builds the rescue ISO. Needs administrator rights (DISM).
 pub fn build_iso(opts: &RescueOptions, ui: &dyn JobUi) -> Result<RescueReport, String> {
     let t0 = Instant::now();
@@ -597,9 +608,6 @@ pub fn build_iso(opts: &RescueOptions, ui: &dyn JobUi) -> Result<RescueReport, S
     if let Some(dir) = opts.out.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
-    if opts.out.exists() {
-        std::fs::remove_file(&opts.out).map_err(|e| format!("cannot replace {}: {e}", opts.out.display()))?;
-    }
     let efisys = if opts.bootex { "efisys_EX.bin" } else { "efisys.bin" };
     let bootdata = format!(
         "-bootdata:2#p0,e,b{}#pEF,e,b{}",
@@ -607,9 +615,8 @@ pub fn build_iso(opts: &RescueOptions, ui: &dyn JobUi) -> Result<RescueReport, S
         bins.join(efisys).display()
     );
     let media_s = media.to_string_lossy().to_string();
-    let out_s = opts.out.to_string_lossy().to_string();
-    run(&adk.oscdimg.join("oscdimg.exe"), &[&bootdata, "-u1", "-udfver102", &media_s, &out_s]).inspect_err(|_| {
-        let _ = std::fs::remove_file(&opts.out);
+    replace_when_done(&opts.out, |tmp| {
+        run(&adk.oscdimg.join("oscdimg.exe"), &[&bootdata, "-u1", "-udfver102", &media_s, &tmp.to_string_lossy()]).map(|_| ())
     })?;
     let iso_bytes = std::fs::metadata(&opts.out).map(|m| m.len()).unwrap_or(0);
     ui.progress(Stage::Rescue, total, total);
@@ -633,6 +640,22 @@ mod tests {
         assert!(w.len() == 1 && w[0].contains("net (b.inf)"), "{v:?}");
         let v = super::add_drivers(Path::new("all"), &names, &dirs, &|_| Ok(()), &|| false);
         assert!(v.len() == 1 && super::warnings(&v).count() == 0, "{v:?}");
+    }
+
+    #[test]
+    fn the_old_iso_stays_when_the_new_one_fails() {
+        let dir = std::env::temp_dir().join(format!("ir-iso-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("rescue.iso");
+        std::fs::write(&out, b"old").unwrap();
+        let half = |tmp: &Path| std::fs::write(tmp, b"ne").map_err(|e| e.to_string());
+        let full = |tmp: &Path| half(tmp).and(Err("the drive is full".to_string()));
+        assert_eq!(super::replace_when_done(&out, full), Err("the drive is full".into()));
+        assert_eq!(std::fs::read(&out).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing half-written stays");
+        super::replace_when_done(&out, half).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"ne");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A second program does not delete the media the first one is still building.

@@ -100,15 +100,14 @@ impl UsbPrep {
             ),
         }];
         v.push(format!(
-            "Target: disk {} - {} {} [{}], serial '{}', {}, currently {:?} with {} partitions",
+            "Target: disk {} - {} {} [{}], serial '{}', {}, currently {}",
             d.number,
             d.vendor,
             d.model,
             d.bus_name(),
             d.serial,
             fmt_bytes(d.size),
-            d.style,
-            d.partitions.len()
+            d.contents()
         ));
         v.extend(self.current.iter().cloned());
         if !self.layout.is_empty() {

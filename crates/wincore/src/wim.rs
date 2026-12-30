@@ -161,7 +161,7 @@ impl ApplyPrep {
                 d.bus_name(),
                 fmt_bytes(d.size),
                 d.sector_size,
-                if d.partitions.is_empty() { "empty".to_string() } else { format!("{} partitions", d.partitions.len()) }
+                d.contents()
             ),
             format!(
                 "Image: {} (index {}), {} of files, from {}",

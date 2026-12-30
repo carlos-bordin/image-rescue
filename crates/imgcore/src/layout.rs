@@ -31,6 +31,9 @@ pub struct SourceLayout {
     pub sector: u64,
     pub disk_size: u64,
     pub parts: Vec<Part>,
+    /// MBR: end of the last area that an entry of type 0 names outside every partition (0 = none).
+    /// Linux live sticks have one: it holds their files.
+    untyped_end: u64,
     mbr: Vec<u8>,
     /// GPT: primary header sector and entry array (whole sectors).
     gpt_header: Vec<u8>,
@@ -140,6 +143,7 @@ impl SourceLayout {
                 sector,
                 disk_size,
                 parts: Vec::new(),
+                untyped_end: 0,
                 mbr,
                 gpt_header: Vec::new(),
                 gpt_entries: Vec::new(),
@@ -147,22 +151,29 @@ impl SourceLayout {
         }
         let has_ee = (0..4).any(|i| mbr[446 + 16 * i + 4] == 0xEE);
         if !has_ee {
-            let mut parts = Vec::new();
+            let mut parts: Vec<Part> = Vec::new();
+            let mut untyped = Vec::new();
             for i in 0..4 {
                 let e = &mbr[446 + 16 * i..446 + 16 * (i + 1)];
                 let (ty, start, count) = (e[4], le32(e, 8) as u64, le32(e, 12) as u64);
-                if ty == 0 || count == 0 {
+                if count == 0 {
+                    continue;
+                }
+                if ty == 0 {
+                    untyped.push((start * sector, ((start + count) * sector).min(disk_size)));
                     continue;
                 }
                 let mut t = [0u8; 16];
                 t[0] = ty;
                 parts.push(Part { number: i as u32 + 1, offset: start * sector, len: count * sector, type_raw: t });
             }
+            untyped.retain(|&(a, b)| a < b && !parts.iter().any(|p| p.offset <= a && b <= p.offset + p.len));
             return Ok(SourceLayout {
                 scheme: Scheme::Mbr,
                 sector,
                 disk_size,
                 parts,
+                untyped_end: untyped.iter().map(|u| u.1).max().unwrap_or(0),
                 mbr,
                 gpt_header: Vec::new(),
                 gpt_entries: Vec::new(),
@@ -211,11 +222,11 @@ impl SourceLayout {
                 type_raw: e[0..16].try_into().unwrap(),
             });
         }
-        Ok(SourceLayout { scheme: Scheme::Gpt, sector, disk_size, parts, mbr, gpt_header: h, gpt_entries: entries })
+        Ok(SourceLayout { scheme: Scheme::Gpt, sector, disk_size, parts, untyped_end: 0, mbr, gpt_header: h, gpt_entries: entries })
     }
 
     fn parts_end(&self) -> u64 {
-        self.parts.iter().map(|p| p.offset + p.len).max().unwrap_or(0)
+        self.parts.iter().map(|p| p.offset + p.len).max().unwrap_or(0).max(self.untyped_end)
     }
 
     /// Refuses partitions that end after the disk: how much must be kept is then not known.
@@ -228,6 +239,9 @@ impl SourceLayout {
 
     /// Refuses partitions that overlap `gp`: what lies after `gp` moves, what lies before it stays.
     fn check_apart(&self, gp: &Part) -> Result<()> {
+        if self.untyped_end > 0 {
+            return Err(bad("the partition table has an entry without a type: its partitions cannot be moved or resized"));
+        }
         let end = gp.offset + gp.len;
         match self.parts.iter().any(|p| p.number != gp.number && p.offset < end && p.offset + p.len > gp.offset) {
             true => Err(bad("partitions overlap")),

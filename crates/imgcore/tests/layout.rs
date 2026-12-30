@@ -567,3 +567,17 @@ fn changed_tables_never_give_a_plan_outside_the_disk() {
     }
     assert!(planned > 1000, "only {planned} plans: the test reaches too little");
 }
+
+/// Linux live sticks: the files lie in an area whose entry has no type, a small EFI partition inside.
+#[test]
+fn an_area_without_a_type_is_kept_on_another_size() {
+    let d = mbr_disk(16 * MIB, &[(0, 12 * MIB, 0), (2 * MIB, MIB, 0xEF)]);
+    let l = parse(&d).unwrap();
+    let kept = |target| l.plan(target).map(|p| p.regions.iter().map(|r| r.len).sum::<u64>());
+    assert_eq!(kept(32 * MIB).unwrap(), 12 * MIB);
+    assert!(kept(8 * MIB).is_err());
+    assert!(l.plan_with(32 * MIB, Some(2)).is_err() && l.shrink_room(14 * MIB, 2).is_err());
+    // Left over inside a partition: it changes nothing.
+    let d = mbr_disk(16 * MIB, &[(MIB, 8 * MIB, 7), (2 * MIB, MIB, 0)]);
+    assert!(parse(&d).unwrap().plan_with(32 * MIB, Some(1)).is_ok());
+}

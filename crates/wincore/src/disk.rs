@@ -36,12 +36,23 @@ pub struct DiskInfo {
     pub bus_type: u32,
     pub removable: bool,
     pub partitions: Vec<Partition>,
+    /// Why Windows could not list the partitions: `partitions` is then empty, the disk perhaps not.
+    pub table_error: Option<String>,
 }
 
 impl DiskInfo {
     /// The same drive, whatever its partitions are now.
     pub(crate) fn same_device(&self, o: &DiskInfo) -> bool {
         self.size == o.size && self.sector_size == o.sector_size && self.bus_type == o.bus_type && self.model == o.model && self.serial == o.serial
+    }
+
+    /// What the disk holds, for a confirmation: "Gpt with 4 partitions".
+    pub fn contents(&self) -> String {
+        match (&self.table_error, self.partitions.len()) {
+            (Some(e), _) => format!("NOT KNOWN: its partitions cannot be read ({e}), it may hold data"),
+            (None, 0) => "empty (no partitions)".into(),
+            (None, n) => format!("{:?} with {n} partitions", self.style),
+        }
     }
 
     pub fn bus_name(&self) -> &'static str {
@@ -105,6 +116,7 @@ pub fn query_source(n: u32) -> io::Result<DiskInfo> {
         if r.read_at(0, &mut vec![0u8; s]).is_err_and(|e| imgcore::is_bad_sector(&e)) {
             if let Some(found) = imgcore::spare::gpt_parts(s as u64, d.size, &mut |o, b| r.read_at(o, b)) {
                 d.style = Style::Gpt;
+                d.table_error = None;
                 d.partitions = found.into_iter().map(|(number, offset, len, ty, name)| Partition { number, offset, len, type_guid: guid_text(&ty), mbr_type: 0, name }).collect();
             }
         }
@@ -138,6 +150,7 @@ pub fn query_handle(h: &Handle, n: u32) -> io::Result<DiskInfo> {
     // Partition layout (grow the buffer until it fits).
     let mut style = Style::Raw;
     let mut partitions = Vec::new();
+    let mut table_error = None;
     let mut cap = 16 * 1024;
     loop {
         let mut buf = vec![0u8; cap];
@@ -169,8 +182,9 @@ pub fn query_handle(h: &Handle, n: u32) -> io::Result<DiskInfo> {
                     if p.PartitionLength == 0 || (style == Style::Mbr && mbr_type == 0) {
                         continue;
                     }
-                    // MBR extended containers (0x05, 0x0F) hold logical partitions; not data themselves.
-                    if style == Style::Mbr && (mbr_type == 0x05 || mbr_type == 0x0F || mbr_type == 0x85) {
+                    // MBR extended containers hold logical partitions; not data themselves. Windows does
+                    // not look into one of type 0x85 (Linux): that stays one partition.
+                    if style == Style::Mbr && matches!(mbr_type, 0x05 | 0x0F) {
                         continue;
                     }
                     partitions.push(Partition {
@@ -190,7 +204,11 @@ pub fn query_handle(h: &Handle, n: u32) -> io::Result<DiskInfo> {
                     return Err(e);
                 }
             }
-            Err(_) => break, // unpartitioned / raw disk
+            // A disk without a table is no error: its style is RAW.
+            Err(e) => {
+                table_error = Some(e.to_string());
+                break;
+            }
         }
     }
     partitions.sort_by_key(|p| p.offset);
@@ -205,6 +223,7 @@ pub fn query_handle(h: &Handle, n: u32) -> io::Result<DiskInfo> {
         bus_type: bus,
         removable,
         partitions,
+        table_error,
     })
 }
 
@@ -228,11 +247,11 @@ fn known_mbr(d: &DiskInfo) -> Option<Vec<u8>> {
     for i in 0..li.PartitionCount as usize {
         let p = unsafe { &*li.PartitionEntry.as_ptr().add(i) };
         let m = unsafe { &p.Anonymous.Mbr };
-        if m.PartitionType == 0 || p.PartitionLength == 0 {
+        if p.PartitionLength == 0 {
             continue;
         }
-        // At sector 0: a stick without partitions, whose file system starts right there.
-        if i > 3 || p.StartingOffset == 0 || matches!(m.PartitionType, 0x05 | 0x0F | 0x85) {
+        // An area without a type (Linux live sticks) is not in our list of partitions. At sector 0: a stick without partitions, whose file system starts right there.
+        if i > 3 || p.StartingOffset == 0 || matches!(m.PartitionType, 0 | 0x05 | 0x0F | 0x85) {
             return None;
         }
         let s = d.sector_size as u64;
@@ -476,6 +495,7 @@ mod twin_tests {
             bus_type: 7,
             removable: false,
             partitions: Vec::new(),
+            table_error: None,
         };
         assert!(!has_twin(&d(1, ""), &[d(1, "")]));
         assert!(has_twin(&d(1, ""), &[d(1, ""), d(2, "")]));

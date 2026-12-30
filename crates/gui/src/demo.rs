@@ -19,7 +19,7 @@ fn disk(number: u32, size: u64, model: &str, serial: &str, bus: u32, parts: &[(u
         partitions.push(Partition { number: i as u32 + 1, offset: at, len: p.0, type_guid: String::new(), mbr_type: 7, name: String::new() });
         at += p.0;
     }
-    let info = DiskInfo { number, size, sector_size: 512, style: Style::Gpt, vendor: String::new(), model: model.into(), serial: serial.into(), bus_type: bus, removable: false, partitions };
+    let info = DiskInfo { number, size, sector_size: 512, style: Style::Gpt, vendor: String::new(), model: model.into(), serial: serial.into(), bus_type: bus, removable: false, partitions, table_error: None };
     let mut views = describe(&info, &[]);
     for (v, p) in views.iter_mut().zip(parts) {
         v.kind = p.1;

@@ -50,6 +50,11 @@ pub fn refusals(info: &DiskInfo) -> Vec<String> {
             imgcore::mrimg_write::MAX_PARTITION >> 40
         ));
     }
+    match crate::analyze::table_doubt(info) {
+        Ok(None) => {}
+        Ok(Some(why)) => v.push(format!("disk {}: {why}. A Macrium image holds only the partitions Windows shows: save it as .cimg", info.number)),
+        Err(e) => v.push(format!("cannot read the partition table of disk {}: {e}", info.number)),
+    }
     // Logical partitions (inside an MBR extended partition) are not written: every partition
     // must be one of the four primary entries in sector 0.
     if info.style == Style::Mbr {

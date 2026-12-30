@@ -730,6 +730,9 @@ fn card_note(r: &DiskRow, rows: &[DiskRow], page: Page) -> String {
     } else {
         win.join("; ")
     };
+    if r.info.table_error.is_some() {
+        s = "Its partitions cannot be read, it may hold data".into();
+    }
     let serial = r.info.serial.trim().trim_end_matches('.');
     let twin = rows.iter().any(|o| o.info.number != r.info.number && o.info.size == r.info.size && disk_name(&o.info) == disk_name(&r.info));
     if twin && !serial.is_empty() {

@@ -26,7 +26,7 @@ impl Default for PlanOptions {
     fn default() -> Self {
         PlanOptions {
             snapshot: true,
-            gap_data_max: 16 << 20,
+            gap_data_max: GAP_DATA_MAX,
             hiber_zero_bytes: 64 << 10,
             fat_used: true,
         }
@@ -380,29 +380,100 @@ fn paint_all(v: &mut Vec<Extent>, mut paints: Vec<Extent>) {
 
 // ---------------------------------------------------------------- planning
 
-/// Where the tables of an MBR disk's logical partitions are: a chain of single sectors.
-fn logical_tables(size: u64, sector: u64, read: &mut dyn FnMut(u64, &mut [u8]) -> io::Result<()>) -> io::Result<Vec<u64>> {
+/// Bigger gaps than this between partitions are not stored whole.
+const GAP_DATA_MAX: u64 = 16 << 20;
+
+/// What the partition tables on an MBR disk itself say.
+#[derive(Default)]
+struct MbrTables {
+    /// Where the tables of the logical partitions are: a chain of single sectors.
+    chain: Vec<u64>,
+    /// Start and end of every area with an entry, also those without a type.
+    areas: Vec<(u64, u64)>,
+    /// The chain leads out of the disk, in a circle or to a sector that is no table.
+    broken: bool,
+}
+
+fn mbr_tables(size: u64, sector: u64, read: &mut dyn FnMut(u64, &mut [u8]) -> io::Result<()>) -> io::Result<MbrTables> {
+    let mut t = MbrTables::default();
     let mut b = vec![0u8; sector as usize];
-    let mut link = |at: u64| -> io::Result<Option<u64>> {
+    // The entries in use of the table at `at`: type, first sector, sectors.
+    let mut entries = |at: u64| -> io::Result<Option<Vec<(u8, u64, u64)>>> {
         read(at, &mut b)?;
-        if b[510..512] != [0x55, 0xAA] {
-            return Ok(None);
-        }
-        let e = b[446..510].as_chunks::<16>().0.iter().find(|e| matches!(e[4], 0x05 | 0x0F | 0x85));
-        Ok(e.map(|e| u32::from_le_bytes(e[8..12].try_into().unwrap()) as u64 * sector))
+        let le = |e: &[u8]| u32::from_le_bytes([e[0], e[1], e[2], e[3]]) as u64;
+        let used = b[446..510].as_chunks::<16>().0.iter().map(|e| (e[4], le(&e[8..12]), le(&e[12..16]))).filter(|e| e.2 > 0);
+        Ok((b[510..512] == [0x55, 0xAA]).then(|| used.collect()))
     };
-    let mut out: Vec<u64> = Vec::new();
-    let Some(start) = link(0)?.filter(|&s| s > 0) else { return Ok(out) };
-    let mut at = start;
-    // Later links count from the start of the extended partition.
-    while at + sector <= size && !out.contains(&at) && out.len() < 256 {
-        out.push(at);
-        match link(at)? {
-            Some(next) => at = start + next,
-            None => break,
+    let mut starts = Vec::new();
+    for (kind, first, n) in entries(0)?.unwrap_or_default() {
+        match kind {
+            // The entry that protects a GPT.
+            0xEE => {}
+            // Windows does not look into 0x85: it is an area like any other.
+            0x05 | 0x0F => starts.push(first * sector),
+            _ => t.areas.push((first * sector, (first + n) * sector)),
         }
     }
-    Ok(out)
+    for start in starts {
+        let mut at = start;
+        loop {
+            if at == 0 || at + sector > size || t.chain.contains(&at) || t.chain.len() >= 256 {
+                t.broken = true;
+                break;
+            }
+            let Some(found) = entries(at)? else {
+                t.broken = true;
+                break;
+            };
+            t.chain.push(at);
+            let mut next = None;
+            for (kind, first, n) in found {
+                if matches!(kind, 0x05 | 0x0F | 0x85) {
+                    // Later links count from the start of the extended partition.
+                    next = next.or(Some(start + first * sector));
+                } else {
+                    t.areas.push((at + first * sector, at + (first + n) * sector));
+                }
+            }
+            match next {
+                Some(n) => at = n,
+                None => break,
+            }
+        }
+    }
+    Ok(t)
+}
+
+/// Which partitions share space with another one.
+fn overlapping(parts: &[Partition]) -> Vec<bool> {
+    let hit = |a: &Partition, b: &Partition| a.offset < b.offset.saturating_add(b.len) && b.offset < a.offset.saturating_add(a.len);
+    (0..parts.len()).map(|i| (0..parts.len()).any(|j| i != j && hit(&parts[i], &parts[j]))).collect()
+}
+
+/// Why the partition list from Windows does not show everything the disk may hold; None = it does.
+/// Linux live sticks have partitions inside each other, or an entry without a type for their files.
+fn list_doubt(disk: &DiskInfo, t: &MbrTables) -> Option<&'static str> {
+    if disk.partitions.is_empty() {
+        return None; // stored whole already, or an empty GPT
+    }
+    if overlapping(&disk.partitions).contains(&true) {
+        return Some("partitions of this disk overlap");
+    }
+    let within = |a: u64, b: u64| disk.partitions.iter().any(|p| p.offset <= a && b <= p.offset.saturating_add(p.len));
+    // A file system without a partition table: sector 0 is its boot sector.
+    if within(0, disk.size.saturating_sub(GAP_DATA_MAX)) {
+        return None;
+    }
+    if t.broken {
+        return Some("the list of logical partitions on this disk is damaged");
+    }
+    t.areas.iter().any(|&(a, b)| a < disk.size && !within(a, b.min(disk.size))).then_some("the partition table names an area that Windows does not show")
+}
+
+/// `list_doubt` of a disk, read from it.
+pub(crate) fn table_doubt(disk: &DiskInfo) -> io::Result<Option<&'static str>> {
+    let mut d = crate::disk::open_tables(disk)?;
+    Ok(list_doubt(disk, &mbr_tables(disk.size, disk.sector_size as u64, &mut |o, b| d.read_at(o, b))?))
 }
 
 /// Everything is Data, except the inside of big gaps between partitions. `tables`: sectors in gaps
@@ -412,14 +483,13 @@ fn outline(disk: &DiskInfo, gap_max: u64, tables: Option<&[u64]>) -> Vec<Extent>
     // A GPT without entries is really empty; anything else may hold data Windows does not know.
     let unknown = disk.partitions.is_empty() && disk.style != Style::Gpt;
     let Some(tables) = tables.filter(|_| !unknown) else { return v };
-    let mut edges: Vec<(u64, u64)> = vec![(0, 0)];
-    edges.extend(disk.partitions.iter().map(|p| (p.offset, p.offset + p.len)));
-    edges.push((disk.size, disk.size));
-    for w in edges.windows(2) {
-        let (a, b) = (w[0].1, w[1].0);
-        if b > a && b - a > gap_max {
-            paint(&mut v, a + (1 << 20), b - a - (2 << 20), ExtentKind::Unallocated);
+    // `a`: end of everything so far; one partition can lie inside another.
+    let mut a = 0u64;
+    for (start, end) in disk.partitions.iter().map(|p| (p.offset, p.offset + p.len)).chain([(disk.size, disk.size)]) {
+        if start > a && start - a > gap_max {
+            paint(&mut v, a + (1 << 20), start - a - (2 << 20), ExtentKind::Unallocated);
         }
+        a = a.max(end);
     }
     for &at in tables {
         paint(&mut v, at, disk.sector_size as u64, ExtentKind::Data);
@@ -634,6 +704,15 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions, ui: &dyn JobUi) -> io::Res
     let mut writers_failed = Vec::new();
     // A volume that needs a snapshot has none.
     let mut exposed = false;
+    // What two partitions share would be thinned out by the rules of one of them.
+    let odd = overlapping(&disk.partitions);
+    for (i, p) in disk.partitions.iter().enumerate().filter(|(i, _)| odd[*i]) {
+        if matches!(fs[i], "NTFS" | "ReFS" | "BitLocker") && vol_of(p).is_some() {
+            live_warning(&mut warnings, p.number, fs[i], "it overlaps another partition");
+            exposed = true;
+        }
+        fs[i] = "unknown";
+    }
     if opts.snapshot {
         let volumes_with = |kinds: &[&str]| -> Vec<String> {
             let of_kind = disk.partitions.iter().zip(&fs).filter(|(_, f)| kinds.contains(*f));
@@ -681,18 +760,21 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions, ui: &dyn JobUi) -> io::Res
     }
 
     // Start from "everything is Data", then thin out big gaps and free NTFS space.
-    let logical = if disk.style == Style::Mbr && !table_lost {
-        logical_tables(disk.size, sector as u64, &mut |o, b| boot_tables.read_at(o, b))
-    } else {
-        Ok(Vec::new())
-    };
-    if let Err(e) = &logical {
-        warnings.push(format!("the list of logical partitions cannot be read ({e}): the space between the partitions is copied too"));
+    let on_disk = if table_lost { Ok(MbrTables::default()) } else { mbr_tables(disk.size, sector as u64, &mut |o, b| boot_tables.read_at(o, b)) };
+    let mut kept = None;
+    match &on_disk {
+        Ok(t) => match list_doubt(disk, t) {
+            Some(why) => warnings.push(format!("{why}: the space between the partitions is copied too, so nothing is missing")),
+            None if !table_lost => kept = Some(t.chain.as_slice()),
+            None => {}
+        },
+        // A GPT has no logical partitions; its first sector says nothing about the others.
+        Err(_) if disk.style == Style::Gpt => kept = Some(&[][..]),
+        Err(e) => warnings.push(format!("the list of logical partitions cannot be read ({e}): the space between the partitions is copied too")),
     }
     if disk.partitions.is_empty() && disk.style != Style::Gpt && !table_lost {
         warnings.push("no partitions are known on this disk: the whole disk is copied".into());
     }
-    let kept = if table_lost { None } else { logical.as_deref().ok() };
     let mut extents = outline(disk, opts.gap_data_max, kept);
 
     let mut notes = Vec::new();
@@ -702,6 +784,16 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions, ui: &dyn JobUi) -> io::Res
     let mut ranges: Vec<Range> = Vec::new();
     let mut at = 0u64;
     for (i, p) in disk.partitions.iter().enumerate() {
+        let end = p.offset + p.len;
+        if odd[i] {
+            // Straight from the disk, each place once.
+            if end > at {
+                ranges.push(Range { start: at, len: end - at, backend: 0, base: 0 });
+                at = end;
+            }
+            notes.push(PartitionNote { number: p.number, offset: p.offset, len: p.len, fs: fs[i].to_string(), snapshotted: false, stored_bytes: p.len, excluded_bytes: 0 });
+            continue;
+        }
         if p.offset > at {
             ranges.push(Range { start: at, len: p.offset - at, backend: 0, base: 0 });
         }
@@ -1085,6 +1177,7 @@ mod tests {
             bus_type: 0,
             removable: false,
             partitions: vec![Partition { number: 1, offset: 1 << 20, len: 1 << 20, type_guid: guid.into(), mbr_type: mbr, name: String::new() }],
+            table_error: None,
         }
     }
 
@@ -1114,23 +1207,81 @@ mod tests {
         assert_eq!(data(&outline(&d, 16 * M, Some(&[]))), 2 * M);
     }
 
+    /// (sector of the table, slot, type, first sector, sectors)
+    fn tables(sectors: u64, entries: &[(usize, usize, u8, u32, u32)]) -> MbrTables {
+        let mut b = vec![0u8; 4000 * 512];
+        for &(sector, slot, kind, start, n) in entries {
+            let t = &mut b[sector * 512..][..512];
+            t[510..].copy_from_slice(&[0x55, 0xAA]);
+            t[446 + slot * 16 + 4] = kind;
+            t[446 + slot * 16 + 8..][..4].copy_from_slice(&start.to_le_bytes());
+            t[446 + slot * 16 + 12..][..4].copy_from_slice(&n.to_le_bytes());
+        }
+        mbr_tables(sectors * 512, 512, &mut |o, x| {
+            x.copy_from_slice(&b[o as usize..][..x.len()]);
+            Ok(())
+        })
+        .unwrap()
+    }
+
     #[test]
     fn chain_of_logical_partition_tables() {
-        let mut b = vec![0u8; 4000 * 512];
-        let mut entry = |sector: usize, slot: usize, kind: u8, start: u32| {
-            let o = sector * 512;
-            b[o + 510..o + 512].copy_from_slice(&[0x55, 0xAA]);
-            b[o + 446 + slot * 16 + 4] = kind;
-            b[o + 446 + slot * 16 + 8..o + 446 + slot * 16 + 12].copy_from_slice(&start.to_le_bytes());
+        let t = tables(4000, &[(0, 1, 0x0F, 100, 3900), (100, 0, 7, 63, 1000), (100, 1, 5, 2000, 1900), (2100, 0, 7, 63, 1000)]);
+        assert_eq!(t.chain, vec![100 * 512, 2100 * 512]);
+        assert_eq!(t.areas, vec![(163 * 512, 1163 * 512), (2163 * 512, 3163 * 512)]);
+        assert!(!t.broken);
+        assert!(tables(4000, &[(0, 0, 5, 100, 50), (100, 1, 5, 0, 50)]).broken, "a circle");
+        assert!(tables(4000, &[(0, 0, 5, 100, 50), (100, 1, 5, 5000, 50)]).broken, "outside the disk");
+        assert!(tables(4000, &[(0, 0, 5, 100, 50)]).broken, "no table there");
+    }
+
+    /// A disk of 1 GiB with these partitions (type, first MiB, MiB), as Windows lists them.
+    fn listed(parts: &[(u8, u64, u64)]) -> DiskInfo {
+        let mut d = disk("", 7);
+        d.partitions = parts.iter().zip(1..).map(|(&(t, a, n), i)| Partition { number: i, offset: a << 20, len: n << 20, type_guid: String::new(), mbr_type: t, name: String::new() }).collect();
+        d
+    }
+
+    #[test]
+    fn areas_windows_does_not_show_are_noticed() {
+        const M: u32 = 2048;
+        let doubt = |list: &[(u8, u64, u64)], table: &[(usize, usize, u8, u32, u32)]| list_doubt(&listed(list), &tables(1 << 21, table)).is_some();
+        // Linux live sticks: a small EFI partition inside the area with the files.
+        assert!(doubt(&[(0x17, 0, 600), (0xEF, 2, 4)], &[(0, 0, 0x17, 0, 600 * M), (0, 1, 0xEF, 2 * M, 4 * M)]));
+        assert!(doubt(&[(0xEF, 2, 4)], &[(0, 0, 0, 0, 600 * M), (0, 1, 0xEF, 2 * M, 4 * M)]), "without a type");
+        // A logical partition Windows does not list.
+        assert!(doubt(&[(7, 0, 1)], &[(0, 0, 7, 0, M), (0, 1, 5, 2048, 900 * M), (2048, 0, 0x83, 63, 800 * M)]));
+        // Ordinary disks.
+        assert!(!doubt(&[(7, 1, 500), (7, 501, 500)], &[(0, 0, 7, M, 500 * M), (0, 1, 7, 501 * M, 500 * M)]));
+        assert!(!doubt(&[(7, 1, 500)], &[(0, 0, 0xEE, 1, u32::MAX)]), "GPT");
+        assert!(!doubt(&[(7, 1, 500)], &[(0, 0, 7, M, 500 * M), (0, 1, 0, 100 * M, M)]), "left over inside a partition");
+        assert!(!doubt(&[(0x0C, 0, 1024)], &[(0, 0, 0x73, 1 << 20, 1 << 30), (0, 1, 5, 7, 7)]), "boot sector of a stick without a table");
+        assert!(!doubt(&[(7, 2, 100)], &[(0, 0, 5, 2048, 900 * M), (2048, 0, 7, 2048, 100 * M)]));
+    }
+
+    /// Whatever lies inside a partition is never taken for a gap.
+    #[test]
+    fn no_place_in_a_partition_is_a_gap() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
         };
-        entry(0, 1, 0x0F, 100);
-        entry(100, 1, 5, 2000);
-        entry(2100, 0, 7, 63);
-        let mut read = |o: u64, x: &mut [u8]| -> io::Result<()> {
-            x.copy_from_slice(&b[o as usize..o as usize + x.len()]);
-            Ok(())
-        };
-        assert_eq!(logical_tables(4000 * 512, 512, &mut read).unwrap(), vec![100 * 512, 2100 * 512]);
+        for _ in 0..5_000 {
+            let mut parts: Vec<(u8, u64, u64)> = (0..rnd(5))
+                .map(|_| {
+                    let most = 24 + rnd(1000);
+                    (0x83, rnd(1000), 1 + rnd(most))
+                })
+                .collect();
+            parts.iter_mut().for_each(|p| p.2 = p.2.min(1024 - p.1));
+            parts.sort_by_key(|p| p.1);
+            for e in outline(&listed(&parts), 16 << 20, Some(&[])).iter().filter(|e| e.kind == ExtentKind::Unallocated) {
+                assert!(parts.iter().all(|p| e.end() <= p.1 << 20 || e.offset >= (p.1 + p.2) << 20), "{parts:?} {e:?}");
+            }
+        }
     }
 
     #[test]

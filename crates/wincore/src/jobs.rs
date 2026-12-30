@@ -360,7 +360,7 @@ pub fn check_backup_for(disk: u32, out: &Path, mr_compression: u8, snapshot: boo
             }
         }
         // Stored whole (`analyze::outline`).
-        if info.partitions.is_empty() && info.style != crate::disk::Style::Gpt {
+        if (info.partitions.is_empty() && info.style != crate::disk::Style::Gpt) || crate::analyze::table_doubt(&info).is_ok_and(|d| d.is_some()) {
             c.used = info.size;
         }
     }
@@ -1604,7 +1604,7 @@ fn target_summary(check: &TargetCheck, plan: Option<&LayoutPlan>, source_line: S
         d.serial,
         fmt_bytes(d.size),
         d.sector_size,
-        if d.partitions.is_empty() { "empty (no partitions)".to_string() } else { format!("{:?} with {} partitions", d.style, d.partitions.len()) }
+        d.contents()
     )];
     v.extend(current_lines(d));
     for vol in &check.volumes {

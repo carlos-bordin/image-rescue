@@ -188,6 +188,7 @@ pub struct BuiltMedia {
     pub root: PathBuf,
     pub summary: Vec<String>,
     work: PathBuf,
+    _lock: std::fs::File,
 }
 
 impl Drop for BuiltMedia {
@@ -207,6 +208,22 @@ pub(crate) fn build_root() -> PathBuf {
     PathBuf::from(std::env::var("ProgramData").unwrap_or("C:\\ProgramData".into()))
         .join("ImageRescue")
         .join("pebuild")
+}
+
+/// Held while media is built and used: `clean_stale` deletes everything under the build root.
+fn build_lock() -> Result<std::fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let p = build_root().with_extension("lock");
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).map_err(|e| format!("cannot create {}: {e}", d.display()))?;
+    }
+    std::fs::OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(&p).map_err(|e| {
+        if e.raw_os_error() == Some(32) {
+            "another Image Rescue program is building or writing rescue media; wait until it has finished".to_string()
+        } else {
+            format!("cannot open {}: {e}", p.display())
+        }
+    })
 }
 
 /// Discards WIM mounts left under our build root by an earlier interrupted build, then
@@ -342,6 +359,7 @@ pub fn build_media(opts: &RescueOptions, total: u64, ui: &dyn JobUi) -> Result<B
     };
     let dism = adk.as_ref().map(|a| a.dism.clone()).unwrap_or_else(|| system32("dism.exe"));
     let base_wim = adk.as_ref().map(|a| a.wim.clone()).or(winre.clone()).unwrap();
+    let lock = build_lock()?;
     clean_stale(&dism, ui);
     check_cancel()?;
 
@@ -518,7 +536,7 @@ pub fn build_media(opts: &RescueOptions, total: u64, ui: &dyn JobUi) -> Result<B
         Ok(summary)
     })();
     match result {
-        Ok(summary) => Ok(BuiltMedia { root: media, summary, work }),
+        Ok(summary) => Ok(BuiltMedia { root: media, summary, work, _lock: lock }),
         Err(e) => {
             let _ = std::fs::remove_dir_all(&work);
             Err(e)

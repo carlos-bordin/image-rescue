@@ -335,6 +335,17 @@ fn uncached_verify_reads_the_file_without_the_os_cache() {
 }
 
 #[test]
+fn progress_counts_zero_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut disk = Rng(5).bytes(MIB);
+    disk.resize(8 * MIB, 0);
+    let mut last = (0, 0);
+    let ext = vec![ext(0, 8 * MIB, ExtentKind::Data)];
+    create_image(Box::new(MemSource(disk)), ext, &dir.path().join("p.cimg"), &small_opts(), &mut |d, t| last = (d, t)).unwrap();
+    assert_eq!(last, (8 * MIB as u64, 8 * MIB as u64));
+}
+
+#[test]
 fn all_zero_and_tiny_disks_work() {
     let dir = tempfile::tempdir().unwrap();
     let img = dir.path().join("z.cimg");

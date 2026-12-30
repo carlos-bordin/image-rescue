@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 use crate::retry::RetryFile;
 use std::io::BufWriter;
 use std::path::Path;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -256,7 +257,7 @@ pub fn create_image(
             };
             match job {
                 Ok(j) => {
-                    if cancel_k.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                    if cancel_k.as_ref().is_some_and(|c| c.load(Relaxed)) {
                         break;
                     }
                     let raw = j.data.len() as u64;
@@ -291,7 +292,7 @@ pub fn create_image(
         let mut pending: BTreeMap<u32, Done> = BTreeMap::new();
         let mut next = 0u32;
         loop {
-            if cancel_w.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            if cancel_w.as_ref().is_some_and(|c| c.load(Relaxed)) {
                 return Err(Error::Invalid("cancelled".into()));
             }
             let res = match done_rx.recv_timeout(std::time::Duration::from_millis(200)) {
@@ -318,7 +319,7 @@ pub fn create_image(
                     chunk_count: d.chunk_count,
                     uncompressed_len: d.uncompressed_len,
                 });
-                written_w.store(d.processed_end, std::sync::atomic::Ordering::Relaxed);
+                written_w.store(d.processed_end, Relaxed);
                 next += 1;
                 room_w.release((d.compressed.len() as u64).min(d.uncompressed_len));
             }
@@ -346,6 +347,9 @@ pub fn create_image(
     // Producer: chunk S, dedup, build packs.
     // Reads the source ahead on its own thread, so reading and chunking overlap.
     let mut stream = UsedStream::new(source, extents, opts.damage.clone(), 4);
+    let zeros = stream.zeros.clone();
+    // Half for reading, half for writing; long zero runs are never written.
+    let done = |processed: u64| (processed + written.load(Relaxed)) / 2 + zeros.load(Relaxed);
     let mut seen: HashMap<[u8; 32], u64> = HashMap::new();
     // In the order of the packs, which gives the chunks their final numbers. Until then a chunk
     // has a number in the order of the stream; `final_id` translates.
@@ -395,7 +399,7 @@ pub fn create_image(
                     break 'outer;
                 }
             };
-            if opts.cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            if opts.cancel.as_ref().is_some_and(|c| c.load(Relaxed)) {
                 produce_err = Some(Error::Invalid("cancelled".into()));
                 break 'outer;
             }
@@ -419,13 +423,13 @@ pub fn create_image(
                 if !send(job) {
                     break 'outer;
                 }
-                progress((processed + written.load(std::sync::atomic::Ordering::Relaxed)) / 2, total_data);
+                progress(done(processed), total_data);
             }
         }
         segments.push((at, refs));
     }
     while produce_err.is_none() {
-        if opts.cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+        if opts.cancel.as_ref().is_some_and(|c| c.load(Relaxed)) {
             produce_err = Some(Error::Invalid("cancelled".into()));
             break;
         }
@@ -435,17 +439,17 @@ pub fn create_image(
         if !send(job) {
             break;
         }
-        progress((processed + written.load(std::sync::atomic::Ordering::Relaxed)) / 2, total_data);
+        progress(done(processed), total_data);
     }
     drop(waiting);
     drop(job_tx);
     while !writer_thread.is_finished() {
-        progress((processed + written.load(std::sync::atomic::Ordering::Relaxed)) / 2, total_data);
+        progress(done(processed), total_data);
         thread::sleep(std::time::Duration::from_millis(250));
     }
     // After a cancel, packs still being compressed are abandoned: those workers hold no file
     // handle and exit on their own once their send fails.
-    if !opts.cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+    if !opts.cancel.as_ref().is_some_and(|c| c.load(Relaxed)) {
         for w in workers {
             let _ = w.join();
         }
@@ -453,7 +457,7 @@ pub fn create_image(
     let writer_result = writer_thread
         .join()
         .map_err(|_| Error::Invalid("writer thread panicked".into()))?;
-    if opts.cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+    if opts.cancel.as_ref().is_some_and(|c| c.load(Relaxed)) {
         return Err(Error::Invalid("cancelled".into()));
     }
     // First: when the image cannot be written, reading is stopped too, which can fail in turn.
@@ -461,7 +465,7 @@ pub fn create_image(
     if let Some(e) = produce_err {
         return Err(e);
     }
-    progress(processed, total_data);
+    progress(processed + zeros.load(Relaxed), total_data);
 
     // Trailing records.
     let final_extents = stream.extents();

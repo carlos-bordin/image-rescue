@@ -7,6 +7,7 @@ use crate::format::{Extent, ExtentKind};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::{Arc, Mutex};
 
@@ -137,6 +138,8 @@ struct ZeroFilter {
     run_known: bool,
     ready: Vec<u8>,
     extents: Vec<Extent>,
+    /// Bytes in long zero runs so far.
+    zeros: Arc<AtomicU64>,
 }
 
 impl ZeroFilter {
@@ -160,7 +163,9 @@ impl ZeroFilter {
                 self.run += n;
                 if self.run_known {
                     push_extent(&mut self.extents, off, n, ExtentKind::Zero);
+                    self.zeros.fetch_add(n, Relaxed);
                 } else if self.run >= ZERO_RUN_MIN {
+                    self.zeros.fetch_add(self.run, Relaxed);
                     self.run_known = true;
                     push_extent(&mut self.extents, self.run_off, self.run, ExtentKind::Zero);
                 }
@@ -194,6 +199,8 @@ pub(crate) struct UsedStream {
     next: Option<Piece>,
     found: Arc<Mutex<Vec<Extent>>>,
     other: Vec<Extent>,
+    /// Bytes read that are not in S because they became Zero extents (for the progress).
+    pub zeros: Arc<AtomicU64>,
 }
 
 impl UsedStream {
@@ -203,9 +210,10 @@ impl UsedStream {
         let found: Arc<Mutex<Vec<Extent>>> = Arc::default();
         let (data, other): (Vec<Extent>, Vec<Extent>) = extents.into_iter().partition(|e| e.kind == ExtentKind::Data);
         let ranges: Vec<(u64, u64)> = data.iter().map(|e| (e.offset, e.len)).collect();
-        let (d, f) = (damage.clone(), found.clone());
+        let zeros: Arc<AtomicU64> = Arc::default();
+        let (d, f, zc) = (damage.clone(), found.clone(), zeros.clone());
         let thread = std::thread::spawn(move || {
-            let mut z = ZeroFilter { next: 0, run: 0, run_off: 0, run_known: false, ready: Vec::new(), extents: Vec::new() };
+            let mut z = ZeroFilter { next: 0, run: 0, run_off: 0, run_known: false, ready: Vec::new(), extents: Vec::new(), zeros: zc };
             let mut segment = Some(0);
             let stopped = || io::Error::from(io::ErrorKind::BrokenPipe);
             let r = read_ranges(&mut *src, &ranges, SEGMENT, d.as_deref(), &mut |at, b| {
@@ -234,7 +242,7 @@ impl UsedStream {
             };
             let _ = tx.send(last);
         });
-        UsedStream { rx: Some(rx), thread: Some(thread), damage, cur: Vec::new(), pos: 0, next: None, found, other }
+        UsedStream { rx: Some(rx), thread: Some(thread), damage, cur: Vec::new(), pos: 0, next: None, found, other, zeros }
     }
 
     fn receive(&mut self) -> io::Result<Option<Piece>> {

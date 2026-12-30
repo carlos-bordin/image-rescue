@@ -5,6 +5,7 @@ use crate::theme::{self, Role};
 use crate::w::*;
 use std::cell::Cell;
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, MapWindowPoints};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -15,6 +16,8 @@ const ID_YES: i32 = 100;
 const ID_NO: i32 = 2;
 /// "No" of `ask3`: not the id that Esc sends.
 const ID_NO3: i32 = 101;
+/// The headline: its font is larger than the others.
+const ID_TITLE: i32 = 102;
 
 pub struct Ask<'a> {
     pub title: &'a str,
@@ -32,6 +35,18 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         return r;
     }
     match msg {
+        WM_DPICHANGED => {
+            // Moved to a monitor with another scale: everything keeps its place, new size.
+            let new = (wp & 0xFFFF) as f32 / 96.0;
+            let old = f32::from_bits(SetWindowLongPtrW(h, SCALE, new.to_bits() as isize) as u32);
+            if old > 0.0 {
+                rescale(h, new, new / old);
+            }
+            let r = &*(lp as *const RECT);
+            SetWindowPos(h, std::ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            InvalidateRect(h, std::ptr::null(), 1);
+            0
+        }
         WM_ERASEBKGND => {
             let mut rc: RECT = std::mem::zeroed();
             GetClientRect(h, &mut rc);
@@ -65,11 +80,30 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
     }
 }
 
+/// Window memory (`cbWndExtra`): the scale the controls are laid out for, as f32 bits.
+const SCALE: WINDOW_LONG_PTR_INDEX = 0;
+
+/// Fonts for `scale`; places and sizes of all controls times `k`.
+unsafe fn rescale(h: HWND, scale: f32, k: f32) {
+    let f = theme::fonts(scale);
+    let px = |v: i32| (v as f32 * k).round() as i32;
+    let mut c = GetWindow(h, GW_CHILD);
+    while !c.is_null() {
+        let mut r: RECT = std::mem::zeroed();
+        GetWindowRect(c, &mut r);
+        MapWindowPoints(std::ptr::null_mut(), h, &mut r as *mut RECT as *mut POINT, 2);
+        send(c, WM_SETFONT, if GetDlgCtrlID(c) == ID_TITLE { f.title } else { f.body } as usize, 1);
+        place(c, px(r.left), px(r.top), px(r.right - r.left), px(r.bottom - r.top));
+        c = GetWindow(c, GW_HWNDNEXT);
+    }
+}
+
 pub fn register() {
     let class = wide(CLASS);
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(proc_),
+        cbWndExtra: std::mem::size_of::<isize>() as i32,
         hInstance: hinstance(),
         hCursor: unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW) },
         hbrBackground: theme::brush(theme::WHITE),
@@ -167,7 +201,9 @@ fn question(owner: HWND, a: &Ask, kind: Kind) -> Option<bool> {
         }
         SetWindowLongPtrW(h, GWLP_USERDATA, &answer as *const Cell<Option<bool>> as isize);
         let block = |t: &str| if scroll { edit(h, &t.replace('\n', "\r\n"), 0, true) } else { label(h, t) };
+        SetWindowLongPtrW(h, SCALE, s.to_bits() as isize);
         let title = label(h, a.title);
+        SetWindowLongPtrW(title, GWLP_ID, ID_TITLE as isize);
         let body = block(a.body);
         let warning = (!warn.is_empty()).then(|| block(&warn));
         let yes = button(h, a.yes, ID_YES);

@@ -30,8 +30,14 @@ pub struct WimImage {
     pub index: u32,
     pub name: String,
     pub description: String,
-    /// Expanded size of the files, bytes.
-    pub size: u64,
+    /// Expanded size of the files, bytes. None: DISM gave none that can be read.
+    pub size: Option<u64>,
+}
+
+impl WimImage {
+    pub fn size_text(&self) -> String {
+        self.size.map_or_else(|| "size unknown".into(), fmt_bytes)
+    }
 }
 
 /// Runs a program of Windows' own.
@@ -78,26 +84,48 @@ pub fn list_images(wim: &Path) -> Result<Vec<WimImage>, String> {
         return Err(format!("{} is not a Windows image (.wim/.esd): no WIM header", wim.display()));
     }
     let out = run("dism.exe", &["/English", "/Get-WimInfo", &format!("/WimFile:{}", wim.display())])?;
+    let v = parse_images(&out)?;
+    if v.is_empty() {
+        return Err(format!("no images found in {}", wim.display()));
+    }
+    Ok(v)
+}
+
+/// The images in the answer of `dism /Get-WimInfo`.
+fn parse_images(out: &str) -> Result<Vec<WimImage>, String> {
     let mut v: Vec<WimImage> = Vec::new();
     for l in out.lines() {
         let l = l.trim();
         let val = |k: &str| l.strip_prefix(k).map(|s| s.trim().to_string());
         if let Some(i) = val("Index :") {
-            v.push(WimImage { index: i.parse().unwrap_or(0), name: String::new(), description: String::new(), size: 0 });
+            let index = i.parse().map_err(|_| format!("DISM names an image number that cannot be read: {i}"))?;
+            v.push(WimImage { index, name: String::new(), description: String::new(), size: None });
         } else if let Some(last) = v.last_mut() {
             if let Some(n) = val("Name :") {
                 last.name = n;
             } else if let Some(d) = val("Description :") {
                 last.description = d;
             } else if let Some(s) = val("Size :") {
-                last.size = s.chars().filter(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0);
+                last.size = parse_size(&s);
             }
         }
     }
-    if v.is_empty() {
-        return Err(format!("no images found in {}", wim.display()));
-    }
     Ok(v)
+}
+
+/// "15,876,345,678 bytes"; the separators differ by region. Anything else, and 0, is no size.
+fn parse_size(s: &str) -> Option<u64> {
+    let n = s.strip_suffix("bytes")?.trim();
+    if !n.chars().all(|c| c.is_ascii_digit() || matches!(c, ',' | '.' | '\'' | '\u{2019}') || c.is_whitespace()) {
+        return None;
+    }
+    n.chars().filter(char::is_ascii_digit).collect::<String>().parse().ok().filter(|n| *n > 0)
+}
+
+/// Room the Windows partition needs for `image`; an error when that is not known.
+fn room_for(image: &WimImage) -> Result<u64, String> {
+    let size = image.size.ok_or("DISM does not say how large this image is, so it cannot be checked whether it fits on the disk")?;
+    Ok(size.saturating_add(size / 10).saturating_add(1 << 30))
 }
 
 /// Warning text if image `img` is a setup or WinPE image rather than an installable Windows
@@ -168,7 +196,7 @@ impl ApplyPrep {
                 "Image: {} (index {}), {} of files, from {}",
                 self.image.name,
                 self.image.index,
-                fmt_bytes(self.image.size),
+                self.image.size_text(),
                 self.wim.display()
             ),
             "New layout (UEFI, GPT):".into(),
@@ -199,8 +227,8 @@ pub fn prepare_apply(wim: &Path, index: u32, disk: u32, allow_physical: bool) ->
 /// `prepare_apply` for an entry of `list_images` (reading that list can take long).
 pub fn prepare_apply_image(wim: &Path, image: WimImage, disk: u32, allow_physical: bool) -> Result<ApplyPrep, String> {
     let d0 = query_disk(disk).map_err(|e| format!("cannot read disk {disk}: {e}"))?;
-    let need = image.size + image.size / 10 + (1 << 30);
     let mut fits = |size: u64| -> Result<Vec<String>, String> {
+        let need = room_for(&image)?;
         let l = layout_for(size);
         if l[2].1 < need {
             return Err(format!(
@@ -753,6 +781,22 @@ mod tests {
 
     fn unknown() -> Look {
         Look::Unknown("access denied".into())
+    }
+
+    #[test]
+    fn an_image_without_a_readable_size_is_refused() {
+        let list = |size: &str| parse_images(&format!("Index : 2\r\nName : Windows 11 Pro\r\nDescription : x\r\n{size}\r\n")).unwrap().remove(0);
+        for (text, size) in [("Size : 15,876,345,678 bytes", 15_876_345_678), ("Size : 15.876.345.678 bytes", 15_876_345_678), ("Size : 12 345 bytes", 12_345)] {
+            let i = list(text);
+            assert_eq!((i.index, i.name.as_str(), i.size), (2, "Windows 11 Pro", Some(size)), "{text}");
+            assert_eq!(room_for(&i), Ok(size + size / 10 + (1 << 30)));
+        }
+        for text in ["", "Size : <undefined>", "Size : 14,7 GB", "Size : 0 bytes", "Size :  bytes", "Size : 99999999999999999999999 bytes"] {
+            let i = list(text);
+            assert_eq!(i.size, None, "{text}");
+            assert!(room_for(&i).unwrap_err().contains("how large"), "{text}");
+        }
+        assert!(parse_images("Index : x\r\nName : a").is_err());
     }
 
     #[test]

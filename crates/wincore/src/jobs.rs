@@ -381,12 +381,17 @@ pub fn check_backup_for(disk: u32, out: &Path, mr_compression: u8, snapshot: boo
             ));
         }
     }
-    if crate::target::disks_of_path(&dir).is_ok_and(|ds| ds.contains(&disk)) {
-        c.warnings.push(format!(
-            "the image is saved on disk {disk}, the disk being backed up: it cannot be used to restore over that disk, and a failing disk takes the backup with it"
-        ));
-    }
+    c.warnings.extend(same_disk_warning(crate::target::disks_of_path(&dir), disk));
     c
+}
+
+/// The image would lie on the disk being backed up, or that could not be found out.
+fn same_disk_warning(image_on: io::Result<Vec<u32>>, disk: u32) -> Option<String> {
+    let harm = "it cannot be used to restore over that disk, and a failing disk takes the backup with it";
+    match image_on {
+        Ok(ds) => ds.contains(&disk).then(|| format!("the image is saved on disk {disk}, the disk being backed up: {harm}")),
+        Err(e) => Some(format!("on which disk the image is saved could not be determined ({e}). If it is disk {disk}, the disk being backed up, {harm}")),
+    }
 }
 
 pub(crate) fn health_warning(info: &DiskInfo, h: &Health) -> Option<String> {
@@ -2234,6 +2239,15 @@ mod resume_tests {
 #[cfg(test)]
 mod result_tests {
     use super::*;
+
+    #[test]
+    fn an_unknown_disk_of_the_destination_is_a_warning() {
+        assert_eq!(same_disk_warning(Ok(vec![1]), 0), None);
+        assert_eq!(same_disk_warning(Ok(Vec::new()), 0), None, "a network folder");
+        assert!(same_disk_warning(Ok(vec![1, 0]), 0).unwrap().contains("the disk being backed up"));
+        let w = same_disk_warning(Err(io::Error::from_raw_os_error(1117)), 0).unwrap();
+        assert!(w.contains("could not be determined") && w.contains("1117") && w.contains("disk 0"), "{w}");
+    }
 
     #[test]
     fn a_skipped_start_check_is_in_the_result() {

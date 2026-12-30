@@ -188,6 +188,9 @@ fn utf16(raw: &[u8]) -> String {
     String::from_utf16_lossy(&raw.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>())
 }
 
+/// 2^32 clusters of 2 MiB: the largest NTFS volume.
+const MAX_VOLUME: u64 = 1 << 53;
+
 struct Volume {
     cluster: u64,
     record: usize,
@@ -239,9 +242,9 @@ impl Volume {
                     let mut c = Vec::new();
                     for (_, lcn, n) in l.runs().unwrap_or_default() {
                         let at = c.len();
-                        if let (Some(lcn), true) = (lcn, (at as u64).saturating_add(n.saturating_mul(cluster)) <= 1 << 20) {
+                        if let (Some(place), true) = (lcn.and_then(|l| l.checked_mul(cluster)), (at as u64).saturating_add(n.saturating_mul(cluster)) <= 1 << 20) {
                             c.resize(at + (n * cluster) as usize, 0);
-                            read(lcn * cluster, &mut c[at..])?;
+                            read(place, &mut c[at..])?;
                         }
                     }
                     c.truncate(l.size().unwrap_or(0) as usize);
@@ -264,6 +267,11 @@ impl Volume {
             }
             v.mft.sort_unstable();
             v.mft.dedup();
+        }
+        // Everything below multiplies these by the cluster size; no volume is larger.
+        let fits = |first: u64, n: u64| first.checked_add(n).and_then(|e| e.checked_mul(cluster)).is_some_and(|e| e <= MAX_VOLUME);
+        if !v.mft.iter().all(|&(vcn, lcn, n)| fits(vcn, n) && fits(lcn.unwrap_or(0), n)) {
+            return Err(bad("the location of the file table makes no sense"));
         }
         Ok(v)
     }
@@ -374,7 +382,7 @@ pub fn files_at(read: &mut ReadVolume, holes: &[(u64, u64)], progress: &mut dyn 
     let mut gone = v.lost_records(read, holes);
     let mut gone_names: Vec<(u64, u64, String)> = Vec::new();
     let mut lists: Vec<Vec<Run>> = Vec::new();
-    let total: u64 = v.mft.iter().map(|m| m.2 * v.cluster).sum();
+    let total: u64 = v.mft.iter().fold(0, |t, m| t.saturating_add(m.2 * v.cluster));
     let mut done = 0u64;
     let mut buf = vec![0u8; 1 << 20];
     let mut rest: Vec<u8> = Vec::new();
@@ -435,7 +443,7 @@ pub fn files_at(read: &mut ReadVolume, holes: &[(u64, u64)], progress: &mut dyn 
                         }
                         in_files += all;
                         // What lies behind the end of the file is nobody's data.
-                        let used = size.map_or(len, |s| s.saturating_sub(vcn * v.cluster).min(len));
+                        let used = size.map_or(len, |s| s.saturating_sub(vcn.saturating_mul(v.cluster)).min(len));
                         let real = overlap(at, used);
                         if real > 0 {
                             let e = lost.entry(base).or_insert((0, true));
@@ -558,6 +566,40 @@ mod tests {
             };
             let _ = files_at(&mut read, &[(4096, 8192)], &mut |_, _| true);
             let _ = root_file_start(&mut read, "hiberfil.sys");
+        }
+    }
+
+    /// Runs of the file table with numbers of any size: they used to wrap around, and the list named
+    /// the wrong files or none.
+    #[test]
+    fn a_file_table_outside_any_volume_is_an_error() {
+        let open = |len: u64, lcn: u64| {
+            let mut d = vec![0u8; 32768];
+            d[3..11].copy_from_slice(b"NTFS    ");
+            d[11..14].copy_from_slice(&[0, 2, 8]);
+            d[0x30..0x38].copy_from_slice(&4u64.to_le_bytes());
+            d[0x40] = 0xF6;
+            let r = &mut d[16384..17408];
+            r[..4].copy_from_slice(b"FILE");
+            r[4..8].copy_from_slice(&[48, 0, 3, 0]);
+            r[20..22].copy_from_slice(&[56, 0]);
+            r[56..64].copy_from_slice(&[0x80, 0, 0, 0, 88, 0, 0, 0]);
+            r[64] = 1;
+            r[88..90].copy_from_slice(&[64, 0]);
+            r[120] = 0x88;
+            r[121..129].copy_from_slice(&len.to_le_bytes());
+            r[129..137].copy_from_slice(&lcn.to_le_bytes());
+            r[144..148].copy_from_slice(&[0xFF; 4]);
+            let mut read = |o: u64, b: &mut [u8]| -> Result<()> {
+                let o = usize::try_from(o).ok().filter(|o| o.checked_add(b.len()).is_some_and(|e| e <= d.len())).ok_or_else(|| bad("outside"))?;
+                b.copy_from_slice(&d[o..o + b.len()]);
+                Ok(())
+            };
+            files_at(&mut read, &[(4096, 8192)], &mut |_, _| true).map(|_| ()).map_err(|e| e.to_string())
+        };
+        assert_eq!(open(1, 4), Ok(()), "a sound table is read");
+        for (len, lcn) in [(u64::MAX, 4), (u64::MAX / 4096, 4), (1 << 52, 4), (1, i64::MAX as u64), (1, 1 << 52), (1 << 51, 1 << 51)] {
+            assert!(open(len, lcn).unwrap_err().contains("location of the file table"), "{len} at {lcn}");
         }
     }
 }

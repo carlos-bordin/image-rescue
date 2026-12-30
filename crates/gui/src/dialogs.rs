@@ -945,7 +945,7 @@ impl ApplyWim {
         set_text(self.file, &p.to_string_lossy());
         match busy(h, || wincore::wim::list_images(&p)) {
             Ok(v) => {
-                let items: Vec<String> = v.iter().map(|i| format!("{}: {} ({})", i.index, i.name, fmt_bytes(i.size))).collect();
+                let items: Vec<String> = v.iter().map(|i| format!("{}: {} ({})", i.index, i.name, i.size_text())).collect();
                 combo_set(self.edition, &items, 0);
                 self.images = v;
                 self.wim = Some(p);

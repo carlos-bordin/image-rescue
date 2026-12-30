@@ -228,8 +228,15 @@ fn options(cmd: &str) -> Option<(&'static [&'static str], &'static [&'static str
 fn positional<'a>(cmd: &str, args: &'a [String]) -> Result<Vec<&'a String>, String> {
     let (switches, values) = options(cmd).ok_or(USAGE)?;
     let mut out = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
+        if a.starts_with('-') {
+            if seen.contains(&a.as_str()) {
+                return Err(format!("{a} is given twice"));
+            }
+            seen.push(a);
+        }
         if values.contains(&a.as_str()) {
             // A password may look like an option.
             if it.next().is_none_or(|v| v.starts_with("--") && a != "--password") {
@@ -241,8 +248,17 @@ fn positional<'a>(cmd: &str, args: &'a [String]) -> Result<Vec<&'a String>, Stri
             out.push(a);
         }
     }
+    for (a, b) in CONTRARY {
+        if seen.contains(&a) && seen.contains(&b) {
+            return Err(format!("{a} and {b} cannot be used together"));
+        }
+    }
     Ok(out)
 }
+
+/// Options that contradict each other, or of which one would be ignored.
+const CONTRARY: [(&str, &str); 5] =
+    [("--quick", "--structural"), ("--quick", "--full"), ("--quick", "--cached"), ("--structural", "--full"), ("--delta", "--no-delta")];
 
 /// Prints what a job is about to do.
 fn show(lines: &[String]) {
@@ -776,7 +792,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 return Err(USAGE.into());
             }
             for i in wincore::wim::list_images(std::path::Path::new(pos[0]))? {
-                println!("  index {}: {} ({})  {}", i.index, i.name, fmt_bytes(i.size), i.description);
+                println!("  index {}: {} ({})  {}", i.index, i.name, i.size_text(), i.description);
             }
             Ok(())
         }
@@ -1167,6 +1183,12 @@ mod tests {
         assert!(err("backup 99 a.cimg --mr-compression high").contains("no effect"));
         assert!(err("usb-write a.iso 99 --winre").contains("--build"));
         assert!(err("usb-write a.iso 99 --update --no-data").contains("--no-data"));
+        assert!(err("verify a.cimg --quick --full").contains("cannot be used together"));
+        assert!(err("verify a.cimg --quick --cached").contains("cannot be used together"));
+        assert!(err("verify a.cimg --full --structural").contains("cannot be used together"));
+        assert!(err("clone 98 99 --delta --no-delta").contains("cannot be used together"));
+        assert!(err("restore-disk a.cimg 99 --grow 2 --grow 3").contains("--grow is given twice"));
+        assert!(err("restore-disk a.cimg 99 --yes --yes").contains("--yes is given twice"));
     }
 
     /// Every option the usage text names for a command is known to it, and the other way round.

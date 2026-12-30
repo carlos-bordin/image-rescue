@@ -356,6 +356,8 @@ struct App {
     images: Vec<ImageEntry>,
     images_loaded: bool,
     images_loading: bool,
+    /// Something changed while the search ran: search once more.
+    images_stale: bool,
     /// The last job ended and has a result to show.
     has_result: bool,
 }
@@ -612,6 +614,7 @@ fn on_done(kind: JobKind, r: Result<String, String>) {
         }
         if matches!(kind, JobKind::Backup | JobKind::Import) {
             a.images_loaded = false;
+            a.images_stale = a.images_loading;
         }
         layout(a);
         (a.hwnd, close)
@@ -879,15 +882,20 @@ fn load_images(force: bool) {
 fn show_images(found: Vec<ImageEntry>) {
     with_app(|a| {
         // Files added by hand from places the search does not reach stay in the list.
+        let chosen = lv_selected(a.c.images).and_then(|i| a.images.get(i)).map(|e| e.path.clone());
         let extra: Vec<ImageEntry> = a.images.drain(..).filter(|e| !found.iter().any(|f| f.path == e.path) && e.path.is_file()).collect();
         a.images = found;
         a.images.extend(extra);
         a.images.sort_by_key(|e| std::cmp::Reverse(e.taken_unix));
-        a.images_loaded = true;
+        a.images_loaded = !std::mem::take(&mut a.images_stale);
         a.images_loading = false;
-        fill_images(a, 0);
+        fill_images(a, a.images.iter().position(|e| Some(&e.path) == chosen.as_ref()).unwrap_or(0));
     });
     update_buttons();
+    // A folder or a backup came during the search.
+    if PAGE.get() == Page::Images {
+        load_images(false);
+    }
 }
 
 fn fill_images(a: &App, select: usize) {
@@ -1420,7 +1428,7 @@ fn create_controls(hwnd: HWND) {
         append_line(c.log, "Running in Windows. Only virtual disks (VHD/VHDX) can be overwritten; restore real disks from the rescue USB stick.");
     }
     APP.with(|a| {
-        *a.borrow_mut() = Some(App { hwnd, c, job: None, scale, image: None, images: Vec::new(), images_loaded: false, images_loading: false, has_result: false })
+        *a.borrow_mut() = Some(App { hwnd, c, job: None, scale, image: None, images: Vec::new(), images_loaded: false, images_loading: false, images_stale: false, has_result: false })
     });
     fill_presets();
     // The rescue stick is booted to restore; on Windows the usual task is a backup.
@@ -1443,7 +1451,10 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
         ID_NET => {
             dialogs::network_folder(hwnd);
             // Images on a newly connected folder should show up.
-            with_app(|a| a.images_loaded = false);
+            with_app(|a| {
+                a.images_loaded = false;
+                a.images_stale = a.images_loading;
+            });
             if PAGE.get() == Page::Images {
                 load_images(false);
             }

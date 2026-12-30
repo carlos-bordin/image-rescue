@@ -143,6 +143,7 @@ fn start_backup(n: u32, out: PathBuf, p: wincore::jobs::Preset, mr_compression: 
 }
 
 pub fn act_usb(hwnd: HWND) {
+    refresh_disks();
     // Only USB sticks/drives and memory cards (and test virtual disks) are offered.
     let disks = disks();
     let targets: Vec<(u32, String)> = {

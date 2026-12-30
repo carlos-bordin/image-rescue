@@ -61,6 +61,8 @@ pub struct RetryFile {
     flags: u32,
     /// How to wait between attempts (tests replace it).
     sleeper: fn(u64),
+    /// The last wait was in vain.
+    gave_up: bool,
 }
 
 /// Waits `s` seconds in short slices; returns early when the job is cancelled.
@@ -94,12 +96,12 @@ impl RetryFile {
 
     /// Opens for reading. `flags`: extra Windows open flags (e.g. no buffering), 0 = none.
     pub fn open(path: &Path, flags: u32) -> io::Result<RetryFile> {
-        Ok(RetryFile { path: path.to_path_buf(), f: Self::open_with(path, false, false, flags)?, pos: 0, write: false, flags, sleeper: sleep_secs })
+        Ok(RetryFile { path: path.to_path_buf(), f: Self::open_with(path, false, false, flags)?, pos: 0, write: false, flags, sleeper: sleep_secs, gave_up: false })
     }
 
     /// Creates (truncates) for writing.
     pub fn create(path: &Path) -> io::Result<RetryFile> {
-        Ok(RetryFile { path: path.to_path_buf(), f: Self::open_with(path, true, true, 0)?, pos: 0, write: true, flags: 0, sleeper: sleep_secs })
+        Ok(RetryFile { path: path.to_path_buf(), f: Self::open_with(path, true, true, 0)?, pos: 0, write: true, flags: 0, sleeper: sleep_secs, gave_up: false })
     }
 
     /// Test hook: replaces the waiting.
@@ -115,10 +117,18 @@ impl RetryFile {
 
     fn again<T>(&mut self, what: &str, mut op: impl FnMut(&mut File) -> io::Result<T>) -> io::Result<T> {
         let mut tries = 0usize;
+        // Waited in vain before (BufWriter writes once more when dropped): one try, no waiting.
+        let limit = if self.gave_up { 0 } else { WAITS.len() };
         loop {
             let e = match op(&mut self.f) {
-                Ok(v) => return Ok(v),
-                Err(e) if !transient(&e) || tries >= WAITS.len() || cancelled() => return Err(e),
+                Ok(v) => {
+                    self.gave_up = false;
+                    return Ok(v);
+                }
+                Err(e) if !transient(&e) || tries >= limit || cancelled() => {
+                    self.gave_up |= transient(&e) && tries >= limit;
+                    return Err(e);
+                }
                 Err(e) => e,
             };
             let wait = WAITS[tries];
@@ -225,6 +235,12 @@ mod tests {
         assert_eq!(&got, b"456", "reopened at the old position");
         let e = r.again("reading", |_| -> io::Result<()> { Err(io::Error::from_raw_os_error(64)) }).unwrap_err();
         assert_eq!(e.raw_os_error(), Some(64), "gives up after the last wait");
+        let mut calls = 0;
+        let _ = r.again("reading", |_| -> io::Result<()> {
+            calls += 1;
+            Err(io::Error::from_raw_os_error(64))
+        });
+        assert_eq!(calls, 1, "does not wait a second time");
         let e = r.again("reading", |_| -> io::Result<()> { Err(io::Error::from_raw_os_error(5)) }).unwrap_err();
         assert_eq!(e.raw_os_error(), Some(5), "other errors are not retried");
     }

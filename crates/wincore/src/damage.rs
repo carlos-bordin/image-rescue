@@ -95,6 +95,9 @@ pub fn lines(d: &[PartDamage], max: usize) -> Vec<String> {
         let mut names = |kind: Kind, what: &str, more: u64| {
             let all: Vec<&Hit> = r.hits.iter().filter(|h| h.kind == kind).collect();
             if all.is_empty() {
+                if more > 0 {
+                    v.push(format!("partition {}: {more} more damaged files or folders are not listed here", p.partition));
+                }
                 return false;
             }
             let shown: Vec<String> = all.iter().take(max).map(|h| if kind == Kind::Gone { h.path.clone() } else { format!("{} ({} lost)", h.path, fmt_bytes(h.lost)) }).collect();

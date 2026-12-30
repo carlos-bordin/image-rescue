@@ -519,7 +519,7 @@ pub fn restore_shrink(prep: &ShrinkPrep, readback: bool, ui: &dyn JobUi) -> JobR
     // 2. Shrink it there.
     let cut = prep.part_len - prep.new_len;
     let cut_mib = cut.div_ceil(MIB);
-    ui.message(&format!("step 2 of 3: shrinking partition {} by {} (Windows moves the files; this can take a while)...", prep.part, fmt_bytes(cut_mib * MIB)));
+    ui.message(&format!("step 2 of 3: shrinking partition {} by {} (Windows moves the files; this can take a while; Stop takes effect when it is done)...", prep.part, fmt_bytes(cut_mib * MIB)));
     let vol = crate::target::volume_at(vn, prep.part_offset).ok_or("the partition to shrink did not appear as a volume")?;
     let letter = crate::wim::TempLetter::mount(&vol)?;
     let script = prep.work.join(format!("ImageRescue-shrink-{}.txt", std::process::id()));

@@ -413,6 +413,10 @@ impl DiskTarget {
         }
         let h = self.h()?;
         ioctl(h, IOCTL_DISK_SET_DRIVE_LAYOUT_EX, &buf, &mut []).map_err(|e| io_err(format!("writing the partition table failed: {e}")))?;
+        // Only now: earlier, the old volumes would come online unlocked.
+        for note in self.make_online_writable()? {
+            crate::trace::line("target", &note);
+        }
         self.flush()
     }
 

@@ -365,10 +365,16 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 return Err(USAGE.into());
             }
             let target = PathBuf::from(pos[1]);
+            if pos[1].starts_with(r"\\.\") || pos[1].starts_with(r"\\?\") {
+                return Err("the target must be a plain file; use restore-disk for a disk".into());
+            }
             if same_file(&PathBuf::from(pos[0]), &target) {
                 return Err("the restored disk would replace the image itself; choose another name".into());
             }
-            let img = Image::open(&PathBuf::from(pos[0]))?;
+            let (img, notes) = Image::open_or_recover(&PathBuf::from(pos[0]))?;
+            for n in &notes {
+                println!("warning: {n}");
+            }
             if !flag(rest, "--skip-verify") {
                 let mut p = progress_printer("pre-check");
                 img.verify(VerifyLevel::Full, true, &mut p)?;

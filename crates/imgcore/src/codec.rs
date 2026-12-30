@@ -93,11 +93,24 @@ pub fn compress(data: &[u8], c: &Compression) -> Result<(Codec, Vec<u8>)> {
     if c.long_distance {
         z.set_parameter(CParameter::EnableLongDistanceMatching(true))?;
     }
-    let out = z.compress(data)?;
+    let mut out = z.compress(data)?;
     if out.len() >= data.len() {
         Ok((Codec::Stored, data.to_vec()))
     } else {
+        // The buffer was made for the worst case; packs may wait long for a slow destination.
+        out.shrink_to_fit();
         Ok((Codec::Zstd, out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_compressed_pack_holds_only_its_own_bytes() {
+        let d: Vec<u8> = (0..4u32 << 20).map(|i| (i / 1000) as u8).collect();
+        let (c, out) = super::compress(&d, &super::Compression::fast()).unwrap();
+        assert_eq!(c, crate::format::Codec::Zstd);
+        assert!(out.capacity() <= out.len() + 64, "{} held for {}", out.capacity(), out.len());
     }
 }
 

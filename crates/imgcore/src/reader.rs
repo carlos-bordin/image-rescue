@@ -139,6 +139,27 @@ impl Image {
         Ok(self.maps.get_or_init(|| m).clone())
     }
 
+    /// Frees the lookup tables (20 bytes per stored chunk); the next random access loads them again.
+    pub fn release_maps(&mut self) {
+        self.maps = Default::default();
+    }
+
+    /// At least as many writes as `restore` makes with these options, table sectors excluded.
+    pub fn write_count(&self, opts: &RestoreOptions) -> Result<u64> {
+        let map = self.diskmap()?;
+        let zeros: u64 = map
+            .iter()
+            .filter(|e| match e.kind {
+                ExtentKind::Zero => !opts.target_is_zeroed,
+                ExtentKind::Unallocated => opts.zero_unallocated,
+                ExtentKind::Data => false,
+            })
+            .map(|e| e.len.div_ceil(ZEROS.len() as u64))
+            .sum();
+        // A chunk is split where an extent ends.
+        Ok(self.footer.ref_count.saturating_add(map.len() as u64).saturating_add(zeros))
+    }
+
     /// The index, rebuilt from the pack tables when its record is damaged (then `true`).
     pub(crate) fn index_or_rebuild(&self) -> Result<(IndexData, bool)> {
         match self.index() {
@@ -699,12 +720,13 @@ impl BlockSink for FileSink {
     }
 }
 
+static ZEROS: [u8; 1 << 20] = [0u8; 1 << 20];
+
 fn write_zeros(sink: &mut dyn BlockSink, offset: u64, len: u64, wrote: &mut dyn FnMut(u64)) -> io::Result<()> {
-    static Z: [u8; 1 << 20] = [0u8; 1 << 20];
     let mut at = 0u64;
     while at < len {
-        let n = ((len - at) as usize).min(Z.len());
-        sink.write_at(offset + at, &Z[..n])?;
+        let n = (len - at).min(ZEROS.len() as u64) as usize;
+        sink.write_at(offset + at, &ZEROS[..n])?;
         at += n as u64;
         wrote(n as u64);
     }

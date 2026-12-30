@@ -429,7 +429,17 @@ pub struct HashLog<'a> {
 
 impl<'a> HashLog<'a> {
     pub fn new(inner: &'a mut dyn BlockSink) -> HashLog<'a> {
-        HashLog { inner, on: true, recs: Vec::new() }
+        HashLog::with_room(inner, Vec::new())
+    }
+    /// Records into `room` (`HashLog::room`), so that no memory is asked for while writing.
+    pub fn with_room(inner: &'a mut dyn BlockSink, room: Vec<WriteRec>) -> HashLog<'a> {
+        HashLog { inner, on: true, recs: room }
+    }
+    /// Memory for `writes` records; an error when there is not enough.
+    pub fn room(writes: u64) -> io::Result<Vec<WriteRec>> {
+        let mut v = Vec::new();
+        usize::try_from(writes).ok().and_then(|n| v.try_reserve_exact(n).ok()).ok_or(io::ErrorKind::OutOfMemory)?;
+        Ok(v)
     }
     /// Passes writes on without recording anything (no read-back wanted).
     pub fn passthrough(inner: &'a mut dyn BlockSink) -> HashLog<'a> {
@@ -443,6 +453,10 @@ impl BlockSink for HashLog<'_> {
         let mut at = 0usize;
         while self.on && at < data.len() {
             let n = (data.len() - at).min(REC_MAX);
+            if self.recs.len() == self.recs.capacity() {
+                // In small steps: doubling would need three times the memory for a moment.
+                self.recs.try_reserve_exact(self.recs.len() / 8 + 1024).map_err(|_| io::ErrorKind::OutOfMemory)?;
+            }
             self.recs.push(WriteRec { off: offset + at as u64, len: n as u32, hash: hash16(&data[at..at + n]) });
             at += n;
         }

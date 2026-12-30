@@ -1717,7 +1717,7 @@ pub fn image_partitions(img: &Image) -> JobResult<Vec<(u32, u64, u64, bool)>> {
 
 /// Read-only: checks disk `disk` as a target and plans the layout. Nothing is written.
 pub fn prepare_restore(image: &Path, disk: u32, grow: Option<u32>, allow_physical: bool) -> JobResult<RestorePrep> {
-    let (img, damage) = open_image(image)?;
+    let (mut img, damage) = open_image(image)?;
     let mut plan = None;
     let check = check_target(
         disk,
@@ -1748,6 +1748,8 @@ pub fn prepare_restore(image: &Path, disk: u32, grow: Option<u32>, allow_physica
     if let Some(l) = img.meta_json().ok().and_then(|m| imgcore::json::Value::parse(&m)).and_then(|m| crate::damage::mended_from(&m)) {
         compat.push(format!("When this image was made, tables that could not be read were repaired from a spare: {l}."));
     }
+    // Not needed for writing, and this image stays open beside the one that is restored.
+    img.release_maps();
     Ok(RestorePrep { image_path: image.to_path_buf(), image: img, check, plan, grow, allow_physical, compat, delta })
 }
 
@@ -1914,19 +1916,29 @@ fn restore_impl(prep: &RestorePrep, verify_first: bool, zero_unallocated: bool, 
         prep.image_path.display(), n, d.vendor, d.model, d.serial, d.size, d.bus_name(), prep.grow, verify_first, zero_unallocated, readback
     ));
     let t0 = std::time::Instant::now();
+    let ropts = RestoreOptions { zero_unallocated, target_is_zeroed };
+    // Before anything is written: running out of memory later would leave the disk incomplete.
+    let room = if readback {
+        let writes = fresh.image.write_count(&ropts).map_err(|e| format!("cannot read the image: {e}; nothing was written"))?;
+        // The few table sectors and the pieces they cut out come on top.
+        HashLog::room(writes.saturating_add(1024))
+            .map_err(|_| "not enough memory for the check after writing; close other programs or switch that check off. Nothing was written")
+            .inspect_err(|e| log.line(&format!("FAILED: {e}")))?
+    } else {
+        Vec::new()
+    };
     keep_target_drivers(d, Some(&mut log), ui);
     let mut dev = open_target(&fresh.check, &mut log)?;
     dev.defer_layout_update();
     log.started(d);
     ui.message(&format!("writing to disk {n}..."));
-    let ropts = RestoreOptions { zero_unallocated, target_is_zeroed };
     let r = (|| -> JobResult<(imgcore::RestoreReport, ReadBack, Option<DeltaStats>)> {
         // A freshly created virtual disk holds only zeros: nothing to compare there.
         let mut aligned = AlignedSink::new(DeltaDevice::new(dev, prep.delta && !target_is_zeroed), 8 << 20);
         let (r, recs) = {
             let mut last = TableLast::new(&mut aligned, d.sector_size as usize, d.size);
             let mut cancel = CancelSink { inner: &mut last, ui };
-            let mut log = if readback { HashLog::new(&mut cancel) } else { HashLog::passthrough(&mut cancel) };
+            let mut log = if readback { HashLog::with_room(&mut cancel, room) } else { HashLog::passthrough(&mut cancel) };
             let r = {
                 let mut sink = if readback { RemapSink::readback(&mut log, a) } else { RemapSink::new(&mut log, a) };
                 fresh

@@ -287,7 +287,12 @@ pub fn file_dialog_ex(parent: HWND, save: bool, title: &str, filter: &[(&str, &s
     o.nMaxFile = buf.len() as u32;
     o.lpstrTitle = t.as_ptr();
     o.lpstrDefExt = de.as_ptr();
-    o.Flags = OFN_NOCHANGEDIR | OFN_EXPLORER | if save { OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST } else { OFN_FILEMUSTEXIST };
+    o.Flags = OFN_NOCHANGEDIR | OFN_EXPLORER | match (save, def_ext) {
+        // An existing virtual disk is never replaced: no question about it.
+        (true, "vhdx") => OFN_PATHMUSTEXIST,
+        (true, _) => OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST,
+        _ => OFN_FILEMUSTEXIST,
+    };
     let ok = unsafe { if save { GetSaveFileNameW(&mut o) } else { GetOpenFileNameW(&mut o) } };
     if ok == 0 {
         return None;

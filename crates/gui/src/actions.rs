@@ -260,6 +260,10 @@ pub fn act_browse(hwnd: HWND, img: PathBuf) {
     else {
         return;
     };
+    if out.exists() {
+        error(hwnd, &format!("{} already exists. Choose another name.", out.display()));
+        return;
+    }
     let msg = format!(
         "{}\n\nTo view the files, the backup is unpacked into a new virtual disk file\n{}\n(a {} disk; the file grows to about {}, so that much free space is needed there), \
          then attached read-only and opened in Explorer. Copy out any files you need.\n\n\

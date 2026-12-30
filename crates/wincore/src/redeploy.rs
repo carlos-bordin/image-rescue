@@ -3,8 +3,9 @@
 //!
 //! 1. Lists this PC's PCI storage controllers (also those WinPE has no driver for: they are
 //!    found by class code `PCI\CC_01xx`, not by device class) and checks, for each, whether the
-//!    restored Windows has a driver: inbox (`storahci` AHCI, `stornvme` NVMe, `pciide` IDE),
-//!    an INF already installed in it (`Windows\INF\oem*.inf`), or one in the drivers folder.
+//!    restored Windows has a driver: by class (`storahci` AHCI, `stornvme` NVMe,
+//!    `pciide`/`intelide` + `atapi` IDE), an INF of it (`Windows\INF`, its own ones like
+//!    `iastorav.inf` for Intel RAID and the added `oem*.inf`), or one in the drivers folder.
 //! 2. Adds the drivers folder (default: the stick's `drivers` folder, the same one the rescue
 //!    environment loads) with `dism /Image /Add-Driver /Recurse`.
 //! 3. In the offline SYSTEM hive (`reg load`), for the storage services: `Start` = 0 (boot) and
@@ -191,17 +192,36 @@ pub(crate) fn pci_devices(classes: &[&str]) -> Vec<PciDevice> {
     out
 }
 
-/// Inbox service for a controller class code (from its IDs).
-fn inbox_service(c: &Controller) -> Option<&'static str> {
+/// Intel IDE controllers that mshdc.inf gives to intelide instead of pciide.
+const INTELIDE: &[&str] = &[
+    "1222", "1230", "7010", "7111", "2411", "2421", "244a", "244b", "248a", "248b", "24c1", "24ca", "24cb", "24d1", "24db", "25a2", "25a3", "2651", "2652", "2653", "266f",
+    "7199", "7601", "27c0", "27c4", "27df", "2820", "2825", "2828", "2850",
+];
+
+/// Inbox services for a controller class code (from its IDs); empty = none by class.
+fn inbox_services(c: &Controller) -> Vec<&'static str> {
     let has = |cc: &str| c.ids.iter().any(|s| s == &format!("pci\\cc_{cc}"));
     if has("010601") {
-        Some("storahci")
+        vec!["storahci"]
     } else if has("010802") {
-        Some("stornvme")
+        vec!["stornvme"]
     } else if has("0101") {
-        Some("pciide")
+        let intel = c.ids.iter().any(|i| INTELIDE.iter().any(|d| i == &format!("pci\\ven_8086&dev_{d}")));
+        vec![if intel { "intelide" } else { "pciide" }, "atapi"]
     } else {
-        None
+        Vec::new()
+    }
+}
+
+/// INFs that serve a controller and install a service; storage drivers go before others
+/// (an extension INF can list the same IDs).
+fn infs_for<'a>(infs: &'a [Inf], ids: &[String]) -> Vec<&'a Inf> {
+    let all: Vec<&Inf> = infs.iter().filter(|i| inf_matches(&i.text, ids) && !inf_services(&i.text).is_empty()).collect();
+    let storage: Vec<&Inf> = all.iter().copied().filter(|i| inf_is_storage(&i.text)).collect();
+    if storage.is_empty() {
+        all
+    } else {
+        storage
     }
 }
 
@@ -371,30 +391,34 @@ pub fn prepare_hw(n: u32, drivers: Option<&Path>, allow_physical: bool) -> Resul
     let root = PathBuf::from(l.root());
     prep.version = product_version(&root.join("Windows\\System32\\ntoskrnl.exe")).unwrap_or_else(|| "(version unknown)".into());
     let sys = |s: &str| root.join(format!("Windows\\System32\\drivers\\{s}.sys")).is_file();
-    // Third-party drivers already in that Windows.
-    let installed: Vec<Inf> = load_infs(
-        std::fs::read_dir(root.join("Windows\\INF"))
-            .map(|rd| {
-                rd.flatten()
-                    .map(|e| e.path())
-                    .filter(|p| p.file_name().is_some_and(|f| f.to_string_lossy().to_ascii_lowercase().starts_with("oem")))
-                    .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("inf")))
-                    .collect()
-            })
-            .unwrap_or_default(),
-    );
+    // Drivers already in that Windows, read only when the class of a controller does not name one.
+    let by_class = |c: &Controller| {
+        let s = inbox_services(c);
+        !s.is_empty() && s.iter().all(|x| sys(x))
+    };
+    let installed: Vec<Inf> = if prep.controllers.iter().all(by_class) {
+        Vec::new()
+    } else {
+        load_infs(
+            std::fs::read_dir(root.join("Windows\\INF"))
+                .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("inf"))).collect())
+                .unwrap_or_default(),
+        )
+    };
     let mut services: Vec<String> = ALWAYS.iter().filter(|s| sys(s)).map(|s| s.to_string()).collect();
     let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().to_string();
     for c in prep.controllers.iter_mut() {
-        if let Some(s) = inbox_service(c).filter(|s| sys(s)) {
-            c.driver = Some(format!("built into Windows ({s})"));
-            c.services.push(s.into());
-        } else if let Some(i) = installed.iter().find(|i| inf_matches(&i.text, &c.ids)) {
-            c.driver = Some(format!("already installed in that Windows ({})", name(&i.path)));
+        let oem = |i: &Inf| name(&i.path).to_ascii_lowercase().starts_with("oem");
+        if by_class(c) {
+            let s = inbox_services(c);
+            c.driver = Some(format!("built into Windows ({})", s.join(", ")));
+            c.services = s.iter().map(|s| s.to_string()).collect();
+        } else if let Some(i) = infs_for(&installed, &c.ids).into_iter().find(|i| oem(i) || inf_services(&i.text).iter().any(|s| sys(s))) {
+            c.driver = Some(format!("{} ({})", if oem(i) { "already installed in that Windows" } else { "built into Windows" }, name(&i.path)));
             c.services = inf_services(&i.text);
         }
         // The drivers folder may hold a newer one; it is added either way.
-        if let Some(i) = folder_infs.iter().find(|i| inf_matches(&i.text, &c.ids)) {
+        if let Some(i) = infs_for(&folder_infs, &c.ids).first() {
             if c.driver.is_none() {
                 c.driver = Some(format!("from the drivers folder ({}), added now", i.path.display()));
             }
@@ -623,6 +647,30 @@ pub fn prepare_for_hardware(prep: &HwPrep, ui: &dyn JobUi) -> Result<String, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn controller(ids: &[&str]) -> Controller {
+        Controller { desc: String::new(), hwid: String::new(), ids: ids.iter().map(|s| s.to_string()).collect(), kind: String::new(), driver: None, services: Vec::new() }
+    }
+
+    #[test]
+    fn inbox_drivers_by_class() {
+        assert_eq!(inbox_services(&controller(&["pci\\ven_8086&dev_7111", "pci\\cc_0101"])), ["intelide", "atapi"]);
+        assert_eq!(inbox_services(&controller(&["pci\\cc_0101"])), ["pciide", "atapi"]);
+        assert!(inbox_services(&controller(&["pci\\cc_0104"])).is_empty());
+    }
+
+    #[test]
+    fn a_storage_driver_goes_before_an_extension() {
+        let inf = |name: &str, class: &str| Inf {
+            path: name.into(),
+            text: format!("[version]\nclass={class}\n%a% = b, pci\\ven_8086&dev_282a&cc_0104\naddservice = iastoravc, 0x2, s\n"),
+        };
+        let infs = [inf("ext.inf", "extension"), inf("iastorav.inf", "scsiadapter")];
+        let ids = vec!["pci\\ven_8086&dev_282a&cc_0104".to_string()];
+        assert_eq!(infs_for(&infs, &ids).iter().map(|i| i.path.to_str().unwrap()).collect::<Vec<_>>(), ["iastorav.inf"]);
+        assert_eq!(infs_for(&infs[..1], &ids).len(), 1);
+        assert!(infs_for(&infs, &["pci\\ven_1".to_string()]).is_empty());
+    }
 
     #[test]
     fn inf_parsing() {

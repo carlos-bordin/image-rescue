@@ -79,9 +79,30 @@ pub fn register() {
     unsafe { RegisterClassExW(&wc) };
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Plain,
+    Three,
+    Stop,
+}
+
 thread_local! {
     /// The open question of `ask3`, so that it can be taken back.
     static OPEN: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
+    /// The open question of `ask_stop`.
+    static STOP: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+/// Closes an open `ask_stop` question: the job it is about has ended.
+pub fn dismiss_stop() {
+    let h = STOP.replace(std::ptr::null_mut());
+    if !h.is_null() {
+        unsafe {
+            // Now, not when its loop ends: the end of the job may open the next question.
+            EnableWindow(GetWindow(h, GW_OWNER), 1);
+            DestroyWindow(h);
+        }
+    }
 }
 
 /// Closes an open `ask3` question without an answer (it no longer matters).
@@ -94,15 +115,21 @@ pub fn dismiss() {
 
 /// Asks and waits. Closing the window or Esc = no; "no" has the keyboard focus.
 pub fn ask(owner: HWND, a: &Ask) -> bool {
-    question(owner, a, false) == Some(true)
+    question(owner, a, Kind::Plain) == Some(true)
+}
+
+/// Like `ask`, about the running job: `dismiss_stop` closes it.
+pub fn ask_stop(owner: HWND, a: &Ask) -> bool {
+    question(owner, a, Kind::Stop) == Some(true)
 }
 
 /// Like `ask`, but closing the window is no answer (None), and `dismiss` closes it.
 pub fn ask3(owner: HWND, a: &Ask) -> Option<bool> {
-    question(owner, a, true)
+    question(owner, a, Kind::Three)
 }
 
-fn question(owner: HWND, a: &Ask, open: bool) -> Option<bool> {
+fn question(owner: HWND, a: &Ask, kind: Kind) -> Option<bool> {
+    let open = kind == Kind::Three;
     let s = dpi_scale(owner);
     let px = |v: f32| (v * s).round() as i32;
     let f = theme::fonts(s);
@@ -168,6 +195,9 @@ fn question(owner: HWND, a: &Ask, open: bool) -> Option<bool> {
         if open {
             OPEN.set(h);
         }
+        if kind == Kind::Stop {
+            STOP.set(h);
+        }
         EnableWindow(owner, 0);
         ShowWindow(h, SW_SHOW);
         SetFocus(no);
@@ -180,6 +210,9 @@ fn question(owner: HWND, a: &Ask, open: bool) -> Option<bool> {
         }
         if open {
             OPEN.set(std::ptr::null_mut());
+        }
+        if kind == Kind::Stop {
+            STOP.set(std::ptr::null_mut());
         }
         EnableWindow(owner, 1);
         SetForegroundWindow(owner);

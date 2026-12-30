@@ -578,6 +578,7 @@ pub fn trying_damaged() -> Option<(imgcore::DamageStatus, Arc<imgcore::Damage>)>
 
 fn on_done(kind: JobKind, r: Result<String, String>) {
     ask::dismiss();
+    ask::dismiss_stop();
     let offer = HW_OFFER.lock().unwrap().take();
     let quiet = kind == JobKind::Drivers && r.is_ok();
     let ok = r.is_ok();
@@ -1600,7 +1601,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some(k) if !can_stop(k) => info(hwnd, "Please wait for the current task to finish."),
                 Some(k) => {
                     let (title, body, _) = stop_question(k);
-                    if ask(hwnd, &Ask { title, body, warnings: &[], yes: "Stop and close", no: "Keep running", danger: true }) {
+                    if ask::ask_stop(hwnd, &Ask { title, body, warnings: &[], yes: "Stop and close", no: "Keep running", danger: true }) {
                         let running = with_app(|a| {
                             if let Some(j) = &mut a.job {
                                 j.cancel.store(true, Ordering::Relaxed);

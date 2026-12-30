@@ -514,10 +514,10 @@ pub fn act_cancel(hwnd: HWND) {
         }
     }
     let (title, body, yes) = stop_question(kind);
-    if ask(hwnd, &Ask { title, body, warnings: &[], yes, no: "Keep running", danger: true }) {
+    if ask::ask_stop(hwnd, &Ask { title, body, warnings: &[], yes, no: "Keep running", danger: true }) {
         with_app(|a| {
             if let Some(j) = &a.job {
-                // Another job cannot have started meanwhile: this window was blocked.
+                // The same job: the question goes away when its job ends (`dismiss_stop`).
                 j.cancel.store(true, Ordering::Relaxed);
                 append_line(a.c.log, "cancelling...");
                 set_text(a.c.detail, "Stopping...");

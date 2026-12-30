@@ -431,6 +431,29 @@ fn masked_write_pass_equals_plain_and_hash_readback_passes() {
     assert!(st.compared > 0);
 }
 
+/// BIOS startup code adds the partition start kept in its boot sector.
+#[test]
+fn a_moved_mbr_partition_gets_its_new_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut disk = mbr_disk(32 * MIB, &[(MIB, 8 * MIB, 7), (9 * MIB, 8 * MIB, 7)]);
+    let at = 9 * MIB as usize;
+    disk[at + 3..at + 11].copy_from_slice(b"NTFS    ");
+    disk[at + 0x1C..at + 0x20].copy_from_slice(&((9 * MIB / 512) as u32).to_le_bytes());
+    disk[at + 510..at + 512].copy_from_slice(&[0x55, 0xAA]);
+    let img = image_of(&disk, 512, dir.path());
+    let mut plan = layout_of(&img).unwrap().plan_with(48 * MIB, Some(1)).unwrap();
+    plan.move_boot_sectors(512, &mut |o, l| img.read_disk_range(o, l));
+    let new = plan.target_parts[1].1 as usize;
+    assert!(new > at);
+    let t = dir.path().join("moved.bin");
+    let mut fs = FileSink::create(&t, 48 * MIB).unwrap();
+    img.restore(&mut RemapSink::new(&mut fs, &plan), &RestoreOptions::default(), &mut |_, _| {}).unwrap();
+    let out = std::fs::read(&t).unwrap();
+    assert_eq!(out[new + 0x1C..new + 0x20], ((new / 512) as u32).to_le_bytes());
+    let len = 8 * MIB as usize;
+    assert!(out[new..new + 0x1C] == disk[at..at + 0x1C] && out[new + 0x20..new + len] == disk[at + 0x20..at + len]);
+}
+
 /// A disk without partitions in its table: nothing may be left out without a word.
 #[test]
 fn no_partitions_in_the_table() {

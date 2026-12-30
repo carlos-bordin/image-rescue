@@ -557,6 +557,7 @@ mod tests {
                 Ok(())
             };
             let _ = files_at(&mut read, &[(4096, 8192)], &mut |_, _| true);
+            let _ = root_file_start(&mut read, "hiberfil.sys");
         }
     }
 }

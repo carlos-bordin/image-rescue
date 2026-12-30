@@ -239,8 +239,12 @@ impl MrImage {
             return Err(Error::Corrupt("Macrium image: its index is damaged (MD5 mismatch)".into()));
         }
         let image_id: String = get(&m, 512, 8)?.iter().map(|b| format!("{b:02X}")).collect();
-        let plen = *get(&m, 524, 1)?.first().unwrap() as usize;
-        let ipath = get(&m, 525, plen)?.to_vec();
+        // Length: one byte, or FF and two bytes.
+        let (head, plen) = match get(&m, 524, 1)?[0] {
+            0xff => (3, le16(get(&m, 525, 2)?, 0)),
+            n => (1, n as usize),
+        };
+        let anchor = get(&m, 524, head + plen)?.to_vec();
 
         let xs = find(&m, b"<?xml", 0).ok_or_else(|| fmt_err("backup definition missing"))?;
         let xe = find(&m, b"</backup_definition>", xs).ok_or_else(|| fmt_err("backup definition truncated"))? + 20;
@@ -364,11 +368,9 @@ impl MrImage {
 
         // Partition descriptors: each contains the image path, then 03 00 00 00 01 00 00 00,
         // 30 more bytes, the u32 record count and the 30-byte records.
-        let mut anchor = vec![plen as u8];
-        anchor.extend_from_slice(&ipath);
         let mut parts: Vec<MrPart> = Vec::new();
         let mut prev_end = xe;
-        let mut at = find(&m, &anchor, 525 + plen);
+        let mut at = find(&m, &anchor, 524 + anchor.len());
         while let Some(a) = at {
             let after = a + anchor.len();
             if get(&m, after, 8)? != [3, 0, 0, 0, 1, 0, 0, 0] {
@@ -962,6 +964,15 @@ mod tests {
         assert_eq!(h(b""), "d41d8cd98f00b204e9800998ecf8427e");
         assert_eq!(h(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
         assert_eq!(h(&vec![0u8; 65536]), "fcd6bcb56c1689fcef28b57c22475bad");
+    }
+
+    #[test]
+    fn tags_with_attributes() {
+        let x = r#"<password Type="Clear"/><aes>0</aes>"#;
+        assert_eq!(xml_tag(x, "password"), None);
+        assert_eq!(xml_tag(x, "aes").as_deref(), Some("0"));
+        assert_eq!(xml_tag(r#"<password Type="Clear">x</password>"#, "password").as_deref(), Some("x"));
+        assert_eq!(xml_tag("<passwords>y</passwords><password>x</password>", "password").as_deref(), Some("x"));
     }
 
     /// One stream exercising every token form; expected output built by hand.

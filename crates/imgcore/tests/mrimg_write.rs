@@ -116,7 +116,7 @@ fn mrdisk(size: u64) -> MrDisk {
     }
 }
 
-fn check(compression: u8) {
+fn check(compression: u8, recorded: Option<String>) {
     let d = disk();
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("t-00-00.mrimg");
@@ -126,7 +126,7 @@ fn check(compression: u8) {
         unix_time: 1_797_216_575,
         name: "t".into(),
         uuid: "975eaa8b-b58a-4b1e-a99b-3c7b6c893671".into(),
-        recorded_path: out.to_string_lossy().to_string(),
+        recorded_path: recorded.unwrap_or_else(|| out.to_string_lossy().to_string()),
         threads: 3,
         damage: None,
         cancel: None,
@@ -183,17 +183,23 @@ fn blocks_of_huge_partitions_can_be_read_back() {
     }
 }
 
+/// The path is stored with a longer length field from 255 characters on.
+#[test]
+fn write_then_read_with_a_long_path() {
+    check(1, Some(format!("C:\\{}\\t.mrimg", "x".repeat(300))));
+}
+
 #[test]
 fn write_then_read_none() {
-    check(0);
+    check(0, None);
 }
 
 #[test]
 fn write_then_read_medium() {
-    check(1);
+    check(1, None);
 }
 
 #[test]
 fn write_then_read_high() {
-    check(2);
+    check(2, None);
 }

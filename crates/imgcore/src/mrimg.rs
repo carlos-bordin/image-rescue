@@ -472,6 +472,17 @@ impl MrImage {
             if &bs[3..11] != b"NTFS    " || bs[510] != 0x55 || bs[511] != 0xAA {
                 continue;
             }
+            // As in our own backups: a valid old header must not stay on the disk.
+            let base = p.offset;
+            let mut rd = |o: u64, b: &mut [u8]| -> Result<()> {
+                Ok(src.read_at(base.checked_add(o).ok_or_else(|| fmt_err("offset overflow"))?, b)?)
+            };
+            if let Ok(Some((o, l))) = crate::ntfsmap::root_file_start(&mut rd, "hiberfil.sys") {
+                let l = l.min(64 << 10);
+                if o.checked_add(l).is_some_and(|e| e <= p.len) {
+                    add.push((base + o, vec![0u8; l as usize]));
+                }
+            }
             let Some(at) = le64(&bs, 0x28).checked_mul(SECTOR).filter(|a| a.checked_add(SECTOR).is_some_and(|e| e <= p.len)) else { continue };
             let blk = (at / p.block) as usize;
             if p.records.get(blk).is_none_or(|r| r.clen == 0) {

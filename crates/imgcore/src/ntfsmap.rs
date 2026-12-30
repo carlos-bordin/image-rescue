@@ -333,6 +333,31 @@ pub fn table_ranges(read: &mut ReadVolume) -> Result<Vec<(u64, u64)>> {
     Ok(v.mft.iter().filter_map(|m| Some((m.1?.checked_mul(v.cluster)?, m.2.checked_mul(v.cluster)?))).collect())
 }
 
+/// First piece of the file `name` in the top folder: `(volume offset, length)`. None = no such
+/// file, or its place is not in its own record.
+pub fn root_file_start(read: &mut ReadVolume, name: &str) -> Result<Option<(u64, u64)>> {
+    let v = Volume::open(read)?;
+    let Some(root) = v.read_record(read, 5) else { return Ok(None) };
+    let mut all = Vec::new();
+    for a in &attrs(&root) {
+        if a.kind == 0x90 {
+            all.extend(a.value().and_then(|b| b.get(16..)).map(entries).unwrap_or_default());
+        } else if a.kind == 0xA0 {
+            let mut b = v.read_runs(read, &a.runs().unwrap_or_default(), 64 << 20);
+            for block in b.chunks_mut(4096) {
+                if block.len() == 4096 && fix_block(block, b"INDX") {
+                    all.extend(entries(&block[24..]));
+                }
+            }
+        }
+    }
+    let Some(no) = all.iter().find(|e| e.2.eq_ignore_ascii_case(name)).map(|e| e.0) else { return Ok(None) };
+    let Some(r) = v.read_record(read, no) else { return Ok(None) };
+    // Unnamed $DATA only.
+    let runs = attrs(&r).iter().find(|a| a.kind == 0x80 && a.body[9] == 0).and_then(|a| a.runs()).unwrap_or_default();
+    Ok(runs.first().filter(|r| r.0 == 0).and_then(|r| Some((r.1?.checked_mul(v.cluster)?, r.2.checked_mul(v.cluster)?))))
+}
+
 /// The files that own the bytes in `holes` (volume offset, length; sorted, not overlapping).
 /// `progress(done, total)` returns false to stop.
 pub fn files_at(read: &mut ReadVolume, holes: &[(u64, u64)], progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<Report> {

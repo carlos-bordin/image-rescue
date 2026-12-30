@@ -386,7 +386,13 @@ pub(crate) fn command(cmd: &Command, code: Option<i32>, t: Duration, why: &str, 
 fn args_text(args: impl Iterator<Item = String>) -> String {
     let (mut out, mut secret) = (Vec::new(), false);
     for a in args {
-        let hide = std::mem::replace(&mut secret, matches!(a.to_ascii_lowercase().as_str(), "--password" | "-password" | "-recoverypassword"));
+        const SECRET: [&str; 3] = ["--password", "-password", "-recoverypassword"];
+        let low = a.to_ascii_lowercase();
+        let hide = std::mem::replace(&mut secret, SECRET.contains(&low.as_str()));
+        let a = match low.split_once('=') {
+            Some((k, _)) if SECRET.contains(&k) => format!("{}=***", &a[..k.len()]),
+            _ => a,
+        };
         out.push(if hide { "***".into() } else if a.contains(' ') || a.is_empty() { format!("\"{a}\"") } else { a });
     }
     out.join(" ")
@@ -471,6 +477,7 @@ mod tests {
         }
         let a = |s: &str| args_text(s.split(' ').map(String::from));
         assert_eq!(a("net-map x --user u --password --odd --letter Z"), "net-map x --user u --password *** --letter Z");
+        assert_eq!(a("net-map x --Password=odd --letter Z"), "net-map x --Password=*** --letter Z");
         assert_eq!(a("-unlock E: -RecoveryPassword 1234"), "-unlock E: -RecoveryPassword ***");
     }
 }

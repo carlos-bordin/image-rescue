@@ -182,7 +182,7 @@ fn positional<'a>(cmd: &str, args: &'a [String]) -> Result<Vec<&'a String>, Stri
                 return Err(format!("{a} needs a value"));
             }
         } else if a.starts_with('-') && !switches.contains(&a.as_str()) {
-            return Err(format!("'{cmd}' has no option {a} ('cimg help' lists them)"));
+            return Err(format!("'{cmd}' has no option {} ('cimg help' lists them)", a.split('=').next().unwrap_or(a)));
         } else if !a.starts_with('-') {
             out.push(a);
         }
@@ -1059,6 +1059,7 @@ mod tests {
         assert!(parse("clone 1 2 --skip-verify").is_err());
         assert_eq!(parse("net-map x --password --odd --user u").unwrap(), ["x"]);
         assert!(parse("no-such-command").is_err());
+        assert!(!parse("net-map x --password=geheim").unwrap_err().contains("geheim"));
     }
 
     /// Every option the usage text names for a command is known to it, and the other way round.

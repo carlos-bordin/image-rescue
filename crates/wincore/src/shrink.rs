@@ -543,8 +543,9 @@ pub fn restore_shrink(prep: &ShrinkPrep, readback: bool, ui: &dyn JobUi) -> JobR
         ));
     }
     ui.message(&format!("partition {} is now {}", prep.part, fmt_bytes(len)));
-    crate::vhd::detach(&vhd).map_err(|e| format!("cannot detach {}: {e}", vhd.display()))?;
-    guard.held = None;
+    if let Some(h) = guard.held.take() {
+        crate::vhd::detach_held(h).map_err(|e| format!("cannot detach {}: {e}", vhd.display()))?;
+    }
     let (h, vn) = crate::vhd::attach_read_only_temp(&vhd).map_err(|e| format!("cannot attach {} read-only: {e}", vhd.display()))?;
     guard.held = Some(h);
 

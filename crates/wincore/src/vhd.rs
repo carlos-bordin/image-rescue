@@ -129,6 +129,12 @@ fn open(path: &Path, access: VIRTUAL_DISK_ACCESS_MASK) -> io::Result<Handle> {
     Ok(Handle(h))
 }
 
+/// Detaches through the handle of `create_and_attach_temp`: while it is open Windows refuses to
+/// open the file a second time, so `detach` cannot be used.
+pub(crate) fn detach_held(h: Handle) -> io::Result<()> {
+    check(unsafe { DetachVirtualDisk(h.0, DETACH_VIRTUAL_DISK_FLAG_NONE, 0) }, "detach virtual disk")
+}
+
 /// Detaches a VHDX (needed before Hyper-V can use it).
 pub fn detach(path: &Path) -> io::Result<()> {
     let h = open(path, VIRTUAL_DISK_ACCESS_DETACH)?;

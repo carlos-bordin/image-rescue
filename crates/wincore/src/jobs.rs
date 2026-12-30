@@ -977,11 +977,13 @@ pub fn clone_disk(prep: &ClonePrep, snapshot: bool, zero_unallocated: bool, read
         log.line(&delta_result(d));
     }
     ui.message(&msg);
-    let compared = readback_verdict(rb, n, ui).inspect_err(|e| log.line(&format!("FAILED: {e}")))?;
-    if let Some(c) = compared {
-        log.line(&format!("read-back OK: {c} bytes identical"));
+    let checked = readback_verdict(rb, n, ui);
+    if let Ok(c) = &checked {
+        if let Some(c) = c {
+            log.line(&format!("read-back OK: {c} bytes identical"));
+        }
+        log.finished(d);
     }
-    log.finished(d);
     let lost = damage.lost();
     if lost.is_empty() {
         copy_warnings.extend(report_damage(&damage, &lost, &[], ui, &mut log));
@@ -998,6 +1000,17 @@ pub fn clone_disk(prep: &ClonePrep, snapshot: bool, zero_unallocated: bool, read
         let names = report_damage(&damage, &lost, &found, ui, &mut log);
         copy_warnings.extend(unreadable_line(&lost).map(|l| format!("{l}.\n{}", names.join("\n"))));
     }
+    let compared = match checked {
+        Ok(c) => c,
+        Err(e) => {
+            let mut e = if ui.cancelled() { finish_unchecked(e, d, a, prep.grow, "clone", &mut log, ui) } else { e };
+            if let Some(l) = unreadable_line(&lost) {
+                e.push_str(&format!("\nWARNING: {l}"));
+            }
+            log.line(&format!("FAILED: {e}"));
+            return Err(e);
+        }
+    };
     let grow_line = prep.grow.map(|g| grow_after(d, a, g, "clone", &mut log, ui));
     let bootrefs = remap_boot_refs(n, a, ui);
     Ok(RestoreOutcome { data_bytes: data, zero_bytes: zeros, seconds, grow: grow_line, readback: compared, bootrefs, boot: post_boot_check(n, ui), secure_boot: post_secure_boot(n, ui), delta, copy_warnings })
@@ -1013,6 +1026,13 @@ fn grow_after(d: &DiskInfo, plan: &LayoutPlan, number: u32, what: &str, log: &mu
     ui.message(&line);
     ui.progress(Stage::Grow, 1, 1);
     line
+}
+
+/// The user stopped the read-back: the disk is written completely, so what follows a write is still done.
+fn finish_unchecked(e: String, d: &DiskInfo, plan: &LayoutPlan, grow: Option<u32>, what: &str, log: &mut Log, ui: &dyn JobUi) -> String {
+    let grow = grow.map(|g| format!("Grow: {}", grow_after(d, plan, g, what, log, ui)));
+    let refs = remap_boot_refs(d.number, plan, ui).map(|b| format!("Boot entries: {b}"));
+    [Some(e), grow, refs].into_iter().flatten().collect::<Vec<_>>().join("\n")
 }
 
 /// Feeds `extents` read from `source` into `sink` (then `finish`): Data copied, Zero as zeros,
@@ -1339,7 +1359,14 @@ pub fn restore_mrimg(prep: &MrRestorePrep, verify_first: bool, zero_unallocated:
         log.line(&delta_result(d));
     }
     ui.message(&msg);
-    let compared = readback_verdict(rb, n, ui).inspect_err(|e| log.line(&format!("FAILED: {e}")))?;
+    let compared = match readback_verdict(rb, n, ui) {
+        Ok(c) => c,
+        Err(e) => {
+            let e = if ui.cancelled() { finish_unchecked(e, d, a, prep.grow, "restore", &mut log, ui) } else { e };
+            log.line(&format!("FAILED: {e}"));
+            return Err(e);
+        }
+    };
     if let Some(c) = compared {
         log.line(&format!("read-back OK: {c} bytes identical"));
     }
@@ -1907,7 +1934,14 @@ fn restore_impl(prep: &RestorePrep, verify_first: bool, zero_unallocated: bool, 
         log.line(&delta_result(d));
     }
     ui.message(&msg);
-    let compared = readback_verdict(rb, n, ui).inspect_err(|e| log.line(&format!("FAILED: {e}")))?;
+    let compared = match readback_verdict(rb, n, ui) {
+        Ok(c) => c,
+        Err(e) => {
+            let e = if ui.cancelled() { finish_unchecked(e, d, a, prep.grow, "restore", &mut log, ui) } else { e };
+            log.line(&format!("FAILED: {e}"));
+            return Err(e);
+        }
+    };
     if let Some(c) = compared {
         log.line(&format!("read-back OK: {c} bytes identical"));
     }

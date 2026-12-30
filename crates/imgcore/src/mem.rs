@@ -2,7 +2,8 @@
 
 use std::sync::{Condvar, Mutex};
 
-/// Physical memory free right now (`None` when unknown).
+/// Memory this process can still use without paging (`None` when unknown): free physical memory,
+/// or what is left of the commit limit (`rest[1]`, ullAvailPageFile) when that is less.
 #[cfg(windows)]
 pub fn available() -> Option<u64> {
     #[repr(C)]
@@ -18,7 +19,7 @@ pub fn available() -> Option<u64> {
         fn GlobalMemoryStatusEx(m: *mut MemoryStatusEx) -> i32;
     }
     let mut m = MemoryStatusEx { length: std::mem::size_of::<MemoryStatusEx>() as u32, load: 0, total_phys: 0, avail_phys: 0, rest: [0; 5] };
-    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.avail_phys)
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.avail_phys.min(m.rest[1]))
 }
 
 #[cfg(not(windows))]

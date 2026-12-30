@@ -36,8 +36,13 @@ pub struct BitLockerPart {
     pub unlocked: bool,
 }
 
+/// Whether the first sector of an (unlocked) volume shows a file system.
+fn has_fs(boot: &[u8]) -> bool {
+    matches!(crate::analyze::detect_fs(boot), "NTFS" | "ReFS" | "exFAT" | "FAT32" | "FAT")
+}
+
 /// BitLocker partitions of disk `n` and whether each is unlocked (its volume device shows
-/// NTFS). Read-only.
+/// a file system). Read-only.
 pub fn partitions(n: u32) -> Vec<BitLockerPart> {
     let Ok(d) = query_disk(n) else { return Vec::new() };
     let Ok(mut raw) = RawDisk::open_disk(n) else { return Vec::new() };
@@ -46,13 +51,13 @@ pub fn partitions(n: u32) -> Vec<BitLockerPart> {
     let mut out = Vec::new();
     for p in &d.partitions {
         let mut b = vec![0u8; 512.max(sector as usize)];
-        if p.len < b.len() as u64 || raw.read_at(p.offset, &mut b).is_err() || &b[3..11] != b"-FVE-FS-" {
+        if p.len < b.len() as u64 || raw.read_at(p.offset, &mut b).is_err() || crate::analyze::detect_fs(&b) != "BitLocker" {
             continue;
         }
         let volume = vols.iter().find(|v| v.offset == p.offset && v.len == p.len).map(|v| v.guid_path.trim_end_matches('\\').to_string());
         let unlocked = volume.as_deref().is_some_and(|path| {
             let mut s = vec![0u8; sector as usize];
-            RawDisk::open_path(path, sector as u64, sector).and_then(|mut v| v.read_at(0, &mut s)).is_ok_and(|_| &s[3..11] == b"NTFS    ")
+            RawDisk::open_path(path, sector as u64, sector).and_then(|mut v| v.read_at(0, &mut s)).is_ok_and(|_| has_fs(&s))
         });
         out.push(BitLockerPart { number: p.number, len: p.len, volume, unlocked });
     }
@@ -97,7 +102,7 @@ pub fn unlock(volume: &str, key: &str) -> Result<(), String> {
     for _ in 0..10 {
         // 4096 bytes: a whole sector on 4Kn disks too.
         let mut s = vec![0u8; 4096];
-        if RawDisk::open_path(&target[..target.len() - 1], 4096, 4096).and_then(|mut v| v.read_at(0, &mut s)).is_ok_and(|_| &s[3..11] == b"NTFS    ") {
+        if RawDisk::open_path(&target[..target.len() - 1], 4096, 4096).and_then(|mut v| v.read_at(0, &mut s)).is_ok_and(|_| has_fs(&s)) {
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(300));

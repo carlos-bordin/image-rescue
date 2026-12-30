@@ -399,6 +399,11 @@ pub(crate) fn detect_fs(boot: &[u8]) -> &'static str {
         if &boot[3..11] == b"-FVE-FS-" {
             return "BitLocker";
         }
+        // BitLocker To Go: looks like FAT32 to old systems.
+        const TO_GO: [u8; 16] = [0x3B, 0xD6, 0x67, 0x49, 0x29, 0x2E, 0xD8, 0x4A, 0x83, 0x99, 0xF6, 0xA3, 0x39, 0xE3, 0xD0, 0x01];
+        if boot.get(424..440) == Some(&TO_GO[..]) {
+            return "BitLocker";
+        }
         if &boot[3..11] == b"EXFAT   " {
             return "exFAT";
         }
@@ -554,13 +559,18 @@ pub fn plan_disk(disk: &DiskInfo, opts: &PlanOptions, ui: &dyn JobUi) -> io::Res
             *f = "unknown";
             continue;
         }
-        let unlocked = vol_of(p).is_some_and(|v| {
+        let seen = vol_of(p).and_then(|v| {
             let path = v.guid_path.trim_end_matches('\\');
             let mut b = vec![0u8; sector as usize];
-            RawDisk::open_path(path, sector as u64, sector)
-                .and_then(|mut d| d.read_at(0, &mut b))
-                .is_ok_and(|_| &b[3..11] == b"NTFS    ")
+            RawDisk::open_path(path, sector as u64, sector).and_then(|mut d| d.read_at(0, &mut b)).ok().map(|_| detect_fs(&b))
         });
+        if let Some(inner @ ("ReFS" | "exFAT" | "FAT32" | "FAT")) = seen {
+            return Err(io::Error::other(format!(
+                "partition {} is an unlocked BitLocker drive with {inner} on it. Only NTFS can be copied from BitLocker drives: turn BitLocker off for it first",
+                p.number
+            )));
+        }
+        let unlocked = seen == Some("NTFS");
         if !unlocked {
             return Err(io::Error::other(if crate::pe::is_winpe() {
                 format!("partition {} is BitLocker-encrypted and locked. Unlock it with its recovery key first (\"Back up disk...\" asks for it)", p.number)
@@ -1078,6 +1088,15 @@ mod tests {
             Ok(())
         };
         assert_eq!(logical_tables(4000 * 512, 512, &mut read).unwrap(), vec![100 * 512, 2100 * 512]);
+    }
+
+    #[test]
+    fn bitlocker_to_go_is_not_fat32() {
+        let mut b = vec![0u8; 512];
+        b[82..90].copy_from_slice(b"FAT32   ");
+        assert_eq!(detect_fs(&b), "FAT32");
+        b[424..440].copy_from_slice(&[0x3B, 0xD6, 0x67, 0x49, 0x29, 0x2E, 0xD8, 0x4A, 0x83, 0x99, 0xF6, 0xA3, 0x39, 0xE3, 0xD0, 0x01]);
+        assert_eq!(detect_fs(&b), "BitLocker");
     }
 
     struct Flaky(Vec<u64>);

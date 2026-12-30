@@ -61,6 +61,8 @@ pub(crate) fn disks_of_path(path: &Path) -> io::Result<Vec<u32>> {
             (ok != 0).then_some(sn)
         };
         match serial(&mount) {
+            // The rescue environment shares nothing itself; PCs restored from one image have equal serials.
+            Some(_) if crate::pe::is_winpe() && !m.starts_with(r"\\?\") && !m.starts_with(r"\\.\") => return Ok(Vec::new()),
             Some(sn) => {
                 let mut disks = Vec::new();
                 for (guid, ext) in all_volumes() {

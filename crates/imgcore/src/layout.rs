@@ -115,6 +115,10 @@ fn bad(msg: impl Into<String>) -> Error {
     Error::Format(msg.into())
 }
 
+fn signed(v: u64) -> Result<i64> {
+    i64::try_from(v).map_err(|_| bad("disk too large"))
+}
+
 impl SourceLayout {
     /// Parses the partition table. `read(offset, len)` returns source-disk bytes.
     pub fn parse(
@@ -182,7 +186,8 @@ impl SourceLayout {
             return Err(bad("unsupported GPT entry geometry"));
         }
         let es = (n * esz).div_ceil(sector);
-        let entries = read(entry_lba * sector, (es * sector) as usize)?;
+        let entries_at = entry_lba.checked_mul(sector).ok_or_else(|| bad("the GPT entries have an impossible place"))?;
+        let entries = read(entries_at, (es * sector) as usize)?;
         if crc32fast::hash(&entries[..(n * esz) as usize]) != le32(&h, 88) {
             return Err(bad("GPT partition entry array CRC mismatch"));
         }
@@ -196,10 +201,13 @@ impl SourceLayout {
             if last < first {
                 return Err(bad(format!("GPT entry {} has last < first", i + 1)));
             }
+            // The end fits in a u64 for every partition from here on.
+            let end = last.checked_add(1).and_then(|e| e.checked_mul(sector)).ok_or_else(|| bad(format!("GPT entry {} has an impossible place", i + 1)))?;
+            let offset = first * sector;
             parts.push(Part {
                 number: i as u32 + 1,
-                offset: first * sector,
-                len: (last - first + 1) * sector,
+                offset,
+                len: end - offset,
                 type_raw: e[0..16].try_into().unwrap(),
             });
         }
@@ -208,6 +216,23 @@ impl SourceLayout {
 
     fn parts_end(&self) -> u64 {
         self.parts.iter().map(|p| p.offset + p.len).max().unwrap_or(0)
+    }
+
+    /// Refuses partitions that end after the disk: how much must be kept is then not known.
+    fn check_inside(&self) -> Result<()> {
+        match self.parts.iter().find(|p| p.offset + p.len > self.disk_size) {
+            Some(p) => Err(bad(format!("partition {} ends after the end of the source disk: use a target of the same size", p.number))),
+            None => Ok(()),
+        }
+    }
+
+    /// Refuses partitions that overlap `gp`: what lies after `gp` moves, what lies before it stays.
+    fn check_apart(&self, gp: &Part) -> Result<()> {
+        let end = gp.offset + gp.len;
+        match self.parts.iter().any(|p| p.number != gp.number && p.offset < end && p.offset + p.len > gp.offset) {
+            true => Err(bad("partitions overlap")),
+            false => Ok(()),
+        }
     }
 
     /// End of the usable area on a target of `target_size` bytes (before the backup GPT), and
@@ -219,11 +244,9 @@ impl SourceLayout {
             Scheme::Gpt => {
                 let h = &self.gpt_header;
                 let es = (le32(h, 80) as u64 * le32(h, 84) as u64).div_ceil(s);
-                let last_lba = target_size / s - 1;
-                let backup_entries = last_lba
-                    .checked_sub(es + 1)
-                    .ok_or_else(|| bad("target too small for a GPT"))?
-                    + 1;
+                let small = || bad("target too small for a GPT");
+                let last_lba = (target_size / s).checked_sub(1).ok_or_else(small)?;
+                let backup_entries = last_lba.checked_sub(es + 1).ok_or_else(small)? + 1;
                 ((backup_entries) * s, Some((last_lba, backup_entries)))
             }
         })
@@ -234,21 +257,20 @@ impl SourceLayout {
     pub fn shrink_room(&self, target_size: u64, part: u32) -> Result<u64> {
         const ALIGN: i64 = 1 << 20;
         let gp = self.parts.iter().find(|p| p.number == part).ok_or_else(|| bad(format!("no partition {part}")))?;
+        self.check_inside()?;
         let grow_end = gp.offset + gp.len;
         let (area_end, _) = self.usable_end(target_size)?;
         let later: Vec<&Part> = self.parts.iter().filter(|p| p.offset >= grow_end).collect();
-        if self.parts.iter().any(|p| p.offset > gp.offset && p.offset < grow_end) {
-            return Err(bad("partitions overlap"));
-        }
+        self.check_apart(gp)?;
         let limit = match later.iter().map(|p| p.offset).min() {
-            None => area_end as i64,
+            None => signed(area_end)?,
             Some(next) => {
-                let end = self.parts_end() as i64;
-                let delta = (area_end as i64 - end).div_euclid(ALIGN) * ALIGN;
-                next as i64 + delta
+                let end = signed(self.parts_end())?;
+                let delta = (signed(area_end)? - end).div_euclid(ALIGN) * ALIGN;
+                signed(next)? + delta
             }
         };
-        let room = (limit - gp.offset as i64).div_euclid(ALIGN) * ALIGN;
+        let room = (limit - signed(gp.offset)?).div_euclid(ALIGN) * ALIGN;
         if room <= 0 {
             return Err(bad(format!("the partitions after partition {part} alone do not fit on the target")));
         }
@@ -312,8 +334,8 @@ impl SourceLayout {
                 }
             }
         }
+        self.check_inside()?;
         let end = self.parts_end();
-        let signed = |v: u64| i64::try_from(v).map_err(|_| bad("disk too large"));
         // End of the usable area on the target.
         let (area_end, gpt_geo) = self.usable_end(target_size)?;
         if end > area_end && grow.is_none() {
@@ -334,9 +356,7 @@ impl SourceLayout {
                 .find(|p| p.number == g)
                 .ok_or_else(|| bad(format!("no partition {g} to grow")))?;
             grow_end = gp.offset + gp.len;
-            if self.parts.iter().any(|p| p.offset > gp.offset && p.offset < grow_end) {
-                return Err(bad("partitions overlap"));
-            }
+            self.check_apart(gp)?;
             if self.scheme == Scheme::Mbr
                 && self.parts.iter().any(|p| matches!(p.type_raw[0], 0x05 | 0x0F | 0x85))
             {

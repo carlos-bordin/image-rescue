@@ -123,7 +123,7 @@ fn with_gaps(parts: Vec<PartView>, size: u64) -> Vec<PartView> {
         if p.offset.saturating_sub(at) >= MIN_GAP {
             out.push(gap(at, p.offset - at));
         }
-        at = at.max(p.offset + p.len);
+        at = at.max(p.offset.saturating_add(p.len));
         out.push(p);
     }
     if size.saturating_sub(at) >= MIN_GAP {

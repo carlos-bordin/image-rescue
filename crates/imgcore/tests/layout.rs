@@ -483,3 +483,87 @@ fn no_table_at_all() {
     let img = image_of(&gpt, 512, dir.path());
     assert!(layout_of(&img).is_err());
 }
+
+/// The GPT of `disk` with new places for its partitions (first and last sector), CRCs right.
+fn with_entries(disk: &[u8], places: &[(u64, u64)]) -> Vec<u8> {
+    let mut d = disk.to_vec();
+    for (i, (first, last)) in places.iter().enumerate() {
+        d[1024 + i * 128 + 32..][..8].copy_from_slice(&first.to_le_bytes());
+        d[1024 + i * 128 + 40..][..8].copy_from_slice(&last.to_le_bytes());
+    }
+    fix_crcs(&mut d);
+    d
+}
+
+fn fix_crcs(d: &mut [u8]) {
+    let c = crc32fast::hash(&d[1024..1024 + 128 * 128]);
+    d[512 + 88..512 + 92].copy_from_slice(&c.to_le_bytes());
+    d[512 + 16..512 + 20].fill(0);
+    let c = crc32fast::hash(&d[512..512 + 92]);
+    d[512 + 16..512 + 20].copy_from_slice(&c.to_le_bytes());
+}
+
+fn parse(d: &[u8]) -> imgcore::Result<SourceLayout> {
+    SourceLayout::parse(512, d.len() as u64, &mut |o, n| {
+        let o = usize::try_from(o).unwrap_or(usize::MAX);
+        d.get(o..o.saturating_add(n)).map(|b| b.to_vec()).ok_or_else(|| Error::Format("outside the disk".into()))
+    })
+}
+
+#[test]
+fn a_partition_with_wrapping_sector_numbers_is_refused() {
+    let d = gpt_disk(64 * MIB, 512, &[(MIB, 40 * MIB, BASIC)], false);
+    // Modulo 2^64 bytes this is a partition of 1 MiB, which would fit on 8 MiB.
+    let far = with_entries(&d, &[(2048, (1 << 55) + 4095)]);
+    assert!(parse(&far).and_then(|l| l.plan(8 * MIB)).is_err());
+}
+
+#[test]
+fn a_partition_that_ends_after_the_disk_needs_a_target_of_the_same_size() {
+    let d = with_entries(&gpt_disk(16 * MIB, 512, &[(MIB, 4 * MIB, BASIC)], false), &[(2048, 40 * 2048)]);
+    let l = parse(&d).unwrap();
+    assert!(l.plan(16 * MIB).is_ok(), "an exact copy needs no plan");
+    assert!(l.plan(64 * MIB).is_err());
+    assert!(l.shrink_room(12 * MIB, 1).is_err());
+}
+
+/// Whatever a table with right checksums says: no wrap (tests are built with overflow checks),
+/// and a plan only for partitions that lie inside both disks.
+#[test]
+fn changed_tables_never_give_a_plan_outside_the_disk() {
+    const ODD: [u64; 9] = [0, 1, 0xffff_ffff, 1 << 32, 1 << 54, 1 << 55, 1 << 63, u64::MAX - 1, u64::MAX];
+    let size = 8 * MIB;
+    let good = gpt_disk(size, 512, &[(MIB, MIB, BASIC), (2 * MIB, 2 * MIB, BASIC), (5 * MIB, MIB, BASIC)], false);
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let mut num = |below: u64| u64::from_le_bytes(rng.bytes(8).try_into().unwrap()) % below;
+    let mut planned = 0;
+    for _ in 0..20_000 {
+        let mut d = good[..34 * 512].to_vec();
+        for _ in 0..1 + num(3) {
+            // A field of an entry (first, last) or of the header (from MyLBA to the entry size).
+            let at = if num(3) > 0 { 1024 + num(3) * 128 + 32 + num(2) * 8 } else { 512 + 24 + num(8) * 8 } as usize;
+            let v = match num(3) {
+                0 => num(16384),
+                1 => ODD[num(9) as usize],
+                _ => ODD[num(9) as usize].wrapping_add(num(16384)),
+            };
+            d[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        fix_crcs(&mut d);
+        let read = &mut |o: u64, n: usize| {
+            let o = usize::try_from(o).unwrap_or(usize::MAX);
+            d.get(o..o.saturating_add(n)).map(|b| b.to_vec()).ok_or_else(|| Error::Format("outside".into()))
+        };
+        let Ok(l) = SourceLayout::parse(512, size, read) else { continue };
+        for target in [0, 512, 4 * MIB, 16 * MIB] {
+            let _ = l.shrink_room(target, 1);
+            for grow in [None, Some(1), Some(2)] {
+                let Ok(p) = l.plan_with(target, grow) else { continue };
+                planned += 1;
+                assert!(l.parts.iter().all(|p| p.offset + p.len <= size));
+                assert!(p.target_parts.iter().all(|&(_, o, n)| o + n <= target), "{:?}", p.target_parts);
+            }
+        }
+    }
+    assert!(planned > 1000, "only {planned} plans: the test reaches too little");
+}

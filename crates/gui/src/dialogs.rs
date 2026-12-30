@@ -409,7 +409,7 @@ impl ConfirmRestore {
         unsafe { ShowWindow(self.typed, if ok && self.need_typed { SW_SHOW } else { SW_HIDE }) };
         set_text(
             self.typed_label,
-            if self.need_typed { REAL_DISK } else { "" },
+            if ok && self.need_typed { REAL_DISK } else { "" },
         );
         enable(self.ok, (ok && self.typed_ok()) || self.shrink);
         set_text(

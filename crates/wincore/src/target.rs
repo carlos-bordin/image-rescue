@@ -599,14 +599,15 @@ impl SectorDevice for DiskTarget {
 
 const IOCTL_DISK_GET_DRIVE_LAYOUT_EX: u32 = 0x0007_0050;
 
-/// The disk with the number of `expected` now; an error when that number names another disk.
-fn still_there(expected: &DiskInfo) -> Result<DiskInfo, String> {
+/// Opens the disk of `expected` for writing; the identity is checked on that same handle.
+fn open_same(expected: &DiskInfo) -> Result<(Handle, DiskInfo), String> {
     let n = expected.number;
-    let now = query_disk(n).map_err(|e| format!("cannot re-check disk {n}: {e}"))?;
+    let h = open(&disk_path(n), GENERIC_READ | GENERIC_WRITE, 0).map_err(|e| format!("cannot open disk {n}: {e}"))?;
+    let now = query_handle(&h, n).map_err(|e| format!("cannot re-check disk {n}: {e}"))?;
     if !now.same_device(expected) {
         return Err(format!("disk {n} is no longer the target disk; not changing it"));
     }
-    Ok(now)
+    Ok((h, now))
 }
 
 /// Changes the GPT type of the partition at `offset` on disk `expected.number` (identity
@@ -615,8 +616,7 @@ fn still_there(expected: &DiskInfo) -> Result<DiskInfo, String> {
 pub fn set_gpt_type(expected: &DiskInfo, offset: u64, ty: GUID) -> Result<(), String> {
     use windows_sys::Win32::System::Ioctl::*;
     let n = expected.number;
-    still_there(expected)?;
-    let h = open(&disk_path(n), GENERIC_READ | GENERIC_WRITE, 0).map_err(|e| format!("cannot open disk {n}: {e}"))?;
+    let (h, _) = open_same(expected)?;
     let mut cur = vec![0u8; 64 * 1024];
     ioctl(&h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut cur).map_err(|e| e.to_string())?;
     let li = unsafe { &*(cur.as_ptr() as *const DRIVE_LAYOUT_INFORMATION_EX) };
@@ -704,7 +704,7 @@ pub fn volume_now(n: u32, offset: u64) -> Option<String> {
 /// Returns a one-line result; `Err` explains why it was skipped.
 pub fn extend_partition(expected: &DiskInfo, offset: u64) -> Result<String, String> {
     let n = expected.number;
-    let now = still_there(expected)?;
+    let (h, now) = open_same(expected)?;
     let manual = format!("extend it later in Disk Management (Extend Volume) or with diskpart (disk {n}, partition at {offset})");
     let part = now
         .partitions
@@ -713,7 +713,6 @@ pub fn extend_partition(expected: &DiskInfo, offset: u64) -> Result<String, Stri
         .cloned()
         .ok_or_else(|| format!("no partition at offset {offset} on disk {n}; {manual}"))?;
     let cur_end = part.offset + part.len;
-    let h = open(&disk_path(n), GENERIC_READ | GENERIC_WRITE, 0).map_err(|e| format!("cannot open disk {n}: {e}; {manual}"))?;
     let limit = now
         .partitions
         .iter()
@@ -859,8 +858,7 @@ pub fn mbr_active(n: u32) -> io::Result<Option<u64>> {
 pub fn set_mbr_active(expected: &DiskInfo, offset: u64) -> Result<(), String> {
     use windows_sys::Win32::System::Ioctl::*;
     let n = expected.number;
-    still_there(expected)?;
-    let h = open(&disk_path(n), GENERIC_READ | GENERIC_WRITE, 0).map_err(|e| format!("cannot open disk {n}: {e}"))?;
+    let (h, _) = open_same(expected)?;
     let mut cur = vec![0u8; 64 * 1024];
     ioctl(&h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut cur).map_err(|e| e.to_string())?;
     let li = unsafe { &*(cur.as_ptr() as *const DRIVE_LAYOUT_INFORMATION_EX) };

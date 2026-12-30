@@ -182,8 +182,22 @@ fn find(h: &[u8], n: &[u8], from: usize) -> Option<usize> {
     h[from..].windows(n.len()).position(|w| w == n).map(|p| p + from)
 }
 
+/// Text of the first `<t ...>` element; None when there is none or it is `<t/>`.
 fn xml_tag(xml: &str, t: &str) -> Option<String> {
-    xml.split(&format!("<{t}>")).nth(1).and_then(|s| s.split('<').next()).map(|s| s.trim().to_string())
+    let open = format!("<{t}");
+    let mut rest = xml;
+    loop {
+        rest = &rest[rest.find(&open)? + open.len()..];
+        // Not a longer name that starts the same.
+        if !rest.starts_with(|c: char| c == '>' || c == '/' || c.is_ascii_whitespace()) {
+            continue;
+        }
+        let end = rest.find('>')?;
+        if rest[..end].ends_with('/') {
+            return None;
+        }
+        return rest[end + 1..].split('<').next().map(|s| s.trim().to_string());
+    }
 }
 
 impl MrImage {

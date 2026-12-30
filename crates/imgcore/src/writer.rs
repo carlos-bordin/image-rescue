@@ -311,6 +311,10 @@ pub fn create_image(
             }
             pending.insert(d.pack_id, d);
             while let Some(d) = pending.remove(&next) {
+                // Many packs can wait here for a slow one.
+                if cancel_w.as_ref().is_some_and(|c| c.load(Relaxed)) {
+                    return Err(Error::Invalid("cancelled".into()));
+                }
                 let off = rw.write_record(KIND_PACK, 0, &[&d.head_and_table, &d.compressed])?;
                 dir.push(PackDirEntry {
                     pack_id: d.pack_id,

@@ -20,7 +20,7 @@
 use crate::disk::query_disk;
 use crate::jobs::{JobUi, Stage};
 use crate::target::{check_target, volume_at, CheckOptions, TargetCheck};
-use crate::wim::{find_windows, run, TempLetter};
+use crate::wim::{find_windows, run, unseen_note, TempLetter};
 use std::path::{Path, PathBuf};
 
 /// Inbox services switched to boot start in every case (cheap, harmless when unused).
@@ -423,6 +423,7 @@ pub fn prepare_hw(n: u32, drivers: Option<&Path>, allow_physical: bool) -> Resul
         None => Vec::new(),
     };
     let (wins, closed) = find_windows(&prep.check.disk);
+    prep.warnings.extend(unseen_note(&closed));
     prep.closed = closed;
     let w = match wins.as_slice() {
         [one] => *one,
@@ -570,8 +571,7 @@ pub fn boot_check(n: u32, allow_physical: bool) -> Result<Option<Vec<String>>, S
         return Err(prep.check.refusals.join("; "));
     }
     if prep.no_windows {
-        let locked = crate::bitlocker::partitions(n).into_iter().filter(|p| !p.unlocked).map(|p| format!("partition {} is locked by BitLocker", p.number));
-        return nothing_found(prep.closed.into_iter().chain(locked).collect());
+        return nothing_found(prep.closed);
     }
     let w = prep.windows.ok_or_else(|| prep.problems.join("; "))?;
     if let Some(e) = prep.unlisted {

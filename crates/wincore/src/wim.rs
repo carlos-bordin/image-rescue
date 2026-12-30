@@ -9,6 +9,7 @@ use crate::disk::{query_disk, DiskInfo, Style};
 use crate::handle::wide;
 use crate::{console_text, system32};
 use crate::jobs::{fmt_bytes, JobUi, Stage};
+use imgcore::BlockSource;
 use crate::target::{check_target, set_gpt_type, volume_at, CheckOptions, DiskTarget, TargetCheck, BUS_FILE_BACKED_VIRTUAL};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -498,9 +499,10 @@ const DATA_TYPE_STR: &str = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7";
 pub fn prepare_boot_repair(disk: u32, allow_physical: bool) -> Result<BootRepairPrep, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let d = query_disk(disk).map_err(|e| format!("cannot open disk {disk}: {e}"))?;
-    let check = check_target(disk, &exe, d.sector_size, &mut |_| Ok(Vec::new()), &CheckOptions { allow_physical })
+    let mut check = check_target(disk, &exe, d.sector_size, &mut |_| Ok(Vec::new()), &CheckOptions { allow_physical })
         .map_err(|e| format!("cannot check disk {disk}: {e}"))?;
     let mut problems = Vec::new();
+    let mut notes = Vec::new();
     let d = &check.disk;
     let bios = d.style == Style::Mbr;
     if !bios && d.style != Style::Gpt {
@@ -511,14 +513,27 @@ pub fn prepare_boot_repair(disk: u32, allow_physical: bool) -> Result<BootRepair
         let esps: Vec<u64> = d.partitions.iter().filter(|p| p.type_guid.eq_ignore_ascii_case(ESP_TYPE_STR)).map(|p| p.offset).collect();
         match esps[..] {
             [one] => esp = Some(one),
-            [] => problems.push("no EFI system partition on this disk".into()),
+            // A refused disk is not looked into any further (see below).
+            [] if !check.refusals.is_empty() => problems.push("no EFI system partition on this disk".into()),
+            [] => match choose_left_esp(&look_for_left_esp(d)) {
+                Ok((number, offset)) => {
+                    esp = Some(offset);
+                    notes.push(format!(
+                        "partition {number} holds the Windows boot files but has the type of a data partition: an earlier \"Rebuild boot files\" \
+                         was probably interrupted. It becomes the EFI system partition again."
+                    ));
+                }
+                Err(e) => problems.push(e),
+            },
             _ => problems.push("more than one EFI system partition on this disk".into()),
         }
     }
     let mut windows = None;
     // A refused disk (e.g. this computer's own) is not probed: no temporary drive letters there.
     if check.refusals.is_empty() {
-        match windows_partitions(d)[..] {
+        let (wins, closed) = find_windows(d);
+        notes.extend(unseen_note(&closed));
+        match wins[..] {
             [one] => windows = Some(one),
             [] => problems.push("no partition with a Windows folder (Windows\\System32\\config\\SYSTEM) on this disk".into()),
             _ => problems.push("more than one Windows installation on this disk; repair it with bcdboot by hand".into()),
@@ -530,16 +545,76 @@ pub fn prepare_boot_repair(disk: u32, allow_physical: bool) -> Result<BootRepair
             esp = crate::target::mbr_active(disk).ok().flatten().filter(fs_ok).or(windows);
         }
     }
+    check.warnings.extend(notes);
     Ok(BootRepairPrep { check, allow_physical, esp, bios, windows, problems })
 }
 
-/// Offsets of the partitions (GPT basic data, MBR NTFS) holding a Windows installation
-/// (`Windows\System32\config\SYSTEM`). Gives them temporary drive letters for a moment.
-pub(crate) fn windows_partitions(d: &DiskInfo) -> Vec<u64> {
-    find_windows(d).0
+/// What a data partition is, seen from a disk without an EFI system partition.
+#[derive(Debug)]
+enum Look {
+    /// FAT with the Windows boot manager where an EFI system partition has it.
+    BootFiles,
+    Other,
+    Unknown(String),
 }
 
-/// `windows_partitions`, and what kept a partition from being looked into.
+/// `repair_boot` marks the EFI system partition as a data partition for a moment. After a power
+/// cut it stays that way: looks into the data partitions of `d` for it (read-only; FAT ones get a
+/// temporary drive letter).
+fn look_for_left_esp(d: &DiskInfo) -> Vec<(u32, u64, Look)> {
+    let mut raw = crate::disk::RawDisk::open_disk(d.number).map_err(|e| e.to_string());
+    let mut look = |offset: u64| -> Result<Look, String> {
+        let raw = raw.as_mut().map_err(|e| e.clone())?;
+        let mut boot = vec![0u8; 512.max(d.sector_size as usize)];
+        raw.read_at(offset, &mut boot).map_err(|e| e.to_string())?;
+        if !matches!(crate::analyze::detect_fs(&boot), "FAT32" | "FAT") {
+            return Ok(Look::Other);
+        }
+        let vol = volume_at(d.number, offset).ok_or("Windows shows no volume for it")?;
+        let l = TempLetter::mount(&vol)?;
+        // Any other error than "not there" leaves the question open.
+        let there = |p: &str| Path::new(&format!("{}{p}", l.root())).try_exists().map_err(|e| e.to_string());
+        // Setup and rescue media have a `sources` folder; they are no EFI system partition.
+        let esp = there("EFI\\Microsoft\\Boot\\bootmgfw.efi")? && !there("sources\\boot.wim")?;
+        Ok(if esp { Look::BootFiles } else { Look::Other })
+    };
+    d.partitions
+        .iter()
+        .filter(|p| p.type_guid.eq_ignore_ascii_case(DATA_TYPE_STR))
+        .map(|p| (p.number, p.offset, look(p.offset).unwrap_or_else(Look::Unknown)))
+        .collect()
+}
+
+/// The one partition (number, offset) that can only be the EFI system partition an interrupted
+/// repair left behind; an error when there is none or when it is not clear.
+fn choose_left_esp(looks: &[(u32, u64, Look)]) -> Result<(u32, u64), String> {
+    let found: Vec<(u32, u64)> = looks.iter().filter(|l| matches!(l.2, Look::BootFiles)).map(|l| (l.0, l.1)).collect();
+    let unknown: Vec<String> = looks
+        .iter()
+        .filter_map(|l| match &l.2 {
+            Look::Unknown(e) => Some(format!("partition {} could not be opened: {e}", l.0)),
+            _ => None,
+        })
+        .collect();
+    match found[..] {
+        [one] if unknown.is_empty() => Ok(one),
+        _ if !unknown.is_empty() => Err(format!("no EFI system partition on this disk, and it is not clear whether one was left as a data partition: {}", unknown.join("; "))),
+        [] => Err("no EFI system partition on this disk, and no FAT partition with the Windows boot files that could be one".into()),
+        _ => Err(format!(
+            "no EFI system partition on this disk, and it is not clear which one was: partitions {} all hold Windows boot files. Set the type of the right one with diskpart",
+            found.iter().map(|f| f.0.to_string()).collect::<Vec<_>>().join(", ")
+        )),
+    }
+}
+
+/// For the summary: partitions that could not be looked into may hold another Windows.
+pub(crate) fn unseen_note(closed: &[String]) -> Option<String> {
+    (!closed.is_empty()).then(|| format!("not every partition could be searched for Windows ({}). If a Windows is there, it is not seen here.", closed.join("; ")))
+}
+
+/// Offsets of the partitions (GPT basic data, MBR NTFS) holding a Windows installation
+/// (`Windows\System32\config\SYSTEM`), and what kept a partition from being looked into. Gives
+/// them temporary drive letters for a moment.
 pub(crate) fn find_windows(d: &DiskInfo) -> (Vec<u64>, Vec<String>) {
     let mut wins = Vec::new();
     let mut closed = Vec::new();
@@ -556,6 +631,8 @@ pub(crate) fn find_windows(d: &DiskInfo) -> (Vec<u64>, Vec<String>) {
             wins.push(p.offset);
         }
     }
+    let locked = crate::bitlocker::partitions(d.number).into_iter().filter(|p| !p.unlocked);
+    closed.extend(locked.map(|p| format!("partition {} is locked by BitLocker", p.number)));
     (wins, closed)
 }
 
@@ -592,17 +669,23 @@ fn repair_bios(d: &DiskInfo, sys: u64, win: u64, ui: &dyn JobUi) -> Result<Strin
     ))
 }
 
-/// Puts the ESP type back even when bcdboot fails halfway, and takes the letter away that Windows
-/// may have given the partition (`.2`) meanwhile.
-struct EspTypeGuard<'a>(&'a DiskInfo, u64, Option<String>);
-
-impl Drop for EspTypeGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(v) = &self.2 {
-            remove_letter(v);
-        }
-        let _ = set_gpt_type(self.0, self.1, ESP_TYPE);
-    }
+/// Puts the type of the EFI system partition back with `set`, however the repair (`done`) ended;
+/// twice if need be. An error of it is never lost: the disk may not start then.
+fn type_back<T>(done: Result<T, String>, mut set: impl FnMut() -> Result<(), String>) -> Result<T, String> {
+    let Err(e) = set().or_else(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        set()
+    }) else {
+        return done;
+    };
+    let left = format!(
+        "the EFI system partition could not be marked as one again: {e}\nIt has the type of a data partition now, and this disk may not start. \
+         Run \"Rebuild boot files\" for this disk once more."
+    );
+    Err(match done {
+        Ok(_) => format!("The boot files were rebuilt, but {left}"),
+        Err(d) => format!("{d}\nAlso, {left}"),
+    })
 }
 
 pub fn repair_boot(prep: &BootRepairPrep, ui: &dyn JobUi) -> Result<String, String> {
@@ -622,9 +705,23 @@ pub fn repair_boot(prep: &BootRepairPrep, ui: &dyn JobUi) -> Result<String, Stri
     ui.progress(Stage::Apply, 0, 3);
     ui.message("giving the EFI system partition a temporary drive letter...");
     set_gpt_type(d, esp, DATA_TYPE)?;
-    let mut guard = EspTypeGuard(d, esp, None);
-    let esp_vol = volume_at(n, esp).ok_or("the EFI system partition did not appear as a volume")?;
-    guard.2 = Some(esp_vol.clone());
+    let mut esp_vol = None;
+    let done = rebuild_uefi(d, esp, win, &mut esp_vol, ui);
+    // Windows may have given the partition a letter of its own meanwhile.
+    if let Some(v) = &esp_vol {
+        remove_letter(v);
+    }
+    ui.message("marking the partition as the EFI system partition again...");
+    let msg = type_back(done, || set_gpt_type(d, esp, ESP_TYPE))?;
+    ui.progress(Stage::Apply, 3, 3);
+    Ok(msg)
+}
+
+/// bcdboot onto the EFI system partition at `esp`, which must have the data type now. Leaves its
+/// volume in `found`.
+fn rebuild_uefi(d: &DiskInfo, esp: u64, win: u64, found: &mut Option<String>, ui: &dyn JobUi) -> Result<String, String> {
+    let n = d.number;
+    let esp_vol = found.insert(volume_at(n, esp).ok_or("the EFI system partition did not appear as a volume")?).clone();
     let win_vol = volume_at(n, win).ok_or("the Windows partition is not a volume")?;
     let s = TempLetter::mount(&esp_vol)?;
     let w = TempLetter::mount(&win_vol)?;
@@ -643,17 +740,53 @@ pub fn repair_boot(prep: &BootRepairPrep, ui: &dyn JobUi) -> Result<String, Stri
     for l in &secure {
         ui.message(l);
     }
-    drop(w);
-    drop(s);
-    remove_letter(&esp_vol);
-    ui.message("marking the partition as the EFI system partition again...");
-    // On failure the guard stays and tries once more.
-    set_gpt_type(d, esp, ESP_TYPE)?;
-    std::mem::forget(guard);
-    ui.progress(Stage::Apply, 3, 3);
     let mut msg = format!("Boot files rebuilt on disk {n} (bcdboot succeeded); the firmware boot menu of this computer was {}.", if args.contains(&"/nofirmwaresync") { "not changed" } else { "given an entry for it" });
     for l in &secure {
         msg.push_str(&format!("\n{l}"));
     }
     Ok(msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unknown() -> Look {
+        Look::Unknown("access denied".into())
+    }
+
+    #[test]
+    fn the_efi_partition_an_interrupted_repair_left_is_found() {
+        assert_eq!(choose_left_esp(&[(1, 1 << 20, Look::BootFiles), (3, 9 << 20, Look::Other)]), Ok((1, 1 << 20)));
+    }
+
+    #[test]
+    fn an_unclear_efi_partition_is_refused_with_the_reason() {
+        let none = choose_left_esp(&[(3, 9, Look::Other)]).unwrap_err();
+        assert!(none.contains("no FAT partition with the Windows boot files"), "{none}");
+        let two = choose_left_esp(&[(1, 5, Look::BootFiles), (4, 9, Look::BootFiles)]).unwrap_err();
+        assert!(two.contains("partitions 1, 4"), "{two}");
+        for looks in [vec![(2, 5, unknown())], vec![(1, 1, Look::BootFiles), (2, 5, unknown())]] {
+            let e = choose_left_esp(&looks).unwrap_err();
+            assert!(e.contains("partition 2 could not be opened: access denied"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_type_that_cannot_be_set_back_is_reported() {
+        assert_eq!(type_back(Ok(7), || Ok(())), Ok(7));
+        assert_eq!(type_back::<()>(Err("bcdboot failed".into()), || Ok(())), Err("bcdboot failed".into()));
+        let mut tries = 0;
+        assert_eq!(type_back(Ok(7), || { tries += 1; if tries < 2 { Err("busy".into()) } else { Ok(()) } }), Ok(7));
+        let e = type_back(Ok(7), || Err("busy".into())).unwrap_err();
+        assert!(e.contains("could not be marked as one again: busy"), "{e}");
+        let e = type_back::<()>(Err("bcdboot failed".into()), || Err("busy".into())).unwrap_err();
+        assert!(e.starts_with("bcdboot failed") && e.contains("again: busy"), "{e}");
+    }
+
+    #[test]
+    fn partitions_that_could_not_be_searched_are_named() {
+        assert_eq!(unseen_note(&[]), None);
+        assert!(unseen_note(&["partition 4 is locked by BitLocker".into()]).unwrap().contains("partition 4 is locked"));
+    }
 }

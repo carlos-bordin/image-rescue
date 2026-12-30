@@ -5,6 +5,8 @@ use imgcore::{
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use wincore::jobs::{fmt_bytes, fmt_dur, same_file};
 use wincore::trace;
@@ -83,9 +85,12 @@ fn main() -> ExitCode {
         }));
         JOB.get_or_init(|| trace::Job::start(&args[0]))
     });
+    if STOPPABLE.contains(&args[0].as_str()) {
+        unsafe { SetConsoleCtrlHandler(Some(on_ctrl), 1) };
+    }
     let r = run(&args);
     if let Some(job) = job {
-        job.end(&r.as_ref().map(|_| String::new()).map_err(|e| e.to_string()), false);
+        job.end(&r.as_ref().map(|_| String::new()).map_err(|e| e.to_string()), cancel().load(Ordering::Relaxed));
         job.after();
         trace::end(if r.is_ok() { "exit=0" } else { "exit=1" });
     }
@@ -96,6 +101,30 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Commands that look at the cancel flag while they work.
+const STOPPABLE: [&str; 11] =
+    ["backup", "clone", "restore-disk", "import-mrimg", "export-vhdx", "wim-apply", "boot-repair", "usb-write", "prepare-hw", "rescue-iso", "mrimg-info"];
+
+/// Set by Ctrl+C, read by the jobs.
+fn cancel() -> &'static Arc<AtomicBool> {
+    static CANCEL: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+    CANCEL.get_or_init(Default::default)
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+}
+
+/// First Ctrl+C / Ctrl+Break: stop at a safe point. The second one ends the program.
+unsafe extern "system" fn on_ctrl(kind: u32) -> i32 {
+    if kind > 1 || cancel().swap(true, Ordering::Relaxed) {
+        return 0;
+    }
+    eprintln!("\nstopping at the next safe point (Ctrl+C again ends at once)...");
+    1
 }
 
 /// The command as a job of the session log.
@@ -1000,7 +1029,7 @@ impl CliUi {
     fn new() -> CliUi {
         CliUi {
             printer: std::sync::Mutex::new((None, Box::new(|_, _| {}))),
-            cancel: Default::default(),
+            cancel: cancel().clone(),
             told: Default::default(),
         }
     }

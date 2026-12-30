@@ -184,8 +184,15 @@ fn patch_bcd(file: &Path, sig: u32, moves: &[(u64, u64)]) -> Result<usize, Strin
             }
         }
     }
-    unsafe { RegFlushKey(root.0) };
+    flush(&root)?;
     Ok(n)
+}
+
+fn flush(k: &Key) -> Result<(), String> {
+    match unsafe { RegFlushKey(k.0) } {
+        0 => Ok(()),
+        e => Err(format!("saving the registry changes failed (error {e})")),
+    }
 }
 
 /// A Windows SYSTEM hive loaded under HKLM\<name> (RegLoadKey: an application hive load
@@ -222,6 +229,7 @@ impl Drop for LoadedHive {
             }
             std::thread::sleep(std::time::Duration::from_millis(300));
         }
+        crate::trace::line("bootfix", "a loaded registry hive could not be unloaded");
     }
 }
 
@@ -237,7 +245,7 @@ fn patch_mounted_devices(file: &Path, sig: u32, moves: &[(u64, u64)]) -> Result<
                 n += 1;
             }
         }
-        unsafe { RegFlushKey(root.0) };
+        flush(&root)?;
     }
     drop(hive);
     Ok(n)

@@ -8,6 +8,11 @@
    package and one for ARM64 only. If the job ends with "adding the drivers failed": on `Err` report
    `WARNING: not every driver from <folder> was added: <error>` and go on with the registry. If it goes on
    by itself, write that here and change nothing.
+   **Settled 2026-12-30, nothing changed:** the job goes on by itself. Tried on the disk of V7 (WinPE 10.0.26100)
+   with a good package (`amdgpio2`) plus an ARM64 one from the ADK's ARM64 WinPE (`usbstor.inf`), then plus a
+   hand-made unsigned INF with an `NTarm64` section only: DISM added all of them ("2 of 2") and the registry step
+   ran (`storahci` 3 -> 0). A service that the package does not install is reported as "not in that Windows
+   (skipped)". Not tried: a package that makes DISM itself fail; then the job still stops before the registry.
 2. **N5 and T4 have no unit test.** N5: `damage::lines` with one `Kind::Windows` hit and `more: 5` contains
    "5 more damaged". T4: a second `rescue::build_lock()` fails while the first is held.
 3. **Question windows ignore a change of the monitor's scale, low.** `crates/gui/src/ask.rs` has no

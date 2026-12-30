@@ -737,6 +737,16 @@ fn same_disk(a: &DiskInfo, b: &DiskInfo) -> bool {
     a.number == b.number && a.serial == b.serial && a.model == b.model && a.size == b.size
 }
 
+/// Whether the number of the chosen disk still belongs to that disk (a swap changes numbers).
+fn still_there(hwnd: HWND, d: &DiskInfo) -> bool {
+    if cfg!(feature = "demo") || wincore::disk::query_disk(d.number).is_ok_and(|now| same_disk(&now, d)) {
+        return true;
+    }
+    refresh_disks();
+    info(hwnd, &format!("Disk {} is no longer the disk that was chosen. The list was reloaded; choose the disk again.", d.number));
+    false
+}
+
 /// Fills a disk list and selects row `sel`. The height of a card depends on the page
 /// (`card_facts`), so this also runs when the page changes.
 fn fill_disks(list: HWND, sel: Option<usize>) {

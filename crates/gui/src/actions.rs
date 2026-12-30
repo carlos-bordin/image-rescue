@@ -6,6 +6,9 @@ use crate::ask::{ask, Ask};
 pub fn act_savedrv(hwnd: HWND) {
     let disk = if wincore::pe::is_winpe() {
         let Some(d) = selected_target() else { return };
+        if !still_there(hwnd, &d) {
+            return;
+        }
         Some(d.number)
     } else {
         None
@@ -53,6 +56,9 @@ const BACKUP_FILTER: &[(&str, &str)] =
     &[("Image Rescue backups (*.cimg)", "*.cimg"), ("Macrium Reflect backups (*.mrimg)", "*.mrimg"), ("All files", "*.*")];
 pub fn act_backup(hwnd: HWND) {
     let Some(d) = selected_source() else { return };
+    if !still_there(hwnd, &d) {
+        return;
+    }
     // Locked BitLocker partitions: ask for the recovery key first (rescue environment, or a
     // drive Windows did not unlock).
     if !dialogs::unlock_bitlocker(hwnd, d.number) {
@@ -105,6 +111,9 @@ pub fn act_backup(hwnd: HWND) {
     );
     let warnings: Vec<String> = check.warnings.iter().map(|w| format!("WARNING: {w}")).collect();
     if !ask(hwnd, &Ask { title: &format!("Back up disk {}?", d.number), body: msg.trim(), warnings: &warnings, yes: "Back up", no: "Cancel", danger: false }) {
+        return;
+    }
+    if !still_there(hwnd, &d) {
         return;
     }
     start_backup(d.number, out, wincore::jobs::Preset::ALL[preset.min(3)], mr_compression);
@@ -171,6 +180,9 @@ pub fn act_usb(hwnd: HWND) {
 
 pub fn act_repair(hwnd: HWND) {
     let Some(d) = selected_target() else { return };
+    if !still_there(hwnd, &d) {
+        return;
+    }
     let Some(prep) = dialogs::repair_boot(hwnd, d.number) else {
         log_line("boot repair cancelled; nothing was written");
         return;
@@ -181,6 +193,9 @@ pub fn act_repair(hwnd: HWND) {
 
 pub fn act_hw(hwnd: HWND) {
     let Some(d) = selected_target() else { return };
+    if !still_there(hwnd, &d) {
+        return;
+    }
     open_hw(hwnd, d.number);
 }
 
@@ -195,6 +210,9 @@ pub fn open_hw(hwnd: HWND, n: u32) {
 
 pub fn act_clone(hwnd: HWND) {
     let (Some(src), Some(dst)) = (selected_source(), selected_target()) else { return };
+    if !still_there(hwnd, &src) || !still_there(hwnd, &dst) {
+        return;
+    }
     let (prep, snapshot, readback) = match dialogs::confirm_clone(hwnd, src.number, dst.number) {
         Some(dialogs::CloneChoice::Clone(p, s, r)) => (p, s, r),
         Some(dialogs::CloneChoice::Shrink(t)) => {
@@ -367,6 +385,9 @@ pub fn shrink_job(hwnd: HWND, src: wincore::shrink::ShrinkSource, n: u32) {
 
 pub fn act_restore(hwnd: HWND) {
     let Some(d) = selected_target() else { return };
+    if !still_there(hwnd, &d) {
+        return;
+    }
     // The image chosen on the page; none yet (or its drive was unplugged): ask now.
     let chosen = with_app(|a| a.image.as_ref().map(|e| e.path.clone())).flatten().filter(|p| p.is_file());
     let Some(img) = chosen.or_else(|| choose_image(hwnd)) else { return };
@@ -435,6 +456,9 @@ pub fn act_restore(hwnd: HWND) {
 
 pub fn act_apply(hwnd: HWND) {
     let Some(d) = selected_target() else { return };
+    if !still_there(hwnd, &d) {
+        return;
+    }
     let Some(prep) = dialogs::apply_wim(hwnd, d.number) else {
         log_line("Windows installation cancelled at the confirmation screen; nothing was written");
         return;

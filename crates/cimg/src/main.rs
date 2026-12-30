@@ -466,10 +466,6 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 wincore::jobs::restore_mrimg(&prep, !flag(rest, "--skip-verify"), flag(rest, "--zero-unallocated"), !flag(rest, "--no-readback"), &ui)?;
                 return Ok(());
             }
-            // Verify first so check -> lock -> write happen back to back (disk numbers get reused).
-            if go && !flag(rest, "--skip-verify") {
-                wincore::jobs::verify(&img_path, &ui)?;
-            }
             let mut prep = wincore::jobs::prepare_restore(&img_path, n, grow_opt(rest)?, flag(rest, "--allow-physical"))?;
             prep.delta = delta_opt(rest, prep.delta);
             show(&prep.summary());
@@ -480,7 +476,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 println!("EVERYTHING ON DISK {n} WILL BE OVERWRITTEN. Re-run with --yes to restore.");
                 return Ok(());
             }
-            wincore::jobs::restore_to_disk(&prep, false, flag(rest, "--zero-unallocated"), !flag(rest, "--no-readback"), &ui)?;
+            wincore::jobs::restore_to_disk(&prep, !flag(rest, "--skip-verify"), flag(rest, "--zero-unallocated"), !flag(rest, "--no-readback"), &ui)?;
             Ok(())
         }
         "disks" => {

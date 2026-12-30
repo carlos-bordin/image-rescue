@@ -777,7 +777,7 @@ pub fn existing_stick(n: u32) -> Result<Stick, String> {
         .map(|v| {
             let (label, fs) = volume_label(&v);
             let letter = existing_letter(&v).map(|l| format!("{l}: ")).unwrap_or_default();
-            let used = crate::volume::sizes(&v).map(|(t, f)| format!(", {} used", fmt_bytes(t - f))).unwrap_or_default();
+            let used = crate::volume::used(&v).map(|n| format!(", {} used", fmt_bytes(n))).unwrap_or_default();
             format!("{letter}\"{label}\" ({fs}{used})")
         })
         .collect();

@@ -228,6 +228,16 @@ pub(crate) fn rebuild_index(path: &Path, unique_chunks: Option<u64>) -> Result<I
     Ok(out)
 }
 
+/// Size of the disk and of its used data by its map; an error when they pass 64 bits.
+fn sizes(d: &[Extent]) -> Result<(u64, u64)> {
+    let sum = || {
+        let end = d.last().map_or(Some(0), |e| e.offset.checked_add(e.len))?;
+        let used = d.iter().filter(|e| e.kind == ExtentKind::Data).try_fold(0u64, |s, e| s.checked_add(e.len))?;
+        Some((end, used))
+    };
+    sum().ok_or_else(|| Error::Corrupt("the disk map names impossible sizes".into()))
+}
+
 /// Opens an image whose header or footer is damaged, by finding its other records. The
 /// trailing records are searched in the last 512 MiB. Notes say what was damaged.
 fn recover_open(path: &Path) -> Result<(Image, Vec<String>)> {
@@ -272,14 +282,15 @@ fn recover_open(path: &Path) -> Result<(Image, Vec<String>)> {
             let (Some((diskmap_off, d)), Some((stream_off, s))) = (diskmap, stream) else {
                 return Err(Error::Corrupt("the footer is damaged and the disk map was not found: the image is unfinished, cut off or damaged at its end".into()));
             };
+            let (disk_size, used_bytes) = sizes(&d)?;
             Footer {
                 meta_off: meta_off.unwrap_or(HEADER_LEN as u64),
                 diskmap_off,
                 stream_off,
                 // 0 = none: reading it fails, and the index is rebuilt.
                 index_off: index_off.unwrap_or(0),
-                disk_size: d.last().map(|e| e.end()).unwrap_or(0),
-                used_bytes: d.iter().filter(|e| e.kind == ExtentKind::Data).map(|e| e.len).sum(),
+                disk_size,
+                used_bytes,
                 unique_chunks: rebuild_index(path, None)?.chunk_lens.len() as u64,
                 ref_count: s.len() as u64,
                 file_hash: [0; 32],
@@ -356,5 +367,19 @@ impl Image {
             notes.push("the image's description is damaged: its warnings about unreadable areas, if any, are not known".into());
         }
         Ok((img, notes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_disk_map_with_impossible_sizes_is_an_error() {
+        let e = |offset, len| Extent { offset, len, kind: ExtentKind::Data };
+        assert_eq!(sizes(&[e(0, 512), e(512, 1024)]).unwrap(), (1536, 1536));
+        assert_eq!(sizes(&[]).unwrap(), (0, 0));
+        assert!(sizes(&[e(0, 512), e(u64::MAX, 512)]).is_err());
+        assert!(sizes(&[e(0, u64::MAX), e(1, 512)]).is_err());
     }
 }

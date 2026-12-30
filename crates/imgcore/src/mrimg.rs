@@ -252,7 +252,12 @@ impl MrImage {
         if &magic != b"mrbm" {
             return Err(fmt_err("metadata magic missing"));
         }
-        let mut m = vec![0u8; meta_len as usize];
+        // The length comes from the file; the search for images opens every one it finds.
+        let mut m = Vec::new();
+        if m.try_reserve_exact(meta_len as usize).is_err() {
+            return Err(std::io::Error::new(std::io::ErrorKind::OutOfMemory, format!("Macrium image: not enough memory for its index ({meta_len} bytes)")).into());
+        }
+        m.resize(meta_len as usize, 0u8);
         f.seek(SeekFrom::Start(meta_at))?;
         f.read_exact(&mut m)?;
         // Without this a damaged index entry can pass for a block that was not stored.

@@ -45,6 +45,12 @@ impl Maps {
     }
 }
 
+/// The pack that holds `chunk`; `packs` are in the order of their chunks.
+fn pack_of(packs: &[PackDirEntry], chunk: u64) -> Option<usize> {
+    let k = packs.partition_point(|p| p.first_chunk_id <= chunk).checked_sub(1)?;
+    (chunk - packs[k].first_chunk_id < packs[k].chunk_count as u64).then_some(k)
+}
+
 struct CachedPack {
     index: usize,
     starts: Vec<usize>,
@@ -122,12 +128,7 @@ impl ImageReader {
                 continue;
             }
             let chunk = maps.refs[r];
-            let pi = maps
-                .index
-                .packs
-                .partition_point(|p| p.first_chunk_id <= chunk)
-                .checked_sub(1)
-                .filter(|&k| chunk < maps.index.packs[k].first_chunk_id + maps.index.packs[k].chunk_count as u64)
+            let pi = pack_of(&maps.index.packs, chunk)
                 .ok_or_else(|| Error::Corrupt(format!("chunk {chunk} is in no pack")))?;
             let first = maps.index.packs[pi].first_chunk_id;
             let k = self.pack(pi)?;
@@ -180,5 +181,19 @@ impl BlockSource for ImageReader {
             Error::Io(e) => e,
             e => io::Error::new(io::ErrorKind::InvalidData, e.to_string()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pack_with_impossible_chunk_numbers_holds_nothing_wrong() {
+        let p = |first_chunk_id, chunk_count| PackDirEntry { pack_id: 0, file_offset: 0, first_chunk_id, chunk_count, uncompressed_len: 0 };
+        let packs = [p(0, 3), p(3, 2), p(u64::MAX - 1, 9)];
+        assert_eq!([0, 2, 3, 4, 5, u64::MAX - 2].map(|c| pack_of(&packs, c)), [Some(0), Some(0), Some(1), Some(1), None, None]);
+        assert_eq!(pack_of(&packs, u64::MAX), Some(2));
+        assert_eq!(pack_of(&[], 0), None);
     }
 }

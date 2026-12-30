@@ -232,7 +232,7 @@ impl Finder<'_> {
                 self.put(last * s, b.header.clone(), table);
                 self.put(le64(&b.header, 72) * s, b.entries.clone(), table);
             }
-            (Some(m), None) if last_usable < last - es => {
+            (Some(m), None) if last_usable < last.saturating_sub(es) => {
                 let mut v = m.entries.clone();
                 v.extend(moved(m, last, 1, last - es));
                 if self.agrees((last - es) * s, &v) {

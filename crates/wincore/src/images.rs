@@ -186,7 +186,8 @@ pub fn find_images() -> Vec<ImageEntry> {
 pub fn fmt_time(unix: u64) -> String {
     use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
-    let t = unix * 10_000_000 + 116_444_736_000_000_000;
+    // An impossible time from a file: Windows refuses it below.
+    let t = unix.saturating_mul(10_000_000).saturating_add(116_444_736_000_000_000);
     let ft = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
     let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
     let mut lt: SYSTEMTIME = unsafe { std::mem::zeroed() };
@@ -204,6 +205,14 @@ pub fn fmt_time(unix: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_impossible_date_is_shown_as_none() {
+        assert!(fmt_time(1_796_000_000).starts_with("2026-"));
+        for t in [u64::MAX, u64::MAX / 10_000_000, 1 << 61] {
+            assert_eq!(fmt_time(t), "", "{t}");
+        }
+    }
 
     #[test]
     fn an_image_says_when_its_files_may_be_worse() {

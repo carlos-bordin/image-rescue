@@ -88,11 +88,9 @@ impl Hive {
         Ok(name_of(nk.get(0x4C..0x4C + n).ok_or_else(bad)?, ascii))
     }
 
-    /// Subkey cell offsets listed by the list cell at `off` (recursing through "ri").
-    fn list(&self, off: u32, out: &mut Vec<u32>, depth: u32) -> io::Result<()> {
-        if depth > 4 {
-            return Err(bad());
-        }
+    /// Subkey cell offsets listed by the list cell at `off`, at most `max`. An "ri" list
+    /// holds the other kinds, never another "ri".
+    fn list(&self, off: u32, out: &mut Vec<u32>, depth: u32, max: usize) -> io::Result<()> {
         let l = self.cell(off)?;
         let n = u16_at(&l, 2)? as usize;
         match l.get(0..2) {
@@ -106,12 +104,15 @@ impl Hive {
                     out.push(u32_at(&l, 4 + i * 4)?);
                 }
             }
-            Some(b"ri") => {
+            Some(b"ri") if depth == 0 => {
                 for i in 0..n {
-                    self.list(u32_at(&l, 4 + i * 4)?, out, depth + 1)?;
+                    self.list(u32_at(&l, 4 + i * 4)?, out, depth + 1, max)?;
                 }
             }
             _ => return Err(bad()),
+        }
+        if out.len() > max {
+            return Err(bad());
         }
         Ok(())
     }
@@ -122,7 +123,7 @@ impl Hive {
             return Ok(None);
         }
         let mut subs = Vec::new();
-        self.list(u32_at(&nk, 0x1C)?, &mut subs, 0)?;
+        self.list(u32_at(&nk, 0x1C)?, &mut subs, 0, u32_at(&nk, 0x14)? as usize)?;
         for s in subs {
             if self.key_name(&self.cell(s)?)?.eq_ignore_ascii_case(name) {
                 return Ok(Some(s));
@@ -151,7 +152,7 @@ impl Hive {
             return Ok(Vec::new());
         }
         let mut subs = Vec::new();
-        self.list(u32_at(&nk, 0x1C)?, &mut subs, 0)?;
+        self.list(u32_at(&nk, 0x1C)?, &mut subs, 0, u32_at(&nk, 0x14)? as usize)?;
         subs.into_iter().map(|s| self.key_name(&self.cell(s)?)).collect()
     }
 

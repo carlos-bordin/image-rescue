@@ -106,6 +106,14 @@ be run. "owner": part C of OPEN-WORK.md. "read": only compiled and read, no test
 | P3 | Three struct fields nobody reads are gone. |
 | D1 | DESIGN.md 10b describes the changed behaviour. |
 
+## Patches that needed more (tests on virtual disks, 2026-12-30)
+
+| ID | What was missing | Commit |
+|---|---|---|
+| R1 | A disk without any table (first sector not signed) was still refused on a larger disk: only a signed, empty table was covered. A GPT that lost its first sector stays refused. | a766768 |
+| J3 | Every shrink stopped before step 3: the temporary disk was detached by its path while the program held the file open. Nothing had been written to the target. | 96695ba |
+| J8 | The window showed the warnings of a finished clone, `cimg` did not. | 4f6a80c |
+
 ## What the review did not find or could not judge
 
 - No route by which a disk other than the confirmed one is written, apart from the cases above (G3, T3, T5, T8).

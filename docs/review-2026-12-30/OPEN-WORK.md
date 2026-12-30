@@ -15,10 +15,14 @@
    (skipped)". Not tried: a package that makes DISM itself fail; then the job still stops before the registry.
 2. **N5 and T4 have no unit test.** N5: `damage::lines` with one `Kind::Windows` hit and `more: 5` contains
    "5 more damaged". T4: a second `rescue::build_lock()` fails while the first is held.
+   **Done 2026-12-30** (43c5721).
 3. **Question windows ignore a change of the monitor's scale, low.** `crates/gui/src/ask.rs` has no
    `WM_DPICHANGED` arm; `dialogs.rs` has one to follow. The children need rescaling by new/old scale, so keep
    the old scale in the window (`cbWndExtra`).
+   **Done 2026-12-30** (fd8fcd3 and the commit after 3351074): texts are also measured again, since lines break
+   elsewhere at another scale. Tested with a sent `WM_DPICHANGED` (100 -> 150 -> 100 %), not with two real monitors (C6).
 4. **`tools/make-kit.ps1` copies its documents with 11 equal lines.** One array and one `Copy-Item` in a loop.
+   **Done 2026-12-30** (3351074).
 
 Left as they are, on purpose: the clippy style warnings (complex types, 8 to 10 arguments in `jobs.rs`, the size
 of `Prep` in `dialogs.rs`, a test module in the middle of `jobs.rs`), and the same few lines for the typed disk number in six dialogs.

@@ -1826,7 +1826,10 @@ pub(crate) fn post_boot_check(n: u32, ui: &dyn JobUi) -> Vec<String> {
         return Vec::new();
     }
     ui.message("checking that the restored Windows can start on this PC...");
-    let v = crate::redeploy::boot_check(n, true);
+    let v = crate::redeploy::boot_check(n, true).unwrap_or_else(|e| {
+        ui.message(&format!("note: not checked whether Windows can start on this PC: {e}"));
+        Vec::new()
+    });
     for l in &v {
         ui.message(&format!("warning: {l}"));
     }

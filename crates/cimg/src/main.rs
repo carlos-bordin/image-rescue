@@ -794,9 +794,9 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
         "boot-check" => {
             let n: u32 = pos.first().ok_or(USAGE)?.parse().map_err(|_| "disk number expected")?;
-            let v = wincore::redeploy::boot_check(n, flag(rest, "--allow-physical"));
+            let v = wincore::redeploy::boot_check(n, flag(rest, "--allow-physical"))?;
             if v.is_empty() {
-                println!("no problem found for this PC's storage controllers (or no single Windows on disk {n})");
+                println!("no problem found for this PC's storage controllers");
             }
             for l in v {
                 println!("warning: {l}");

@@ -234,7 +234,7 @@ pub fn trace_control(parent: HWND, wp: WPARAM, lp: LPARAM) {
     }
 }
 
-fn class_name(h: HWND) -> String {
+pub fn class_name(h: HWND) -> String {
     let mut b = [0u16; 64];
     let n = unsafe { GetClassNameW(h, b.as_mut_ptr(), 64) };
     String::from_utf16_lossy(&b[..n.max(0) as usize])

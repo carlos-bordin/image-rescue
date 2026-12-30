@@ -39,11 +39,9 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             // Moved to a monitor with another scale: everything keeps its place, new size.
             let new = (wp & 0xFFFF) as f32 / 96.0;
             let old = f32::from_bits(SetWindowLongPtrW(h, SCALE, new.to_bits() as isize) as u32);
-            if old > 0.0 {
-                rescale(h, new, new / old);
-            }
+            let taller = if old > 0.0 { rescale(h, new, new / old) } else { 0 };
             let r = &*(lp as *const RECT);
-            SetWindowPos(h, std::ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            SetWindowPos(h, std::ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top + taller, SWP_NOZORDER | SWP_NOACTIVATE);
             InvalidateRect(h, std::ptr::null(), 1);
             0
         }
@@ -83,19 +81,32 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
 /// Window memory (`cbWndExtra`): the scale the controls are laid out for, as f32 bits.
 const SCALE: WINDOW_LONG_PTR_INDEX = 0;
 
-/// Fonts for `scale`; places and sizes of all controls times `k`.
-unsafe fn rescale(h: HWND, scale: f32, k: f32) {
+/// Fonts for `scale`; places and sizes of all controls times `k`. Texts are measured again (lines
+/// break elsewhere) and move what is below them; returns by how much in all.
+unsafe fn rescale(h: HWND, scale: f32, k: f32) -> i32 {
     let f = theme::fonts(scale);
     let px = |v: i32| (v as f32 * k).round() as i32;
+    let mut down = 0;
+    // From top to bottom, as they were made.
     let mut c = GetWindow(h, GW_CHILD);
     while !c.is_null() {
         let mut r: RECT = std::mem::zeroed();
         GetWindowRect(c, &mut r);
         MapWindowPoints(std::ptr::null_mut(), h, &mut r as *mut RECT as *mut POINT, 2);
-        send(c, WM_SETFONT, if GetDlgCtrlID(c) == ID_TITLE { f.title } else { f.body } as usize, 1);
-        place(c, px(r.left), px(r.top), px(r.right - r.left), px(r.bottom - r.top));
+        let title = GetDlgCtrlID(c) == ID_TITLE;
+        let font = if title { f.title } else { f.body };
+        send(c, WM_SETFONT, font as usize, 1);
+        let (y, w, hh) = (px(r.top) + down, px(r.right - r.left), px(r.bottom - r.top));
+        let need = if class_name(c) == "Static" {
+            theme::text_size(h, &get_text(c), font, w).1 + if title { 0 } else { (4.0 * scale).round() as i32 }
+        } else {
+            hh
+        };
+        place(c, px(r.left), y, w, need);
+        down += need - hh;
         c = GetWindow(c, GW_HWNDNEXT);
     }
+    down
 }
 
 pub fn register() {

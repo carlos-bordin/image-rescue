@@ -149,9 +149,17 @@ fn run_shrink(src: wincore::shrink::ShrinkSource, n: u32, sv: &str, rest: &[Stri
         println!("EVERYTHING ON DISK {n} WILL BE OVERWRITTEN. Re-run with --yes.");
         return Ok(());
     }
-    let (_, msg) = wincore::shrink::restore_shrink(&prep, !flag(rest, "--no-readback"), &CliUi::new())?;
+    let (r, msg) = wincore::shrink::restore_shrink(&prep, !flag(rest, "--no-readback"), &CliUi::new())?;
     println!("{msg}");
+    copy_warnings(&r);
     Ok(())
+}
+
+/// What may be wrong with the files of a finished copy, as the window shows it.
+fn copy_warnings(r: &wincore::jobs::RestoreOutcome) {
+    for w in &r.copy_warnings {
+        println!("WARNING: {w}");
+    }
 }
 
 fn flag(args: &[String], name: &str) -> bool {
@@ -647,7 +655,8 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             let ui = CliUi::new();
-            wincore::jobs::clone_disk(&prep, snapshot(rest), flag(rest, "--zero-unallocated"), !flag(rest, "--no-readback"), &ui)?;
+            let r = wincore::jobs::clone_disk(&prep, snapshot(rest), flag(rest, "--zero-unallocated"), !flag(rest, "--no-readback"), &ui)?;
+            copy_warnings(&r);
             Ok(())
         }
         "export-vhdx" => {

@@ -107,7 +107,7 @@ pub fn unlock(volume: &str, key: &str) -> Result<(), String> {
         }
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
-    Err("manage-bde reported success, but the drive still does not show NTFS".into())
+    Err("manage-bde reported success, but the drive still shows no file system".into())
 }
 
 #[cfg(test)]

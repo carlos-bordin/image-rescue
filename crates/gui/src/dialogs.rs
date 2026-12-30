@@ -1205,7 +1205,7 @@ impl Dialog for BitLockerUnlock {
         self.intro = label(
             h,
             &format!(
-                "Partition {} of disk {} ({}) is encrypted with BitLocker and locked, so it cannot be backed up.\r\n\r\n\
+                "Partition {} of disk {} ({}) is encrypted with BitLocker and locked, so it cannot be read.\r\n\r\n\
                  Enter its 48-digit recovery key (8 groups of 6 digits). It is in the Microsoft account of the PC's owner \
                  (aka.ms/myrecoverykey), on a printout or a USB stick saved when BitLocker was turned on. The key is not stored anywhere.",
                 self.part.number,

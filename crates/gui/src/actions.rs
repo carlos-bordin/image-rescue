@@ -213,6 +213,10 @@ pub fn act_clone(hwnd: HWND) {
     if !still_there(hwnd, &src) || !still_there(hwnd, &dst) {
         return;
     }
+    if !dialogs::unlock_bitlocker(hwnd, src.number) {
+        log_line("clone cancelled: a BitLocker partition is still locked");
+        return;
+    }
     let (prep, snapshot, readback) = match dialogs::confirm_clone(hwnd, src.number, dst.number) {
         Some(dialogs::CloneChoice::Clone(p, s, r)) => (p, s, r),
         Some(dialogs::CloneChoice::Shrink(t)) => {

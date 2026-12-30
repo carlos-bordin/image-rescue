@@ -204,7 +204,9 @@ pub fn create_image(
         .map(|e| e.len)
         .sum();
 
-    let free = crate::mem::available();
+    // The table of known chunks grows with the disk: about 128 bytes per chunk while it is enlarged.
+    let known = total_data / opts.cdc_avg as u64 * 128;
+    let free = crate::mem::available().map(|f| f - known.min(f / 2));
     let (threads, window, split) = plan_memory(opts, thread::available_parallelism().map(|n| n.get()).unwrap_or(2), free);
 
     // Survives short network drops / a replugged USB drive (waits, reopens, continues).

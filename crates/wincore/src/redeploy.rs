@@ -257,12 +257,25 @@ fn inf_is_storage(text: &str) -> bool {
         })
 }
 
-/// Service names from `AddService = name, ...`.
+/// Service names from `AddService = name, flags, ...`: those marked as the device's own
+/// (SPSVCINST_ASSOCSERVICE), all if none is.
 fn inf_services(text: &str) -> Vec<String> {
-    let mut v: Vec<String> = inf_values(text, "addservice")
-        .filter_map(|x| x.split(',').next().map(|n| n.trim().trim_matches('"').to_string()))
-        .filter(|n| !n.is_empty() && !n.starts_with('%') && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.'))
+    let ok = |n: &str| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    let all: Vec<(String, bool)> = inf_values(text, "addservice")
+        .filter_map(|x| {
+            let mut f = x.split(',').map(|p| p.trim().trim_matches('"'));
+            let n = f.next()?.to_string();
+            let flags = f.next().unwrap_or("");
+            let num: Option<u32> = match flags.strip_prefix("0x") {
+                Some(h) => u32::from_str_radix(h, 16).ok(),
+                None => flags.parse().ok(),
+            };
+            let own = flags == "%spsvcinst_assocservice%" || num.is_some_and(|v| v & 2 != 0);
+            ok(&n).then_some((n, own))
+        })
         .collect();
+    let any = all.iter().any(|s| s.1);
+    let mut v: Vec<String> = all.into_iter().filter(|s| s.1 || !any).map(|s| s.0).collect();
     v.sort();
     v.dedup();
     v
@@ -681,5 +694,8 @@ mod tests {
         assert!(inf_matches(&t, &["pci\\ven_8086&dev_9a0b&cc_0104".into()]));
         assert!(!inf_matches(&t, &["pci\\ven_8086&dev_9a0b".into()]));
         assert!(!inf_is_storage("class = net\r\n"));
+        // A filter driver in the same package is not the controller's service.
+        assert_eq!(inf_services("addservice = amdsata, %spsvcinst_assocservice%, a\naddservice = amdxata,, b\n"), ["amdsata"]);
+        assert_eq!(inf_services("addservice = one,, a\n"), ["one"]);
     }
 }

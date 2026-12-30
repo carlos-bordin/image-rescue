@@ -51,8 +51,14 @@ The order matters: later patches build on earlier ones. On `b582d45` all 78 appl
 newer base, solve a conflict by reading the finding in FINDINGS.md: the described behaviour is the goal, the
 patch text is one way there. When newer code already solves it, `git am --skip` and note it.
 
-`git am` keeps the author stored in the patches (the global git identity of the PC they were made on).
-Earlier commits of the project have another author; ask the owner which one they want before anything is pushed.
+The patches carry the project's author, `carlos-bordin`. Git on this PC may be set to another name, which would
+become the committer here and the author of your own commits. Put these
+lines in front of every `git am` and `git commit`, in the same command (the variables end with the shell):
+
+```
+$env:GIT_AUTHOR_NAME = $env:GIT_COMMITTER_NAME = git log -1 --format=%an b582d45
+$env:GIT_AUTHOR_EMAIL = $env:GIT_COMMITTER_EMAIL = git log -1 --format=%ae b582d45
+```
 
 **Done when** `git log --oneline b582d45..` shows every ID of FINDINGS.md's patch tables, or your notes say why one is missing.
 
@@ -87,7 +93,7 @@ Do part A of OPEN-WORK.md in its order, one commit each, with `cargo test --work
 
 ### 6. Hand over
 
-1. Ask the owner the questions Q1 to Q7 in part B of OPEN-WORK.md, in one message. Carry out what they decide.
+1. Ask the owner the questions Q1 to Q6 in part B of OPEN-WORK.md, in one message. Carry out what they decide.
 2. Update `HANDOVER.md`: this review, the new kit, what the owner has to test. Correct the "Newest kit" line.
 3. Commit, build `--release` once more, run `tools\make-kit.ps1`.
 4. Give the owner the kit's full path and the steps of part C of OPEN-WORK.md. They run them on their other machine; wait for the results.

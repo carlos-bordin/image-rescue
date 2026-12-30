@@ -31,8 +31,7 @@ Changing them moves a lot of tested code for no change in behaviour.
    its ISOs are only in older kits. Which may be deleted? Show the list; delete only what they name.
 - **Q5** Four leftovers of older test runs with nothing but test values: registry keys
    `HKCU\Software\ImageRescueRegfTest` + 13980, 17340, 19244, 19852, and the folders `%TEMP%\regf-test-` + the same numbers. Delete them?
-- **Q6** The author of the patches, see step 2 of README.md.
-- **Q7** Should `docs/future-improvements/` and the skill files (`.agents/`, `.claude/`, `skills-lock.json`) be committed?
+- **Q6** Should `docs/future-improvements/` and the skill files (`.agents/`, `.claude/`, `skills-lock.json`) be committed?
 
 ## C. Tests for the owner, on their other machine
 

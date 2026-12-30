@@ -33,7 +33,7 @@ use windows_sys::Win32::UI::Controls::{
     InitCommonControlsEx, DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ICC_LISTVIEW_CLASSES, ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, LVN_ITEMCHANGED, NMHDR, PBM_SETPOS,
 };
 use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, SetFocus, VK_F5};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, SetFocus, VK_ESCAPE, VK_F5};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const APP_TITLE: &str = "Image Rescue";
@@ -1750,6 +1750,11 @@ fn main() {
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             if msg.message == WM_KEYDOWN && msg.wParam == VK_F5 as usize && with_app(|a| a.job.is_none()) == Some(true) {
                 refresh_disks();
+                continue;
+            }
+            // A multi-line text box answers Esc by closing its parent window.
+            let esc = msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE as usize;
+            if esc && with_app(|a| msg.hwnd == a.c.log || msg.hwnd == a.c.result) == Some(true) {
                 continue;
             }
             if IsDialogMessageW(hwnd, &msg) == 0 {

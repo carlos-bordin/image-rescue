@@ -446,6 +446,22 @@ impl SourceLayout {
     }
 }
 
+impl LayoutPlan {
+    /// MBR: NTFS and FAT boot sectors hold their partition's start, which the BIOS startup code
+    /// uses. Those of moved partitions get the new one. `read` returns source-disk bytes.
+    pub fn move_boot_sectors(&mut self, sector: u64, read: &mut dyn FnMut(u64, usize) -> Result<Vec<u8>>) {
+        let Some((_, moves)) = &self.mbr_moves else { return };
+        for &(old, new) in moves {
+            let Ok(mut b) = read(old, sector as usize) else { continue };
+            let fs = &b[3..11] == b"NTFS    " || &b[54..57] == b"FAT" || &b[82..87] == b"FAT32";
+            if fs && b[510..512] == [0x55, 0xAA] && le32(&b, 0x1C) as u64 == old / sector {
+                put32(&mut b, 0x1C, (new / sector) as u32);
+                self.overrides.push((new, b));
+            }
+        }
+    }
+}
+
 /// Independent-of-the-planner sanity check of a GPT disk image in memory (used by tests): both headers valid, consistent, entries identical.
 pub fn check_gpt(disk: &[u8], sector: usize) -> std::result::Result<(), String> {
     let last = disk.len() / sector - 1;

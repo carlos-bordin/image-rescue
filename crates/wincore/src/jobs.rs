@@ -1603,6 +1603,7 @@ fn plan_layout(
         }
     }
     let mut plan = src.plan_with(target_size, grow).map_err(s)?;
+    plan.move_boot_sectors(sector as u64, &mut *read);
     let recovery = guid_bytes("DE94BBA4-06D1-4D40-A16A-BFD50179D6AC");
     if src
         .parts

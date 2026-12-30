@@ -104,6 +104,9 @@ pub fn block_size(len: u64) -> u64 {
     bs
 }
 
+/// Longest partition a `.mrimg` can hold: a longer one needs blocks that `mrimg` does not read.
+pub const MAX_PARTITION: u64 = MAX_RECORDS * crate::mrimg::MAX_BLOCK;
+
 /// Number of index records Reflect writes for a partition (64 KiB blocks: rounded up to 16).
 fn record_count(len: u64, bs: u64) -> u64 {
     let n = len.div_ceil(bs);
@@ -292,6 +295,9 @@ fn check_inputs(disk: &MrDisk, parts: &[MrPartition]) -> Result<()> {
     for p in parts {
         if p.offset % SECTOR != 0 || p.len % SECTOR != 0 || p.offset + p.len > disk.size {
             return bad(format!("partition {} is not sector-aligned or lies outside the disk", p.index + 1));
+        }
+        if p.len > MAX_PARTITION {
+            return bad(format!("partition {} is larger than {} TiB, too large for this image type; save the backup as .cimg", p.index + 1, MAX_PARTITION >> 40));
         }
         if p.offset < LEAD_SECTORS * SECTOR {
             return bad(format!("partition {} starts inside the first 63 sectors", p.index + 1));

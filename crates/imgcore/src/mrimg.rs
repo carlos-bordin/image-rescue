@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 const SECTOR: u64 = 512;
 const FOOTER_MAGIC: &[u8] = b"__79241006_2651_11D4_";
 const RECORD: usize = 30;
+/// Largest block size read. The writer refuses partitions that would need larger ones.
+pub(crate) const MAX_BLOCK: u64 = 8 << 20;
 
 fn fmt_err(m: impl Into<String>) -> Error {
     Error::Format(format!("Macrium image: {}", m.into()))
@@ -380,7 +382,7 @@ impl MrImage {
             // Block size of this partition (64 KiB usually; larger on big volumes, e.g. 68 KiB).
             let bs = le32(get(&m, a - 10, 4)?, 0) as u64;
             // Our own images of partitions over 3.5 TiB have blocks over 1 MiB.
-            if !(4096..=8 << 20).contains(&bs) || !bs.is_multiple_of(SECTOR) {
+            if !(4096..=MAX_BLOCK).contains(&bs) || !bs.is_multiple_of(SECTOR) {
                 return Err(unsup(format!("block size {bs}")));
             }
             let rec0 = after + 42;
@@ -409,7 +411,7 @@ impl MrImage {
                 )));
             }
             let (offset, len) = table[hits[0]];
-            if sys_len >= len || sys_len % SECTOR != 0 || sys_len > 256 << 20 || (sys_len != 0 && sys_off + sys_len > meta_at) {
+            if sys_len >= len || sys_len % SECTOR != 0 || sys_len > 256 << 20 || (sys_len != 0 && sys_off.checked_add(sys_len).is_none_or(|e| e > meta_at)) {
                 return Err(fmt_err("system area outside the partition or the data area"));
             }
             if sys_len != 0 {
@@ -438,7 +440,7 @@ impl MrImage {
                     if sys_len + (r as u64) * bs >= len {
                         return Err(fmt_err("stored block past the end of its partition"));
                     }
-                    if off + clen as u64 > meta_at || clen as u64 > bs + bs / 8 + 64 {
+                    if off.checked_add(clen as u64).is_none_or(|e| e > meta_at) || clen as u64 > bs + bs / 8 + 64 {
                         return Err(fmt_err("block outside the data area"));
                     }
                 }

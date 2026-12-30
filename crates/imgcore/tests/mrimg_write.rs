@@ -203,3 +203,118 @@ fn write_then_read_medium() {
 fn write_then_read_high() {
     check(2, None);
 }
+
+/// Zeros, except the first sectors.
+struct Sparse(u64, Vec<u8>);
+impl BlockSource for Sparse {
+    fn size(&self) -> u64 {
+        self.0
+    }
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        buf.fill(0);
+        if let Some(head) = usize::try_from(offset).ok().and_then(|o| self.1.get(o..)) {
+            let n = head.len().min(buf.len());
+            buf[..n].copy_from_slice(&head[..n]);
+        }
+        Ok(())
+    }
+}
+
+/// Writes a GPT disk with one nearly empty partition of `len` bytes.
+fn write_large(len: u64, out: &std::path::Path) -> imgcore::Result<()> {
+    let size = len + 64 * MIB;
+    let mut head = vec![0u8; 63 * 512];
+    head[446..462].copy_from_slice(&mbr_entry(0xEE, 512, 512));
+    head[510..512].copy_from_slice(&[0x55, 0xAA]);
+    head[1024..1040].copy_from_slice(&imgcore::layout::guid_bytes("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"));
+    head[1040] = 1;
+    head[1056..1064].copy_from_slice(&2048u64.to_le_bytes());
+    head[1064..1072].copy_from_slice(&(2048 + len / 512 - 1).to_le_bytes());
+    let entries = crc32fast::hash(&head[1024..1024 + 128 * 128]);
+    let h = &mut head[512..1024];
+    h[..8].copy_from_slice(b"EFI PART");
+    for (at, v) in [(8, 0x10000u32), (12, 92), (80, 128), (84, 128), (88, entries)] {
+        h[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    for (at, v) in [(24, 1), (32, size / 512 - 1), (40, 34), (48, size / 512 - 34), (72, 2)] {
+        h[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    let c = crc32fast::hash(&h[..92]);
+    h[16..20].copy_from_slice(&c.to_le_bytes());
+    let part = MrPartition {
+        index: 0,
+        offset: MIB,
+        len,
+        entry: mbr_entry(7, MIB, 512),
+        kind: 7,
+        signature: 0,
+        letter: 0,
+        volume: String::new(),
+        label: String::new(),
+        fs: MrFs::Ntfs { cluster: 65536, record: 1024, free_clusters: 0, mft_at: 2 * MIB },
+    };
+    let extents = [Extent::new(0, 33 * MIB, ExtentKind::Data), Extent::new(33 * MIB, size - 33 * MIB, ExtentKind::Unallocated)];
+    let opts = MrWriteOptions {
+        compression: 1,
+        image_id: [1; 8],
+        unix_time: 1_797_216_575,
+        name: "t".into(),
+        uuid: "975eaa8b-b58a-4b1e-a99b-3c7b6c893671".into(),
+        recorded_path: out.to_string_lossy().to_string(),
+        threads: 2,
+        damage: None,
+        cancel: None,
+    };
+    write_mrimg(&mut Sparse(size, head), &extents, &mrdisk(size), &[part], out, &opts, &mut |_, _| {}).map(|_| ())
+}
+
+#[test]
+fn the_largest_partition_reads_back_and_a_larger_one_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("large-00-00.mrimg");
+    write_large(28 << 40, &out).unwrap();
+    assert_eq!(MrImage::open(&out).unwrap().parts[0].len, 28 << 40);
+    std::fs::remove_file(&out).unwrap();
+    for len in [(28 << 40) + MIB, 40 << 40, 64 << 40] {
+        let e = write_large(len, &out).unwrap_err().to_string();
+        assert!(e.contains(".cimg"), "{e}");
+        assert!(!out.exists(), "refused before the file is made");
+    }
+}
+
+#[test]
+fn a_block_outside_the_file_is_found_on_opening() {
+    let d = disk();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("t-00-00.mrimg");
+    let opts = MrWriteOptions {
+        compression: 1,
+        image_id: [1; 8],
+        unix_time: 1_797_216_575,
+        name: "t".into(),
+        uuid: "975eaa8b-b58a-4b1e-a99b-3c7b6c893671".into(),
+        recorded_path: out.to_string_lossy().to_string(),
+        threads: 2,
+        damage: None,
+        cancel: None,
+    };
+    write_mrimg(&mut MemSource(d.bytes.clone()), &d.extents, &mrdisk(d.bytes.len() as u64), &d.parts, &out, &opts, &mut |_, _| {}).unwrap();
+    let img = MrImage::open(&out).unwrap();
+    // The 21st stored block of the first partition: not read while opening.
+    let r = img.parts[0].records.iter().filter(|r| r.clen != 0).nth(20).unwrap();
+    let sys = img.parts[2].records.iter().find(|r| r.clen != 0).map(|r| r.off).unwrap();
+    assert!(sys > 0);
+    let mut b = std::fs::read(&out).unwrap();
+    let key = [&r.off.to_le_bytes()[..], &r.md5].concat();
+    let at = b.windows(24).rposition(|w| w == key).unwrap();
+    let n = b.len();
+    let meta = u64::from_le_bytes(b[n - 48..n - 40].try_into().unwrap()) as usize - 512;
+    for off in [u64::MAX - 10, n as u64] {
+        b[at..at + 8].copy_from_slice(&off.to_le_bytes());
+        let h = imgcore::mrimg::md5(&b[meta + 512..n - 16]);
+        b[n - 16..].copy_from_slice(&h);
+        std::fs::write(&out, &b).unwrap();
+        let e = MrImage::open(&out).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains("block outside the data area"), "{e}");
+    }
+}

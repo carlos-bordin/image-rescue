@@ -42,6 +42,14 @@ pub fn refusals(info: &DiskInfo) -> Vec<String> {
     if info.partitions.is_empty() {
         v.push(format!("disk {} has no partitions", info.number));
     }
+    for p in info.partitions.iter().filter(|p| p.len > imgcore::mrimg_write::MAX_PARTITION) {
+        v.push(format!(
+            "partition {} of disk {} is larger than {} TiB, too large for a Macrium image: save it as .cimg",
+            p.number,
+            info.number,
+            imgcore::mrimg_write::MAX_PARTITION >> 40
+        ));
+    }
     // Logical partitions (inside an MBR extended partition) are not written: every partition
     // must be one of the four primary entries in sector 0.
     if info.style == Style::Mbr {

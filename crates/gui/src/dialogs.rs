@@ -988,6 +988,7 @@ impl Dialog for ApplyWim {
     fn create(&mut self, h: HWND) {
         self.l_file = label(h, "Windows file (.wim, .esd):");
         self.file = edit(h, "", 0, false);
+        send(self.file, windows_sys::Win32::UI::Controls::EM_SETREADONLY, 1, 0);
         self.browse = button(h, "Choose...", ID_BROWSE);
         self.l_edition = label(h, "Edition:");
         self.edition = combo(h, ID_EDITION);
@@ -1556,6 +1557,7 @@ impl Dialog for UsbWriter {
         self.drv_browse = button(h, "Choose...", ID_USB_DRIVERS);
         self.l_file = label(h, "Rescue ISO:");
         self.file = edit(h, "", 0, false);
+        send(self.file, windows_sys::Win32::UI::Controls::EM_SETREADONLY, 1, 0);
         self.browse = button(h, "Choose...", ID_BROWSE);
         self.summary = edit(h, "", 0, true);
         self.typed_label = label(h, "");

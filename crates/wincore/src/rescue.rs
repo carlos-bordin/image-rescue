@@ -585,3 +585,15 @@ pub fn build_iso(opts: &RescueOptions, ui: &dyn JobUi) -> Result<RescueReport, S
     summary.insert(2.min(summary.len()),"boots on UEFI and legacy BIOS; write it to a USB stick with \"Create or update rescue USB...\"".into());
     Ok(RescueReport { iso_bytes, seconds: t0.elapsed().as_secs_f64(), summary })
 }
+
+#[cfg(test)]
+mod tests {
+    /// A second program does not delete the media the first one is still building.
+    #[test]
+    fn only_one_program_builds_rescue_media() {
+        let first = super::build_lock().unwrap();
+        assert!(super::build_lock().unwrap_err().contains("another Image Rescue program"));
+        drop(first);
+        super::build_lock().unwrap();
+    }
+}

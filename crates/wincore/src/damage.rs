@@ -492,6 +492,14 @@ mod tests {
     }
 
     #[test]
+    fn files_whose_names_were_not_kept_are_counted() {
+        let hits = vec![Hit { kind: Kind::Windows, path: "Windows\\a.dll".into(), lost: 4096 }];
+        let d = [PartDamage { partition: 3, fs: "NTFS".into(), lost: 4096, report: Some(Report { hits, lost_records: 0, elsewhere: 0 }), more: 5 }];
+        let l = lines(&d, 5).join("\n");
+        assert!(l.contains("Windows\\a.dll") && l.contains("5 more damaged"), "{l}");
+    }
+
+    #[test]
     fn damage_survives_the_metadata() {
         let hit = |kind, path: &str| Hit { kind, path: path.into(), lost: 4096 };
         let d = vec![

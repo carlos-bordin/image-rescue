@@ -1,8 +1,14 @@
 # HANDOVER: read this first in a clean session
 
-Written 2026-12-11 by Claude Code at the owner's request (they left the machine); last updated 2026-12-21.
+Written 2026-12-11 by Claude Code at the owner's request (they left the machine); last updated 2026-12-30.
 
-**Newest kit (2026-12-23): `dist\ImageRescue-8d14efa`** (new UI layout, code review and session logs; no ISOs yet, the ones in `ImageRescue-2628caa` hold the older program without session logs); it replaces every older kit named below. Next: owner `MRIMG-WRITE-TEST.md` B and C (Reflect restore + boot), then item 4e3's unfinished disk 1 comparison.
+**Newest kit (2026-12-30):** the folder `dist\ImageRescue-<commit>` named after the last commit of branch `review-fixes` (`git log -1 --format=%h review-fixes`), with programs and both rescue ISOs built from that commit (`--no-pc-drivers`). It replaces every kit named below. Of the older ones only `2628caa` and `8d14efa` are kept (owner, 2026-12-30); wherever this file names another kit, use the newest one.
+
+**Whole-project review (2026-12-30, branch `review-fixes`, not merged and not pushed):** 78 patches, then the tests on virtual disks, which found three that needed more (R1, J3, J8), then the open work and the owner's decisions. All of it is in `docs/review-2026-12-30/`: `FINDINGS.md`, `VHD-TESTS.md` (every row has its result), `OPEN-WORK.md` (part B: decisions). What changed for users: `docs/DESIGN.md` 10b.
+- **Next: the owner runs part C of `OPEN-WORK.md` on the other machine with the newest kit** (rescue stick, RAID controller, Fast Startup image, old BIOS PC, shared folder, two monitors). Wait for those results before merging into `main`.
+- Known limit: two virtual disks of the same size have no serial number; when one is swapped for the other the program cannot tell. The confirmation shows the disk that is there.
+- Not tried anywhere yet: everything above in the rescue environment, Explorer started from the program (G16), a driver package that makes DISM itself fail (B7), exit code 2 of a backup with real read errors.
+- Still open from before: `MRIMG-WRITE-TEST.md` B and C (Reflect restore + boot), item 4e3's unfinished disk 1 comparison.
 
 **Start here (2026-12-13, night):** improvement batches 1 and 2 ("next tier") from `docs/research/07-feature-improvements.md` are applied (items 4z and 4z2 below); owner steps `docs/BATCH2-TEST.md` and `docs/BATCH1-TEST.md`, both in the newest kit **`dist\ImageRescue-868f86d`** (exes + both ISOs rebuilt at 868f86d; `dist\ImageRescue-a4f3a11` is superseded). Older owner tests still pending, all in the kit `dist\ImageRescue-9f3ea0b` (exes + both rescue ISOs at 9f3ea0b, `--no-pc-drivers`): `PARITY-TEST.md` (network folder, rescue USB with this PC's drivers, MBR boot repair, rescue warnings, restore onto a smaller disk, delta restore; 4s-4y), `NEW-HARDWARE-TEST.md`, `CLONE-BROWSE-TEST.md` A-D, `MACRIUM-IMPORT.md` route A0, and the SMI-stick USB fix (4r) still unconfirmed. Macrium-parity queue: `docs/research/06-macrium-comparison.md` (done: network folders, driver harvest, boot checks, BIOS repair, shrink on restore, delta write; next: delta phase 2 = skip image reads for chunks already on the target, or owner-gated items). Hyper-V VMs are allowed for tests (owner, 2026-12-13); physical disks never.
 
@@ -21,7 +27,7 @@ Owner preferences: **be terse, execute instead of explaining** (talk at length o
 Done and tested:
 - `docs/FORMAT.md`: `.cimg` v1.0 spec (records, header/footer, diskmap, stream, index, integrity levels, pack-ordered restore).
 - `crates/imgcore`: container writer (FastCDC dedup, BLAKE3, parallel zstd solid packs, zero-run detection), reader, 3-level verify (quick / structural / full, uncached read-back), salvage scan, pack-ordered restore to a `BlockSink`. 11 integration tests in `crates/imgcore/tests/container.rs`, all passing.
-- `crates/cimg`: dev CLI: `create`, `info`, `verify`, `restore`, `salvage` (plain files); `disks`, `bitmap`, `plan`, `backup` (Windows disks).
+- `crates/cimg`: dev CLI: `create`, `info`, `verify`, `restore`, `salvage` (plain files); `disks`, `plan`, `backup` (Windows disks).
 - End-to-end real-data check: 2 GiB of Windows files, create then verify then restore, SHA-256 identical. Balanced preset 2.84x at ~97 MB/s.
 - Benchmark (see `docs/research/04-codec-benchmark-1.md`): presets fast=L3, balanced=L9/w25, **max=L18 with 4 MiB packs since 2026-12-22 (default, owner approved; before: L17/w27, 64 MiB)**, ultra=L19/w27. Level 19 was too slow for the 1-2 h target.
 - `crates/wincore` (Windows layer): physical disk enumeration + layout (`disk.rs`), unbuffered raw reads (`RawDisk`), volume to disk-offset mapping (`volume.rs`), NTFS cluster bitmap and file extents (`ntfs.rs`), **VSS snapshot requestor** hand-bound over the COM vtable (`vss.rs`; vtable order verified against the SDK header `vsbackup.h`), disk planner producing the extent list + composite source (`analyze.rs`).

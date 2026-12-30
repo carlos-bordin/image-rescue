@@ -57,7 +57,8 @@ function Get-OwnDisk([string]$n) {
 function Invoke-Cimg([string[]]$a) {
     $ErrorActionPreference = 'Continue'
     & $cimg @a 2>&1 | ForEach-Object { ("$_" -split "`r")[-1] } | Where-Object { $_.Trim() }
-    if ($LASTEXITCODE) { "cimg failed, exit code $LASTEXITCODE"; exit $LASTEXITCODE }
+    if ($LASTEXITCODE -eq 2) { 'finished, but look at the warnings (exit code 2)' }
+    elseif ($LASTEXITCODE) { "cimg failed, exit code $LASTEXITCODE"; exit $LASTEXITCODE }
 }
 
 switch ($Action) {

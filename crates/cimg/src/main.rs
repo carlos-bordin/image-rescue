@@ -27,7 +27,6 @@ USAGE:
                                         this PC's storage/network drivers missing in WinPE are added unless --no-pc-drivers)
   cimg disks   (the disks of this PC and their partitions)
   cimg plan <disk#> [--no-vss]   (read-only: what a backup of the disk would store)
-  cimg bitmap <volume>   (read-only: used clusters of an NTFS volume, e.g. \\\\.\\C:)
   cimg backup <disk#> <out.cimg|out.mrimg> [--no-vss] [--preset fast|balanced|max|ultra] [--mr-compression none|medium|high]
                      [--no-verify] [--damaged-minutes N]   (N: how long bad areas of a failing disk are tried once the rest is saved; normally 120)
   cimg read-speed <disk#> [--no-vss]   (read-only: how fast the disk is read with 1, 2 and 8 reads at once)
@@ -62,7 +61,27 @@ USAGE:
 The source of 'create' and the target of 'restore' are plain files; 'backup', 'clone' and
 'restore-disk' work on disks and need administrator rights. A written image is verified
 uncached unless --no-verify is given; a restore verifies the image first unless --skip-verify.
+
+Exit code: 0 = done, 1 = error or cancelled, 2 = done, but look at the warnings ('backup' with
+unreadable areas; 'boot-check' and 'secboot-check' that found a problem).
 ";
+
+/// The command finished, but found something a script should know about: exit code 2.
+static ATTENTION: AtomicBool = AtomicBool::new(false);
+
+fn attention(found: bool) {
+    if found {
+        ATTENTION.store(true, Ordering::Relaxed);
+    }
+}
+
+fn exit_code(ok: bool) -> u8 {
+    match (ok, ATTENTION.load(Ordering::Relaxed)) {
+        (false, _) => 1,
+        (true, true) => 2,
+        (true, false) => 0,
+    }
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -71,7 +90,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     // Commands that change a disk, make or check a backup, or touch the network leave a session log.
-    let logged = !matches!(args[0].as_str(), "create" | "restore" | "info" | "disks" | "bitmap" | "wim-info" | "net-list" | "vhd-create") && options(&args[0]).is_some();
+    let logged = !matches!(args[0].as_str(), "create" | "restore" | "info" | "disks" | "wim-info" | "net-list" | "vhd-create") && options(&args[0]).is_some();
     let job = logged.then(|| {
         std::panic::set_hook(Box::new(|i| {
             eprintln!("{i}");
@@ -92,15 +111,12 @@ fn main() -> ExitCode {
     if let Some(job) = job {
         job.end(&r.as_ref().map(|_| String::new()).map_err(|e| e.to_string()), cancel().load(Ordering::Relaxed));
         job.after();
-        trace::end(if r.is_ok() { "exit=0" } else { "exit=1" });
+        trace::end(&format!("exit={}", exit_code(r.is_ok())));
     }
-    match r {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("error: {e}");
-            ExitCode::FAILURE
-        }
+    if let Err(e) = &r {
+        eprintln!("error: {e}");
     }
+    ExitCode::from(exit_code(r.is_ok()))
 }
 
 /// Commands that look at the cancel flag while they work.
@@ -201,7 +217,7 @@ fn options(cmd: &str) -> Option<(&'static [&'static str], &'static [&'static str
         "net-map" => (&[], &["--user", "--password", "--letter"]),
         "save-drivers" => (&[], &["--from-disk", "--to"]),
         "rescue-iso" => (&["--bootex", "--no-pc-drivers"], &["--drivers"]),
-        "info" | "salvage" | "disks" | "bitmap" | "vhd-detach" | "bitlocker-unlock" | "wim-info" | "net-list" | "net-unmap" | "controllers" => (&[], &[]),
+        "info" | "salvage" | "disks" | "vhd-detach" | "bitlocker-unlock" | "wim-info" | "net-list" | "net-unmap" | "controllers" => (&[], &[]),
         _ => return None,
     })
 }
@@ -548,7 +564,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 let preset = wincore::jobs::Preset::parse(opt(rest, "--preset").unwrap_or("max"))
                     .ok_or("unknown preset (fast|balanced|max|ultra)")?;
                 let ui = CliUi::new();
-                wincore::jobs::backup(
+                let r = wincore::jobs::backup(
                     n,
                     &out,
                     &wincore::jobs::BackupOptions {
@@ -565,6 +581,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     },
                     &ui,
                 )?;
+                attention(!r.unreadable.is_empty());
                 return Ok(());
             }
             let disk = wincore::disk::query_source(n)?;
@@ -722,6 +739,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     println!("disk {n}: no EFI system partition with a Windows boot manager");
                 }
                 for l in v {
+                    attention(l.starts_with("WARNING"));
                     println!("{l}");
                 }
                 return Ok(());
@@ -740,7 +758,9 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             );
             for f in pos {
                 let b = std::fs::read(f).map_err(|e| format!("{f}: {e}"))?;
-                println!("{}", wincore::secboot::describe(f, &b, &fw));
+                let l = wincore::secboot::describe(f, &b, &fw);
+                attention(l.starts_with("WARNING"));
+                println!("{l}");
             }
             Ok(())
         }
@@ -869,6 +889,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             if v.is_empty() {
                 println!("no problem found for this PC's storage controllers");
             }
+            attention(!v.is_empty());
             for l in v {
                 println!("warning: {l}");
             }
@@ -946,25 +967,6 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             wincore::vhd::detach(std::path::Path::new(pos[0]))?;
             println!("detached");
-            Ok(())
-        }
-        "bitmap" => {
-            // cimg bitmap <\\.\C: or volume/snapshot path>
-            if pos.len() != 1 {
-                return Err(USAGE.into());
-            }
-            let h = wincore::handle::open(pos[0], wincore::handle::GENERIC_READ, 0)?;
-            let nd = wincore::ntfs::volume_data(&h)?;
-            let runs = wincore::ntfs::used_cluster_runs(&h, nd.total_clusters)?;
-            let used: u64 = runs.iter().map(|r| r.1).sum();
-            println!(
-                "cluster {} B, {} clusters, used {} ({}), {} runs",
-                nd.bytes_per_cluster,
-                nd.total_clusters,
-                used,
-                fmt_bytes(used * nd.bytes_per_cluster as u64),
-                runs.len()
-            );
             Ok(())
         }
         "salvage" => {
@@ -1131,6 +1133,14 @@ mod tests {
         assert_eq!(parse("net-map x --password --odd --user u").unwrap(), ["x"]);
         assert!(parse("no-such-command").is_err());
         assert!(!parse("net-map x --password=geheim").unwrap_err().contains("geheim"));
+    }
+
+    #[test]
+    fn a_finding_has_its_own_exit_code() {
+        attention(false);
+        assert_eq!((exit_code(true), exit_code(false)), (0, 1));
+        attention(true);
+        assert_eq!((exit_code(true), exit_code(false)), (2, 1));
     }
 
     /// Refused before anything is opened.

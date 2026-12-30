@@ -32,15 +32,21 @@ Changing them moves a lot of tested code for no change in behaviour.
 
 - **Q1** N3: unlocked BitLocker partitions with FAT, exFAT or ReFS inside are now refused, also when only another
    partition of that disk matters. Keep it like that?
+   **Owner, 2026-12-30:** keep it refused.
 - **Q2** `cimg bitmap` and `cimg vhd-create` are left from development; the GUI and the other commands do not use them
    (tests V2 and V3 use `vhd-create`). Remove, or keep?
+   **Owner, 2026-12-30:** `bitmap` removed, `vhd-create` kept.
 - **Q3** A backup with unreadable areas, and `boot-check` / `secboot-check` with warnings, end with exit code 0. A script
    cannot tell. Give them a code of their own, for example 2?
+   **Owner, 2026-12-30:** yes, exit code 2. Checked with the real program for `boot-check` and `secboot-check`; for `backup` only the unit test (no disk with real read errors here).
 - **Q4** `dist\` has 15 kits (11 GB) and `target\alt` 203 MB. HANDOVER.md says the newest kit replaces the older ones, but
    its ISOs are only in older kits. Which may be deleted? Show the list; delete only what they name.
+   **Owner, 2026-12-30:** keep `2628caa` and `8d14efa`; the other 13 kits and `target\alt` go once the new kit with fresh ISOs is made.
 - **Q5** Four leftovers of older test runs with nothing but test values: registry keys
    `HKCU\Software\ImageRescueRegfTest` + 13980, 17340, 19244, 19852, and the folders `%TEMP%\regf-test-` + the same numbers. Delete them?
+   **Owner, 2026-12-30:** delete them.
 - **Q6** Should `docs/future-improvements/` and the skill files (`.agents/`, `.claude/`, `skills-lock.json`) be committed?
+   **Owner, 2026-12-30:** `docs/future-improvements/` yes, the skill files no.
 
 ## C. Tests for the owner, on their other machine
 

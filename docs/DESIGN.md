@@ -231,6 +231,9 @@ Whole-project review (2026-12-30, findings and tests: `docs/review-2026-12-30/RE
 - In the rescue environment a rescue stick is never erased (an update of its rescue files stays possible), and drivers are loaded only from rescue media.
 - Read retries after a dropout stop when another connected disk looks exactly like the lost one.
 - `cimg`: Ctrl+C stops at a safe point; options and arguments without effect are errors; `boot-check` fails when it could not check.
+  Exit codes (owner, 2026-12-30): 0 done, 1 error or stopped, 2 done with something to look at (`backup` with unreadable areas; `boot-check` and `secboot-check` that found a problem). `bitmap` was removed; `vhd-create` stays for tests.
+- Owner, 2026-12-30: an unlocked BitLocker partition with FAT, exFAT or ReFS stays refused, also when only another partition of that disk matters.
+- Question windows follow a monitor with another scale. `cimg` prints the warnings of a finished clone or shrink, as the window does.
 
 ## 11. Build order
 

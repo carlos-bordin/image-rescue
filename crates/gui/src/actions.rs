@@ -219,8 +219,8 @@ pub fn act_clone(hwnd: HWND) {
     }
     let (prep, snapshot, readback) = match dialogs::confirm_clone(hwnd, src.number, dst.number) {
         Some(dialogs::CloneChoice::Clone(p, s, r)) => (p, s, r),
-        Some(dialogs::CloneChoice::Shrink(t)) => {
-            shrink_job(hwnd, wincore::shrink::ShrinkSource::Disk(src.number), t);
+        Some(dialogs::CloneChoice::Shrink) => {
+            shrink_job(hwnd, wincore::shrink::ShrinkSource::Disk(src.number), dst.number);
             return;
         }
         None => {

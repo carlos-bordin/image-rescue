@@ -320,7 +320,7 @@ struct ConfirmRestore {
     result: Option<(Prep, bool, bool)>,
     /// Clone onto a target too small for the layout: OK hands it to the shrink dialog.
     shrink: bool,
-    shrink_chosen: Option<u32>,
+    shrink_chosen: bool,
     l_from: HWND,
     from: HWND,
     l_onto: HWND,
@@ -524,7 +524,7 @@ impl Dialog for ConfirmRestore {
             }
             ID_OK => {
                 if self.shrink {
-                    self.shrink_chosen = Some(self.disk);
+                    self.shrink_chosen = true;
                     return true;
                 }
                 if !self.typed_ok() {
@@ -549,7 +549,7 @@ impl Dialog for ConfirmRestore {
     }
 }
 
-fn run_confirm(owner: HWND, title: &str, src: Src, disk: u32, parts: Vec<(u32, u64, u64, bool)>) -> Option<(Option<(Prep, bool, bool)>, Option<u32>)> {
+fn run_confirm(owner: HWND, title: &str, src: Src, disk: u32, parts: Vec<(u32, u64, u64, bool)>) -> Option<(Option<(Prep, bool, bool)>, bool)> {
     let n = null_hwnd();
     let d = ConfirmRestore {
         src,
@@ -558,7 +558,7 @@ fn run_confirm(owner: HWND, title: &str, src: Src, disk: u32, parts: Vec<(u32, u
         prep: None,
         result: None,
         shrink: false,
-        shrink_chosen: None,
+        shrink_chosen: false,
         l_from: n,
         from: n,
         l_onto: n,
@@ -583,8 +583,8 @@ fn run_confirm(owner: HWND, title: &str, src: Src, disk: u32, parts: Vec<(u32, u
 pub enum CloneChoice {
     /// Plan, VSS snapshot, read back.
     Clone(ClonePrep, bool, bool),
-    /// The target (too small) was chosen for a shrink-and-clone.
-    Shrink(u32),
+    /// The target is too small: shrink and clone.
+    Shrink,
 }
 
 /// Shows the restore summary for `image` -> disk `disk`. Returns the confirmed plan and
@@ -614,8 +614,8 @@ pub fn confirm_clone(owner: HWND, source: u32, target: u32) -> Option<CloneChoic
         }
     };
     let (r, shrink) = run_confirm(owner, "Confirm clone", Src::Disk(source), target, parts)?;
-    if let Some(t) = shrink {
-        return Some(CloneChoice::Shrink(t));
+    if shrink {
+        return Some(CloneChoice::Shrink);
     }
     match r? {
         (Prep::Clone(p), v, r) => Some(CloneChoice::Clone(p, v, r)),
@@ -689,17 +689,21 @@ impl Dialog for NewDisk {
                 false
             }
             ID_MATCH => {
-                let filter = [("Disk images (*.cimg)", "*.cimg")];
-                if let Some(img) = file_dialog(h, false, "Choose the image the disk is for", &filter, "cimg", "") {
-                    match imgcore::Image::open(&img) {
-                        Ok(i) => {
-                            let bytes = wincore::vhd::round_size(i.header.disk_size);
+                if let Some(img) = file_dialog(h, false, "Choose the backup the disk is for", crate::ANY_IMAGE, "cimg", "") {
+                    let size = if wincore::jobs::is_mrimg(&img) {
+                        imgcore::mrimg::MrImage::open(&img).map(|i| (i.disk_size, 512))
+                    } else {
+                        imgcore::Image::open(&img).map(|i| (i.header.disk_size, i.header.sector_size))
+                    };
+                    match size {
+                        Ok((size, sector)) => {
+                            let bytes = wincore::vhd::round_size(size);
                             let text = format!("{:.3}", bytes as f64 / (1u64 << 30) as f64);
                             set_text(self.size, &text);
                             combo_set(
                                 self.sector,
                                 &["512 bytes (normal)".into(), "4096 bytes (4Kn)".into()],
-                                if i.header.sector_size == 4096 { 1 } else { 0 },
+                                if sector == 4096 { 1 } else { 0 },
                             );
                             self.exact = Some((bytes, text));
                         }
@@ -2106,10 +2110,7 @@ impl ImagePicker {
             lv_add(self.list, &image_cells(e));
         }
         if !self.entries.is_empty() {
-            let mut it: windows_sys::Win32::UI::Controls::LVITEMW = unsafe { std::mem::zeroed() };
-            it.stateMask = windows_sys::Win32::UI::Controls::LVIS_SELECTED | windows_sys::Win32::UI::Controls::LVIS_FOCUSED;
-            it.state = it.stateMask;
-            send(self.list, windows_sys::Win32::UI::Controls::LVM_SETITEMSTATE, 0, &it as *const _ as isize);
+            lv_select(self.list, 0);
         }
         set_text(
             self.intro,
@@ -2175,8 +2176,7 @@ impl Dialog for ImagePicker {
                 }
             },
             ID_PICK_OTHER => {
-                let filter = &[("Backups (*.cimg; *.mrimg)", "*.cimg;*.mrimg"), ("Image Rescue backups (*.cimg)", "*.cimg"), ("Macrium Reflect backups (*.mrimg)", "*.mrimg"), ("All files", "*.*")];
-                match file_dialog(h, false, &self.title, filter, "cimg", "") {
+                match file_dialog(h, false, &self.title, crate::ANY_IMAGE, "cimg", "") {
                     Some(p) => {
                         self.result = Some(p);
                         true

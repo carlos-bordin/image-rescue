@@ -349,6 +349,9 @@ impl Image {
         if img.index_or_rebuild()?.1 {
             notes.push("the image's index is damaged; it was rebuilt from the packs".into());
         }
+        if matches!(img.meta_json(), Err(Error::Corrupt(_) | Error::Format(_))) {
+            notes.push("the image's description is damaged: its warnings about unreadable areas, if any, are not known".into());
+        }
         Ok((img, notes))
     }
 }

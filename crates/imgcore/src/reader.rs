@@ -413,6 +413,8 @@ impl Image {
         let index = self.index_or_rebuild()?.0;
         let placements = build_placements(&diskmap, &refs, &index.chunk_lens, self.footer.used_bytes)?;
         drop(refs);
+        let pack_count = index.packs.len() as u64;
+        let first_pack = index.packs.first().map_or(HEADER_LEN as u64, |p| p.file_offset);
         let mut report = RestoreReport::default();
 
         for e in &diskmap {
@@ -448,12 +450,16 @@ impl Image {
                 sc.spawn(move || {
                     let mut rr = RecordReader::new(reader);
                     rr.set_limit(file_len);
-                    if let Err(e) = rr.read_header_block() {
+                    // What lies before the first pack and after the last one is not needed here.
+                    if let Err(e) = rr.read_header_block().and_then(|_| rr.skip(first_pack.saturating_sub(HEADER_LEN as u64))) {
                         let _ = done_tx.send((0, Err(e)));
                         return;
                     }
                     let mut seq = 0u64;
                     loop {
+                        if seq == pack_count {
+                            return;
+                        }
                         let rec = match rr.next_record() {
                             Ok(Some(r)) => r,
                             Ok(None) => return,

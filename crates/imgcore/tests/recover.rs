@@ -115,7 +115,9 @@ fn damaged_index_footer_or_header_still_restores() {
     let (disk, p) = sample(dir.path());
     let good = Image::open(&p).unwrap();
     let len = good.file_len;
-    let cases: [(&str, Vec<u64>); 7] = [
+    let cases: [(&str, Vec<u64>); 9] = [
+        ("meta", vec![good.footer.meta_off + 20]),
+        ("meta-length", vec![good.footer.meta_off + 12]),
         ("index", vec![good.footer.index_off + 30]),
         ("index-sync", vec![good.footer.index_off]),
         ("footer", vec![len - 60]),

@@ -452,6 +452,16 @@ impl<R: Read> RecordReader<R> {
         Ok(b)
     }
 
+    /// Passes over `n` bytes unchecked (`hash_before_footer` is of no use afterwards).
+    pub fn skip(&mut self, n: u64) -> Result<()> {
+        let got = std::io::copy(&mut self.inner.by_ref().take(n), &mut std::io::sink())?;
+        if got != n {
+            return Err(Error::Format("the file ends before its first pack".into()));
+        }
+        self.pos += n;
+        Ok(())
+    }
+
     /// Next record, or `None` at a clean end of file. A partial record is an error.
     pub fn next_record(&mut self) -> Result<Option<Record>> {
         let mut hdr = [0u8; REC_HDR_LEN];

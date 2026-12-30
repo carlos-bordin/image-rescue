@@ -342,6 +342,42 @@ fn coalesce(v: &mut Vec<Extent>) {
     *v = out;
 }
 
+/// `paint` for many places at once (not overlapping), in one pass.
+fn paint_all(v: &mut Vec<Extent>, mut paints: Vec<Extent>) {
+    paints.sort_unstable_by_key(|p| p.offset);
+    let mut out = Vec::with_capacity(v.len() + 2 * paints.len());
+    let mut paints = paints.into_iter().filter(|p| p.len > 0).peekable();
+    for e in v.drain(..) {
+        let mut at = e.offset;
+        while let Some(p) = paints.next_if(|p| p.end() <= e.end()) {
+            if p.end() <= at {
+                continue;
+            }
+            if p.offset > at {
+                out.push(Extent::new(at, p.offset - at, e.kind));
+                at = p.offset;
+            }
+            out.push(Extent::new(at, p.end() - at, p.kind));
+            at = p.end();
+        }
+        // One that goes on in the next extent.
+        if let Some(p) = paints.peek().filter(|p| p.offset < e.end()) {
+            if p.offset > at {
+                out.push(Extent::new(at, p.offset - at, e.kind));
+                at = p.offset;
+            }
+            if at < e.end() {
+                out.push(Extent::new(at, e.end() - at, p.kind));
+                at = e.end();
+            }
+        }
+        if at < e.end() {
+            out.push(Extent::new(at, e.end() - at, e.kind));
+        }
+    }
+    *v = out;
+}
+
 // ---------------------------------------------------------------- planning
 
 /// Where the tables of an MBR disk's logical partitions are: a chain of single sectors.
@@ -898,26 +934,23 @@ fn ntfs_extents(path: &str, part_len: u64, opts: &PlanOptions) -> io::Result<(Ve
     coalesce(&mut v);
 
     let mut excluded = 0u64;
+    let mut paints: Vec<Extent> = Vec::new();
     for (name, is_hiber) in [("pagefile.sys", false), ("swapfile.sys", false), ("hiberfil.sys", true)] {
         let file = format!("{path}\\{name}");
         let Ok(fr) = ntfs::file_extents(&file) else { continue };
-        for (lcn, n) in &fr {
-            paint(&mut v, lcn * bpc, n * bpc, ExtentKind::Unallocated);
-            excluded += n * bpc;
-        }
-        if is_hiber {
-            if let Some((lcn, n)) = fr.first() {
-                let head = opts.hiber_zero_bytes.min(n * bpc);
-                paint(&mut v, lcn * bpc, head, ExtentKind::Zero);
-                excluded -= head;
-            }
+        for (i, (lcn, n)) in fr.iter().enumerate() {
+            let (s, l) = (lcn * bpc, n * bpc);
+            let head = if is_hiber && i == 0 { opts.hiber_zero_bytes.min(l) } else { 0 };
+            paints.push(Extent::new(s, head, ExtentKind::Zero));
+            paints.push(Extent::new(s + head, l - head, ExtentKind::Unallocated));
+            excluded += l - head;
         }
     }
     // Clusters chkdsk marked as bad: NTFS counts them as used, but nothing is stored there and
     // reading them would fail.
     if let Ok(bad) = ntfs::file_extents(&format!("{path}\\$BadClus:$Bad")) {
         for (lcn, n) in bad {
-            paint(&mut v, lcn * bpc, n * bpc, ExtentKind::Unallocated);
+            paints.push(Extent::new(lcn * bpc, n * bpc, ExtentKind::Unallocated));
         }
     }
     // VSS shadow-copy storage ("diff area") files, `System Volume Information\{guid}{3808876b-...}`:
@@ -936,15 +969,16 @@ fn ntfs_extents(path: &str, part_len: u64, opts: &PlanOptions) -> io::Result<(Ve
             for (lcn, n) in &fr {
                 let (s, l) = (lcn * bpc, n * bpc);
                 let z = head.min(l);
-                paint(&mut v, s, z, ExtentKind::Zero);
+                paints.push(Extent::new(s, z, ExtentKind::Zero));
                 if l > z {
-                    paint(&mut v, s + z, l - z, ExtentKind::Unallocated);
+                    paints.push(Extent::new(s + z, l - z, ExtentKind::Unallocated));
                     excluded += l - z;
                 }
                 head -= z;
             }
         }
     }
+    paint_all(&mut v, paints);
     coalesce(&mut v);
     // The snapshot device is only readable up to the last whole cluster (verified on a real volume).
     Ok((v, excluded, cluster_area))
@@ -1114,6 +1148,37 @@ mod tests {
         assert!(fat_type(&disk("", 0x0C).partitions[0]));
         assert!(!fat_type(&disk("A19D880F-05FC-4D3B-A006-743F0F84911E", 0).partitions[0]));
         assert!(!fat_type(&disk("", 0xFD).partitions[0]));
+    }
+
+    #[test]
+    fn paint_all_equals_painting_byte_by_byte() {
+        let mut x = 88172645463325252u64;
+        let mut rnd = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let kinds = [ExtentKind::Data, ExtentKind::Zero, ExtentKind::Unallocated];
+        for _ in 0..20_000 {
+            let (mut v, mut map) = (Vec::new(), Vec::new());
+            for i in 0..1 + rnd(6) {
+                let (l, k) = (1 + rnd(9), kinds[i as usize % 3]);
+                v.push(Extent::new(map.len() as u64, l, k));
+                map.extend(std::iter::repeat_n(k, l as usize));
+            }
+            let (mut p, mut at) = (Vec::new(), rnd(5));
+            while at < map.len() as u64 {
+                let (l, k) = (rnd(7).min(map.len() as u64 - at), kinds[rnd(3) as usize]);
+                p.push(Extent::new(at, l, k));
+                map[at as usize..(at + l) as usize].fill(k);
+                at += l + rnd(4) + 1;
+            }
+            p.reverse();
+            paint_all(&mut v, p);
+            let got: Vec<ExtentKind> = v.iter().flat_map(|e| std::iter::repeat_n(e.kind, e.len as usize)).collect();
+            assert_eq!(got, map);
+        }
     }
 
     struct Flaky(Vec<u64>);

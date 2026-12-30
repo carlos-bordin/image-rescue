@@ -330,6 +330,12 @@ pub fn lv_columns(h: HWND, cols: &[(&str, i32)]) {
     }
 }
 
+pub fn lv_widths(h: HWND, widths: &[i32]) {
+    for (i, w) in widths.iter().enumerate() {
+        send(h, LVM_SETCOLUMNWIDTH, i, *w as isize);
+    }
+}
+
 /// Makes the last column as wide as the room that is left (at least as wide as its heading).
 pub fn lv_fill(h: HWND, last: usize) {
     send(h, LVM_SETCOLUMNWIDTH, last, LVSCW_AUTOSIZE_USEHEADER as isize);

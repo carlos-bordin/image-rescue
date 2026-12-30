@@ -2124,6 +2124,10 @@ impl ImagePicker {
 }
 
 impl Dialog for ImagePicker {
+    fn fonts(&mut self, s: f32) {
+        lv_widths(self.list, &IMAGE_COLUMNS.map(|(_, w)| (w * s) as i32));
+    }
+
     fn create(&mut self, h: HWND) {
         self.intro = label(h, "");
         self.list = lv_create(h, 0);

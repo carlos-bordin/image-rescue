@@ -1559,6 +1559,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with_app(|a| {
                 a.scale = dpi_scale(hwnd);
                 a.c.set_fonts(hwnd, a.scale);
+                lv_widths(a.c.images, &dialogs::IMAGE_COLUMNS.map(|(_, w)| (w * a.scale) as i32));
             });
             SetWindowPos(hwnd, null_hwnd(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
             // Cards, lists and columns in the new scale.

@@ -235,6 +235,13 @@ Whole-project review (2026-12-30, findings and tests: `docs/review-2026-12-30/RE
 - Owner, 2026-12-30: an unlocked BitLocker partition with FAT, exFAT or ReFS stays refused, also when only another partition of that disk matters.
 - Question windows follow a monitor with another scale. `cimg` prints the warnings of a finished clone or shrink, as the window does.
 
+Second review (2026-12-30, the files the first one left out; fixes S1 to S7):
+- A Macrium backup of a disk with a partition over 28 TiB is refused before it starts (`.cimg` has no such limit): our own reader could not open it.
+- A partition table with impossible sector numbers is refused. A partition that ends after its disk, or overlaps the one that grows or shrinks, is refused on a target of another size.
+- A volume that does not say on which disk it lies stops every job that overwrites a disk, with the volume's name. CD drives, RAM disks, empty card readers and volumes that have just gone are left out as before.
+- Restore: the memory for the read-back is reserved before anything is written; if there is not enough, the job ends there. About 60 bytes per stored chunk, 1.5 to 1.8 GB for 4 TB in use (calculated; `imgcore/tests/memory.rs` guards the figure).
+- Damaged or crafted registry files, `.cimg` pack heads and `.mrimg` offsets end in an error on opening.
+
 ## 11. Build order
 
 Image engine -> restore engine -> ISO builder -> GUI. Implementation must run from an elevated session.

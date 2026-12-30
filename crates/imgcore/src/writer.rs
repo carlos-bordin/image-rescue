@@ -80,6 +80,8 @@ pub struct CreateSummary {
     pub unique_bytes: u64,
     pub packs: u32,
     pub file_bytes: u64,
+    /// The destination dropped out meanwhile: the image must be checked (`RetryFile::reopened`).
+    pub reopened: bool,
 }
 
 struct Job {
@@ -543,6 +545,7 @@ pub fn create_image(
         unique_bytes,
         packs: next_pack_id,
         file_bytes,
+        reopened: f.reopened(),
     })
 }
 

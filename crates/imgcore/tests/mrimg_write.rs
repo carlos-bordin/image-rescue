@@ -140,6 +140,10 @@ fn check(compression: u8, recorded: Option<String>) {
     assert_eq!(img.image_id, "0102030405060708");
     assert_eq!(img.parts.len(), 3);
     assert_eq!(img.parts[2].heap, MIB, "FAT system area");
+    assert_eq!(img.identity(), MrImage::open(&out).unwrap().identity());
+    let mut other = img.clone();
+    other.parts[1].records[0].md5[0] ^= 1;
+    assert_ne!(img.identity(), other.identity(), "other data under the same id");
     let mut r = img.source().unwrap();
     // Every Data byte of the plan reads back identical; Zero bytes read as zeros.
     for e in &d.extents {

@@ -137,6 +137,8 @@ pub struct MrWriteSummary {
     /// Uncompressed bytes of the stored blocks and system areas.
     pub data_bytes: u64,
     pub file_bytes: u64,
+    /// The destination dropped out meanwhile: the image must be checked (`RetryFile::reopened`).
+    pub reopened: bool,
 }
 
 /// MFC CArchive string (ANSI): u8 length, or 0xFF + u16, or 0xFF 0xFFFF + u32. Characters
@@ -584,6 +586,7 @@ pub fn write_mrimg(
     let mut f = w.into_inner().map_err(|e| Error::Io(e.into_error()))?;
     f.sync_all()?;
     sum.file_bytes = f.seek(SeekFrom::End(0))?;
+    sum.reopened = f.reopened();
     progress(total, total);
     Ok(sum)
 }

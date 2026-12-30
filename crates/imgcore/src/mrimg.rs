@@ -203,6 +203,25 @@ fn xml_tag(xml: &str, t: &str) -> Option<String> {
 }
 
 impl MrImage {
+    /// Tells this image from every other one, also from a newer one of the same name.
+    pub fn identity(&self) -> String {
+        let mut h = [0u8; 16];
+        for p in &self.parts {
+            // In pieces: a big partition has millions of records.
+            for piece in p.records.chunks(4096) {
+                let mut b = h.to_vec();
+                for r in piece {
+                    b.extend_from_slice(&r.off.to_le_bytes());
+                    b.extend_from_slice(&r.clen.to_le_bytes());
+                    b.extend_from_slice(&r.md5);
+                }
+                h = md5(&b);
+            }
+        }
+        let parts: Vec<_> = self.parts.iter().map(|p| (p.number, p.offset, p.len, p.block, p.heap)).collect();
+        format!("{}-{}-{parts:?}-{:?}-{h:02x?}", self.image_id, self.disk_size, self.fixed.iter().map(|f| (f.0, md5(&f.1))).collect::<Vec<_>>())
+    }
+
     pub fn open(path: &Path) -> Result<MrImage> {
         let mut f = File::open(path)?;
         let n = f.metadata()?.len();

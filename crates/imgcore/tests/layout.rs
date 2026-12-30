@@ -581,3 +581,14 @@ fn an_area_without_a_type_is_kept_on_another_size() {
     let d = mbr_disk(16 * MIB, &[(MIB, 8 * MIB, 7), (2 * MIB, MIB, 0)]);
     assert!(parse(&d).unwrap().plan_with(32 * MIB, Some(1)).is_ok());
 }
+
+/// A newer backup of the same disk under the same name is another image, a copy of a file is not.
+#[test]
+fn an_image_is_told_from_its_successor() {
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let d = gpt_disk(8 * MIB, 512, &[(MIB, 4 * MIB, BASIC)], false);
+    let (one, two) = (image_of(&d, 512, a.path()), image_of(&d, 512, b.path()));
+    assert_ne!(one.identity(), two.identity());
+    std::fs::copy(a.path().join("src.cimg"), b.path().join("copy.cimg")).unwrap();
+    assert_eq!(one.identity(), Image::open(&b.path().join("copy.cimg")).unwrap().identity());
+}

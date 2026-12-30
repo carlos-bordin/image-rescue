@@ -559,7 +559,8 @@ pub fn backup(disk: u32, out: &Path, opts: &BackupOptions, ui: &dyn JobUi) -> Jo
     log.line(&format!("OK: {line}"));
     let unreadable = damage.lost();
     let damage = report_damage(&damage, &unreadable, &found.lock().unwrap(), ui, &mut log);
-    if opts.verify {
+    let check = checks_file(opts.verify, summary.reopened, ui);
+    if check {
         if let Err(e) = verify(&part.tmp, ui) {
             let e = part.unverified(&e);
             log.line(&format!("FAILED: {e}"));
@@ -572,7 +573,7 @@ pub fn backup(disk: u32, out: &Path, opts: &BackupOptions, ui: &dyn JobUi) -> Jo
         data_bytes: summary.data_bytes,
         file_bytes: summary.file_bytes,
         seconds,
-        verified: opts.verify,
+        verified: check,
         plan_lines,
         unreadable,
         damage,
@@ -679,7 +680,8 @@ fn backup_mrimg(
         }
     }
     let damage = report_damage(&damage, &unreadable, &found, ui, log);
-    if opts.verify {
+    let check = checks_file(opts.verify, summary.reopened, ui);
+    if check {
         let checked = imgcore::mrimg::MrImage::open(&part.tmp)
             .map_err(|e| format!("VERIFY FAILED: the written image does not open: {e}"))
             .and_then(|img| verify_mrimg(&img, ui).map_err(|e| format!("VERIFY FAILED: {e}")));
@@ -695,12 +697,23 @@ fn backup_mrimg(
         data_bytes: summary.data_bytes,
         file_bytes: summary.file_bytes,
         seconds,
-        verified: opts.verify,
+        verified: check,
         plan_lines,
         unreadable,
         damage,
     })
 }
+
+/// Is the new image file checked? Against the wish of the user when the destination dropped out while
+/// it was written: something may be missing in it then.
+fn checks_file(wanted: bool, reopened: bool, ui: &dyn JobUi) -> bool {
+    if reopened && !wanted {
+        ui.message("warning: the connection to the destination was lost for a moment, so the image is checked although the check was switched off");
+    }
+    wanted || reopened
+}
+
+const OTHER_IMAGE: &str = "the image file was replaced by another one since it was confirmed; nothing was written";
 
 /// Full uncached verify of an image file.
 pub fn verify(image: &Path, ui: &dyn JobUi) -> JobResult<()> {
@@ -815,11 +828,12 @@ pub fn import_mrimg(input: &Path, out: &Path, preset: Preset, verify_after: bool
         summary.data_bytes as f64 / summary.file_bytes.max(1) as f64,
         fmt_dur(seconds)
     ));
-    if verify_after {
+    let check = checks_file(verify_after, summary.reopened, ui);
+    if check {
         verify(&part.tmp, ui).map_err(|e| part.unverified(&e))?;
     }
     part.finish()?;
-    Ok(BackupReport { data_bytes: summary.data_bytes, file_bytes: summary.file_bytes, seconds, verified: verify_after, plan_lines, unreadable: Vec::new(), damage: Vec::new() })
+    Ok(BackupReport { data_bytes: summary.data_bytes, file_bytes: summary.file_bytes, seconds, verified: check, plan_lines, unreadable: Vec::new(), damage: Vec::new() })
 }
 
 // ---------------------------------------------------------------- clone (disk to disk)
@@ -1340,6 +1354,9 @@ pub fn restore_mrimg(prep: &MrRestorePrep, verify_first: bool, zero_unallocated:
     let (a, b) = (fresh.plan.as_ref().unwrap(), prep.plan.as_ref().unwrap());
     if fresh.check.disk != prep.check.disk || fresh.check.volumes != prep.check.volumes || a.target_parts != b.target_parts || a.target_size != b.target_size {
         return Err("the target disk changed since it was confirmed; nothing was written".into());
+    }
+    if fresh.image.identity() != prep.image.identity() {
+        return Err(OTHER_IMAGE.into());
     }
     let d: &DiskInfo = &fresh.check.disk;
     let n = d.number;
@@ -1907,6 +1924,9 @@ fn restore_impl(prep: &RestorePrep, verify_first: bool, zero_unallocated: bool, 
     let (a, b) = (fresh.plan.as_ref().unwrap(), prep.plan.as_ref().unwrap());
     if fresh.check.disk != prep.check.disk || fresh.check.volumes != prep.check.volumes || a.target_parts != b.target_parts || a.target_size != b.target_size {
         return Err("the target disk changed since it was confirmed; nothing was written".into());
+    }
+    if fresh.image.identity() != prep.image.identity() {
+        return Err(OTHER_IMAGE.into());
     }
     let d: &DiskInfo = &fresh.check.disk;
     let n = d.number;

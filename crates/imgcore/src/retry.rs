@@ -63,6 +63,8 @@ pub struct RetryFile {
     sleeper: fn(u64),
     /// The last wait was in vain.
     gave_up: bool,
+    /// Opened again while writing.
+    reopened: bool,
 }
 
 /// Waits `s` seconds in short slices; returns early when the job is cancelled.
@@ -96,12 +98,12 @@ impl RetryFile {
 
     /// Opens for reading. `flags`: extra Windows open flags (e.g. no buffering), 0 = none.
     pub fn open(path: &Path, flags: u32) -> io::Result<RetryFile> {
-        Ok(RetryFile { path: path.to_path_buf(), f: Self::open_with(path, false, false, flags)?, pos: 0, write: false, flags, sleeper: sleep_secs, gave_up: false })
+        Ok(RetryFile { path: path.to_path_buf(), f: Self::open_with(path, false, false, flags)?, pos: 0, write: false, flags, sleeper: sleep_secs, gave_up: false, reopened: false })
     }
 
     /// Creates (truncates) for writing.
     pub fn create(path: &Path) -> io::Result<RetryFile> {
-        Ok(RetryFile { path: path.to_path_buf(), f: Self::open_with(path, true, true, 0)?, pos: 0, write: true, flags: 0, sleeper: sleep_secs, gave_up: false })
+        Ok(RetryFile { path: path.to_path_buf(), f: Self::open_with(path, true, true, 0)?, pos: 0, write: true, flags: 0, sleeper: sleep_secs, gave_up: false, reopened: false })
     }
 
     /// Test hook: replaces the waiting.
@@ -109,6 +111,12 @@ impl RetryFile {
     pub fn with_sleeper(mut self, f: fn(u64)) -> RetryFile {
         self.sleeper = f;
         self
+    }
+
+    /// Was the file opened again while it was written? What Windows had accepted before, but not yet
+    /// written, can then be missing without any error: only reading the file back shows it.
+    pub fn reopened(&self) -> bool {
+        self.reopened
     }
 
     pub fn file(&self) -> &File {
@@ -145,6 +153,7 @@ impl RetryFile {
             if let Ok(mut f) = Self::open_with(&self.path, self.write, false, self.flags) {
                 if f.seek(SeekFrom::Start(self.pos)).is_ok() {
                     self.f = f;
+                    self.reopened |= self.write;
                 }
             }
         }
@@ -209,6 +218,29 @@ mod tests {
         let mut s = String::new();
         r.read_to_string(&mut s).unwrap();
         assert_eq!(s, "world");
+    }
+
+    /// The drive drops out and what it had not written yet is gone: every call succeeds, the file has a hole.
+    #[test]
+    fn a_dropout_while_writing_is_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("f.bin");
+        let mut w = RetryFile::create(&p).unwrap().with_sleeper(|_| {});
+        w.write_all(&[7; 1000]).unwrap();
+        assert!(!w.reopened());
+        let mut dead = true;
+        w.again("writing", |f| {
+            if std::mem::take(&mut dead) {
+                f.set_len(600)?;
+                return Err(io::Error::from_raw_os_error(1167));
+            }
+            Ok(())
+        })
+        .unwrap();
+        w.write_all(&[7; 1000]).unwrap();
+        w.sync_all().unwrap();
+        assert!(w.reopened());
+        assert_eq!(std::fs::read(&p).unwrap().iter().filter(|b| **b == 0).count(), 400);
     }
 
     /// A failing operation is retried after a reopen at the same position.

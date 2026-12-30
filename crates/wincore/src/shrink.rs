@@ -66,6 +66,8 @@ pub struct ShrinkPrep {
     pub part: u32,
     pub part_offset: u64,
     pub part_len: u64,
+    /// Which image or disk was confirmed (`Facts::id`).
+    pub source_id: String,
     /// Data in that partition (exact for images; used space of the volume for a disk).
     pub part_used: u64,
     /// Largest length it may keep on the target.
@@ -168,6 +170,8 @@ pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
 
 /// What planning needs to know about a source.
 struct Facts {
+    /// Tells the source from another image of that name or another disk of that number.
+    id: String,
     size: u64,
     sector: u32,
     layout: SourceLayout,
@@ -186,6 +190,10 @@ fn facts_from(size: u64, sector: u32, read: &mut dyn FnMut(u64, usize) -> imgcor
     Ok((layout, ntfs))
 }
 
+fn disk_id(d: &crate::disk::DiskInfo) -> String {
+    format!("{d:?}")
+}
+
 fn facts(src: &ShrinkSource) -> JobResult<Facts> {
     let by_ranges = |layout: &SourceLayout, data: &[(u64, u64)]| -> Vec<(u64, u64)> {
         layout.parts.iter().map(|p| (p.offset, data.iter().map(|&(a, b)| b.min(p.offset + p.len).saturating_sub(a.max(p.offset))).sum())).collect()
@@ -197,7 +205,7 @@ fn facts(src: &ShrinkSource) -> JobResult<Facts> {
             let (layout, ntfs) = facts_from(size, sector, &mut |o, l| img.read_disk_range(o, l))?;
             let data: Vec<(u64, u64)> = img.diskmap().map_err(|e| e.to_string())?.iter().filter(|e| e.kind == ExtentKind::Data).map(|e| (e.offset, e.offset + e.len)).collect();
             let used = by_ranges(&layout, &data);
-            Ok(Facts { size, sector, layout, ntfs, data: Some(data), used })
+            Ok(Facts { id: img.identity(), size, sector, layout, ntfs, data: Some(data), used })
         }
         ShrinkSource::Mrimg(path) => {
             let img = imgcore::mrimg::MrImage::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
@@ -210,7 +218,7 @@ fn facts(src: &ShrinkSource) -> JobResult<Facts> {
             })?;
             let data: Vec<(u64, u64)> = img.extents().iter().filter(|e| e.kind == ExtentKind::Data).map(|e| (e.offset, e.offset + e.len)).collect();
             let used = by_ranges(&layout, &data);
-            Ok(Facts { size, sector: 512, layout, ntfs, data: Some(data), used })
+            Ok(Facts { id: img.identity(), size, sector: 512, layout, ntfs, data: Some(data), used })
         }
         ShrinkSource::Disk(n) => {
             let d = crate::disk::query_source(*n).map_err(|e| format!("cannot open source disk {n}: {e}"))?;
@@ -225,7 +233,7 @@ fn facts(src: &ShrinkSource) -> JobResult<Facts> {
                 .iter()
                 .map(|p| (p.offset, crate::target::volume_at(*n, p.offset).and_then(|v| crate::volume::used(&format!("{}\\", v.trim_end_matches('\\')))).unwrap_or(p.len)))
                 .collect();
-            Ok(Facts { size: d.size, sector: d.sector_size, layout, ntfs, data: None, used })
+            Ok(Facts { id: disk_id(&d), size: d.size, sector: d.sector_size, layout, ntfs, data: None, used })
         }
     }
 }
@@ -399,6 +407,7 @@ pub fn prepare_shrink(src: &ShrinkSource, disk: u32, part: Option<u32>, work: Op
         part: p.number,
         part_offset: p.offset,
         part_len: p.len,
+        source_id: f.id,
         part_used,
         new_len,
         work_need,
@@ -466,8 +475,12 @@ pub fn restore_shrink(prep: &ShrinkPrep, readback: bool, ui: &dyn JobUi) -> JobR
     if fresh.check.disk != prep.check.disk || fresh.new_len != prep.new_len {
         return Err(format!("disk {n} changed since you confirmed; nothing was written"));
     }
+    let other = || format!("the {} is not the one you confirmed any more; nothing was written", prep.source.what());
     let started = std::time::Instant::now();
     let f = facts(&prep.source)?;
+    if f.id != prep.source_id {
+        return Err(other());
+    }
     let (size, sector) = (f.size, f.sector);
 
     // 1. Temporary copy.
@@ -492,12 +505,18 @@ pub fn restore_shrink(prep: &ShrinkPrep, readback: bool, ui: &dyn JobUi) -> JobR
             if rp.refused() {
                 return Err(refused(&rp.check.refusals));
             }
+            if rp.image.identity() != prep.source_id {
+                return Err(other());
+            }
             crate::jobs::restore_into_new_vhd(&rp, ui).map_err(step1)?;
         }
         ShrinkSource::Mrimg(img) => {
             let mut rp = crate::jobs::prepare_mrimg_restore(img, vn, None, false)?;
             if rp.refused() {
                 return Err(refused(&rp.check.refusals));
+            }
+            if rp.image.identity() != prep.source_id {
+                return Err(other());
             }
             // A new VHDX reads as zeros: nothing to compare. Blocks are MD5-checked as read.
             rp.delta = false;
@@ -507,6 +526,9 @@ pub fn restore_shrink(prep: &ShrinkPrep, readback: bool, ui: &dyn JobUi) -> JobR
             let mut cp = prepare_clone(*s, vn, None, false)?;
             if cp.refused() {
                 return Err(refused(&cp.check.refusals));
+            }
+            if disk_id(&cp.source) != prep.source_id {
+                return Err(other());
             }
             cp.delta = false;
             copy_warnings = crate::jobs::clone_disk(&cp, !crate::pe::is_winpe(), false, false, ui).map_err(step1)?.copy_warnings;

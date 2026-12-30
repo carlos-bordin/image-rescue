@@ -41,6 +41,12 @@ pub struct VerifyReport {
 }
 
 impl Image {
+    /// Tells this image from every other one, also from a newer one of the same name.
+    pub fn identity(&self) -> String {
+        let hex = |b: &[u8]| b.iter().map(|v| format!("{v:02x}")).collect::<String>();
+        format!("{}-{}-{}", hex(&self.header.uuid), hex(&self.footer.file_hash), self.file_len)
+    }
+
     /// Quick-level open: header CRC, footer CRC, offsets in range.
     pub fn open(path: &Path) -> Result<Image> {
         let mut f = File::open(path)?;

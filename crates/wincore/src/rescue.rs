@@ -331,6 +331,34 @@ Put extra drivers (.inf with their files) in the drivers folder; they are loaded
 
 const DRIVERS_README: &str = "Drivers placed here (each .inf with its files, subfolders allowed) are loaded with drvload when the rescue environment starts.\r\n";
 
+/// Starts a line of the summary that the result must repeat: something is missing on the media.
+const WARNING: &str = "WARNING: ";
+
+/// The lines of a media summary that say something is missing.
+pub(crate) fn warnings(summary: &[String]) -> impl Iterator<Item = &String> {
+    summary.iter().filter(|l| l.starts_with(WARNING))
+}
+
+/// Adds the driver packages (`names[i]` in `folders[i]`, all below `all`) with `add`: together, and when
+/// that fails one by one, so that a faulty one does not cost the others. Not fatal: the media works
+/// without them on most PCs.
+fn add_drivers(all: &Path, names: &[String], folders: &[PathBuf], add: &dyn Fn(&Path) -> Result<(), String>, cancelled: &dyn Fn() -> bool) -> Vec<String> {
+    if add(all).is_ok() {
+        return vec![format!("this PC's drivers added: {}", names.join(", "))];
+    }
+    let (mut added, mut failed) = (Vec::new(), Vec::new());
+    for (name, folder) in names.iter().zip(folders).take_while(|_| !cancelled()) {
+        match add(folder) {
+            Ok(()) => added.push(name.as_str()),
+            Err(e) => failed.push(format!("{WARNING}a driver of this PC is not on the media: {name}: {e}")),
+        }
+    }
+    if !added.is_empty() {
+        failed.insert(0, format!("this PC's drivers added: {}", added.join(", ")));
+    }
+    failed
+}
+
 /// Builds the rescue media folder (steps 0-6 of the ISO build: WinPE + our programs + boot
 /// files). `opts.out` is not used. Progress: `Stage::Rescue`, `total` steps.
 pub fn build_media(opts: &RescueOptions, total: u64, ui: &dyn JobUi) -> Result<BuiltMedia, String> {
@@ -423,7 +451,11 @@ pub fn build_media(opts: &RescueOptions, total: u64, ui: &dyn JobUi) -> Result<B
             } else {
                 // WinRE has them already.
                 let ok = mount.join("Windows\\System32\\manage-bde.exe").is_file();
-                notes.push(format!("BitLocker unlock: {}", if ok { "available (WinRE has it)" } else { "not available (manage-bde.exe is not in this WinRE)" }));
+                notes.push(if ok {
+                    "BitLocker unlock: available (WinRE has it)".into()
+                } else {
+                    format!("{WARNING}BitLocker drives cannot be unlocked on this media (manage-bde.exe is not in this WinRE)")
+                });
             }
             for cab in ["WinPE-WMI.cab", "en-us\\WinPE-WMI_en-us.cab", "WinPE-SecureStartup.cab", "en-us\\WinPE-SecureStartup_en-us.cab"] {
                 let f = ocs.join(cab);
@@ -438,14 +470,17 @@ pub fn build_media(opts: &RescueOptions, total: u64, ui: &dyn JobUi) -> Result<B
                 match r {
                     Ok(()) => added.push(cab.rsplit('\\').next().unwrap_or(cab).trim_end_matches(".cab").to_string()),
                     Err(e) => {
-                        notes.push(format!("BitLocker support not added ({cab}: {e}); BitLocker drives cannot be unlocked on this media"));
+                        notes.push(format!("{WARNING}BitLocker support not added ({cab}: {e}); BitLocker drives cannot be unlocked on this media"));
                         break;
                     }
                 }
             }
             if added.len() == 4 {
                 let ok = mount.join("Windows\\System32\\manage-bde.exe").is_file();
-                notes.push(format!("optional components: {}{}", added.join(", "), if ok { "" } else { " (but manage-bde.exe is missing)" }));
+                notes.push(format!("optional components: {}", added.join(", ")));
+                if !ok {
+                    notes.push(format!("{WARNING}BitLocker drives cannot be unlocked on this media (manage-bde.exe is missing)"));
+                }
             }
             check_cancel()?;
             if let Some(d) = &opts.drivers {
@@ -466,21 +501,18 @@ pub fn build_media(opts: &RescueOptions, total: u64, ui: &dyn JobUi) -> Result<B
                 let (pkgs, hn) = crate::harvest::this_pc_packages(&|inf| {
                     !inf.to_ascii_lowercase().starts_with("oem") && infs.join(inf).is_file()
                 });
-                for n in hn {
-                    ui.message(&format!("note: {n}"));
-                }
-                if pkgs.is_empty() {
+                notes.extend(hn.iter().map(|n| format!("{WARNING}a driver of this PC is not on the media: {n}")));
+                if pkgs.is_empty() && !hn.is_empty() {
+                    // Said above.
+                } else if pkgs.is_empty() {
                     notes.push("this PC's drivers: Windows PE already has all of them".into());
                 } else {
                     let dir = work.join("pcdrivers");
                     crate::harvest::copy_packages(&pkgs, &dir)?;
-                    let r = run(&dism, &["/English", &format!("/Image:{}", mount.display()), "/Add-Driver", &format!("/Driver:{}", dir.display()), "/Recurse"]);
+                    let add = |d: &Path| run(&dism, &["/English", &format!("/Image:{}", mount.display()), "/Add-Driver", &format!("/Driver:{}", d.display()), "/Recurse"]).map(|_| ());
                     let names: Vec<String> = pkgs.iter().map(|p| format!("{} ({})", p.devices[0], p.inf)).collect();
-                    match r {
-                        Ok(_) => notes.push(format!("this PC's drivers added: {}", names.join(", "))),
-                        // Not fatal: the media works without them on most PCs.
-                        Err(e) => notes.push(format!("adding this PC's drivers failed ({}); the media is built without them: {e}", names.join(", "))),
-                    }
+                    let folders: Vec<PathBuf> = pkgs.iter().enumerate().map(|(k, p)| crate::harvest::package_dir(p, k, &dir)).collect();
+                    notes.extend(add_drivers(&dir, &names, &folders, &add, &|| ui.cancelled()));
                 }
             }
             check_cancel()?;
@@ -588,6 +620,21 @@ pub fn build_iso(opts: &RescueOptions, ui: &dyn JobUi) -> Result<RescueReport, S
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_faulty_driver_is_a_warning_and_does_not_cost_the_others() {
+        let names = ["disk (a.inf)".to_string(), "net (b.inf)".to_string()];
+        let dirs = [PathBuf::from("all/a"), PathBuf::from("all/b")];
+        let add = |d: &Path| if d.ends_with("a") { Ok(()) } else { Err("bad package".to_string()) };
+        let v = super::add_drivers(Path::new("all"), &names, &dirs, &add, &|| false);
+        assert!(v[0].contains("disk (a.inf)") && !v[0].contains("b.inf"), "{v:?}");
+        let w: Vec<_> = super::warnings(&v).collect();
+        assert!(w.len() == 1 && w[0].contains("net (b.inf)"), "{v:?}");
+        let v = super::add_drivers(Path::new("all"), &names, &dirs, &|_| Ok(()), &|| false);
+        assert!(v.len() == 1 && super::warnings(&v).count() == 0, "{v:?}");
+    }
+
     /// A second program does not delete the media the first one is still building.
     #[test]
     fn only_one_program_builds_rescue_media() {

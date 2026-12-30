@@ -172,11 +172,15 @@ pub(crate) fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The folder of package number `k` below `dest`.
+pub fn package_dir(p: &Package, k: usize, dest: &Path) -> PathBuf {
+    dest.join(p.folder.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| format!("pkg{k}")))
+}
+
 /// Copies the packages into `dest` (one subfolder each).
 pub fn copy_packages(pkgs: &[Package], dest: &Path) -> Result<(), String> {
     for (k, p) in pkgs.iter().enumerate() {
-        let name = p.folder.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| format!("pkg{k}"));
-        copy_dir(&p.folder, &dest.join(&name)).map_err(|e| format!("copying driver package {}: {e}", p.folder.display()))?;
+        copy_dir(&p.folder, &package_dir(p, k, dest)).map_err(|e| format!("copying driver package {}: {e}", p.folder.display()))?;
     }
     Ok(())
 }

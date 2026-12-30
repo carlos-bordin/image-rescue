@@ -1410,6 +1410,8 @@ pub struct ExportReport {
     /// Drive letters of the volumes, when attached read-only for browsing.
     pub letters: Vec<char>,
     pub outcome: RestoreOutcome,
+    /// What is known to be missing in the image.
+    pub damage: Vec<String>,
 }
 
 /// Restores a confirmed `prep` onto a virtual disk just created (reads as zeros: Zero extents
@@ -1426,8 +1428,9 @@ pub fn export_vhdx(image: &Path, out: &Path, browse: bool, ui: &dyn JobUi) -> Jo
     if out.exists() {
         return Err(format!("{} already exists; choose a new file name", out.display()));
     }
-    let (img, damage) = open_image(image)?;
-    for d in damage {
+    let (img, mut damage) = open_image(image)?;
+    damage.extend(recorded_damage(&img));
+    for d in &damage {
         ui.message(&format!("WARNING: {d}"));
     }
     let (size, sector) = (img.header.disk_size, img.header.sector_size);
@@ -1468,7 +1471,7 @@ pub fn export_vhdx(image: &Path, out: &Path, browse: bool, ui: &dyn JobUi) -> Jo
             if letters.is_empty() { "none with a drive letter".to_string() } else { letters.iter().map(|c| format!("{c}:")).collect::<Vec<_>>().join(" ") }
         ));
     }
-    Ok(ExportReport { disk, letters, outcome })
+    Ok(ExportReport { disk, letters, outcome, damage })
 }
 
 // ---------------------------------------------------------------- restore
@@ -1757,10 +1760,8 @@ pub fn prepare_restore(image: &Path, disk: u32, grow: Option<u32>, allow_physica
             damage.join("; ")
         ));
     }
-    let (lost, found) = damage_of(&img);
-    if let Some(l) = unreadable_line(&lost) {
-        compat.push(format!("WARNING: when this image was made, {l}."));
-        compat.extend(crate::damage::lines(&found, 5));
+    for (i, l) in recorded_damage(&img).into_iter().enumerate() {
+        compat.push(if i == 0 { format!("WARNING: {l}") } else { l });
     }
     if let Some(l) = img.meta_json().ok().and_then(|m| imgcore::json::Value::parse(&m)).and_then(|m| crate::damage::mended_from(&m)) {
         compat.push(format!("When this image was made, tables that could not be read were repaired from a spare: {l}."));
@@ -1782,6 +1783,15 @@ fn damage_of(img: &Image) -> (Vec<(u64, u64)>, Vec<PartDamage>) {
     let Some(meta) = img.meta_json().ok().and_then(|m| Value::parse(&m)) else { return Default::default() };
     let list = meta.get("unreadable").map(|l| l.arr()).unwrap_or(&[]);
     (list.iter().filter_map(|r| Some((r.arr().first()?.u64()?, r.arr().get(1)?.u64()?))).collect(), crate::damage::from_meta(&meta))
+}
+
+/// What could not be read when the image was made, one line each; empty = everything was read.
+pub fn recorded_damage(img: &Image) -> Vec<String> {
+    let (lost, found) = damage_of(img);
+    let Some(l) = unreadable_line(&lost) else { return Vec::new() };
+    let mut v = vec![format!("when this image was made, {l}.")];
+    v.extend(crate::damage::lines(&found, 5));
+    v
 }
 
 struct CancelSink<'a> {
@@ -1840,19 +1850,19 @@ fn post_secure_boot(n: u32, ui: &dyn JobUi) -> Vec<String> {
 }
 
 /// Rescue environment: checks that the Windows just written to disk `n` can start on this PC.
-pub(crate) fn post_boot_check(n: u32, ui: &dyn JobUi) -> Vec<String> {
+pub(crate) fn post_boot_check(n: u32, ui: &dyn JobUi) -> crate::redeploy::BootCheck {
     if !crate::pe::is_winpe() {
-        return Vec::new();
+        return Default::default();
     }
     ui.message("checking that the restored Windows can start on this PC...");
-    let v = crate::redeploy::boot_check(n, true).unwrap_or_else(|e| {
-        ui.message(&format!("note: not checked whether Windows can start on this PC: {e}"));
-        Vec::new()
-    });
-    for l in &v {
+    let c = crate::redeploy::BootCheck::from(crate::redeploy::boot_check(n, true));
+    for l in &c.problems {
         ui.message(&format!("warning: {l}"));
     }
-    v
+    if let Some(e) = &c.unchecked {
+        ui.message(&format!("warning: not checked whether Windows can start on this PC: {e}"));
+    }
+    c
 }
 
 pub struct RestoreOutcome {
@@ -1868,13 +1878,22 @@ pub struct RestoreOutcome {
     pub bootrefs: Option<String>,
     /// Rescue environment: reasons the restored Windows may not start on this PC (drivers;
     /// "Add drivers for this PC" fixes these).
-    pub boot: Vec<String>,
+    pub boot: crate::redeploy::BootCheck,
     /// Rescue environment: Secure Boot warnings about the written boot manager.
     pub secure_boot: Vec<String>,
     /// Delta write outcome; None = every block written.
     pub delta: Option<DeltaStats>,
     /// Clone: what may be wrong with the files because the source was in use.
     pub copy_warnings: Vec<String>,
+}
+
+impl RestoreOutcome {
+    /// Everything the result must warn about: files in use during a clone, and whether the
+    /// restored Windows starts on this PC.
+    pub fn warnings(&self) -> Vec<String> {
+        let unchecked = self.boot.unchecked.iter().map(|e| format!("it could not be checked whether the Windows on that disk starts on this PC: {e}"));
+        self.copy_warnings.iter().chain(&self.boot.problems).cloned().chain(unchecked).chain(self.secure_boot.iter().cloned()).collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2209,5 +2228,34 @@ mod resume_tests {
         let done = format!("{log}[400] {RESUME_STARTED}{a}\n[400] {RESUME_FINISHED}{a}\n");
         assert_eq!(unfinished_in(&done, a), None);
         assert_eq!(unfinished_in("", a), None);
+    }
+}
+
+#[cfg(test)]
+mod result_tests {
+    use super::*;
+
+    #[test]
+    fn a_skipped_start_check_is_in_the_result() {
+        let mut o = RestoreOutcome {
+            data_bytes: 0,
+            zero_bytes: 0,
+            seconds: 0.0,
+            grow: None,
+            readback: None,
+            bootrefs: None,
+            boot: Default::default(),
+            secure_boot: vec!["old boot manager".into()],
+            delta: None,
+            copy_warnings: Vec::new(),
+        };
+        assert_eq!(o.warnings(), ["old boot manager"]);
+
+        o.boot = crate::redeploy::BootCheck::from(Err("cannot load the registry".into()));
+        assert!(o.warnings()[0].contains("could not be checked") && o.warnings()[0].contains("cannot load the registry"));
+        assert!(o.boot.problems.is_empty(), "drivers are only offered for a problem that was found");
+
+        o.boot = crate::redeploy::BootCheck::from(Ok(None));
+        assert_eq!(o.warnings(), ["old boot manager"], "a disk without Windows is no warning");
     }
 }

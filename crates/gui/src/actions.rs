@@ -234,7 +234,7 @@ pub fn act_clone(hwnd: HWND) {
         &format!("Clone disk {s} onto disk {n}"),
         Box::new(move |ui| {
             let r = wincore::jobs::clone_disk(&prep, snapshot, false, readback, ui)?;
-            if !r.boot.is_empty() {
+            if !r.boot.problems.is_empty() {
                 *HW_OFFER.lock().unwrap() = Some(n);
             }
             let mut m = format!(
@@ -292,14 +292,20 @@ pub fn act_browse(hwnd: HWND, img: PathBuf) {
                     let _ = std::process::Command::new(windows_dir().join("explorer.exe")).arg(format!("{c}:\\")).spawn();
                 }
             }
-            Ok(format!(
+            let opened = format!(
                 "The backup is open read-only as disk {}{}.\n\nClose it with \"Detach a virtual disk...\" under \"Other tools\" ({}) and delete the file when done.",
                 r.disk,
                 if r.letters.is_empty() { String::new() } else { format!(", volumes {}", r.letters.iter().map(|c| format!("{c}:")).collect::<Vec<_>>().join(" ")) },
                 out.display()
-            ))
+            );
+            Ok(opened + &damage_text(&r.damage))
         }),
     );
+}
+
+/// What a backup lacks since it was made, for a result.
+fn damage_text(damage: &[String]) -> String {
+    if damage.is_empty() { String::new() } else { format!("\n\nWARNING: {}", damage.join("\n")) }
 }
 
 pub fn act_import(hwnd: HWND, input: PathBuf) {
@@ -350,6 +356,10 @@ pub fn act_verify(img: PathBuf) {
                 wincore::jobs::verify_mrimg(&m, ui)?;
             } else {
                 wincore::jobs::verify(&img, ui)?;
+                let damage = wincore::jobs::recorded_damage(&wincore::jobs::open_image(&img)?.0);
+                if !damage.is_empty() {
+                    return Ok(format!("The file is as it was written: {}{}", img.display(), damage_text(&damage)));
+                }
             }
             Ok(format!("No damage found: {}", img.display()))
         }),
@@ -372,7 +382,7 @@ pub fn shrink_job(hwnd: HWND, src: wincore::shrink::ShrinkSource, n: u32) {
         &format!("{what} onto disk {n} (made smaller to fit)"),
         Box::new(move |ui| {
             let (r, msg) = wincore::shrink::restore_shrink(&prep, readback, ui)?;
-            if !r.boot.is_empty() {
+            if !r.boot.problems.is_empty() {
                 *HW_OFFER.lock().unwrap() = Some(n);
             }
             let msg = msg[..1].to_uppercase() + &msg[1..];
@@ -416,7 +426,7 @@ pub fn act_restore(hwnd: HWND) {
             &format!("Restore {} onto disk {n}", img.display()),
             Box::new(move |ui| {
                 let r = wincore::jobs::restore_mrimg(&prep, verify_first, false, readback, ui)?;
-                if !r.boot.is_empty() {
+                if !r.boot.problems.is_empty() {
                     *HW_OFFER.lock().unwrap() = Some(n);
                 }
                 let mut s = format!("Restore finished: {} restored to disk {n} in {}.", fmt_bytes(r.data_bytes + r.zero_bytes), fmt_dur(r.seconds));
@@ -444,7 +454,7 @@ pub fn act_restore(hwnd: HWND) {
         &format!("Restore {} onto disk {n}", img.display()),
         Box::new(move |ui| {
             let r = wincore::jobs::restore_to_disk(&prep, verify_first, false, readback, ui)?;
-            if !r.boot.is_empty() {
+            if !r.boot.problems.is_empty() {
                 *HW_OFFER.lock().unwrap() = Some(n);
             }
             let mut s = format!(
@@ -620,5 +630,5 @@ pub fn readback_line(r: &wincore::jobs::RestoreOutcome) -> String {
     })
     + &r.bootrefs.as_ref().map(|b| format!("\nBoot entries: {b}")).unwrap_or_default()
     // Files in use during a clone; rescue environment: may the restored Windows fail to start on this PC?
-    + &r.copy_warnings.iter().chain(&r.boot).chain(&r.secure_boot).map(|l| format!("\n\nWARNING: {l}")).collect::<String>()
+    + &r.warnings().iter().map(|l| format!("\n\nWARNING: {l}")).collect::<String>()
 }

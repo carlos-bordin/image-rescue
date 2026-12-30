@@ -536,15 +536,27 @@ pub fn prepare_boot_repair(disk: u32, allow_physical: bool) -> Result<BootRepair
 /// Offsets of the partitions (GPT basic data, MBR NTFS) holding a Windows installation
 /// (`Windows\System32\config\SYSTEM`). Gives them temporary drive letters for a moment.
 pub(crate) fn windows_partitions(d: &DiskInfo) -> Vec<u64> {
+    find_windows(d).0
+}
+
+/// `windows_partitions`, and what kept a partition from being looked into.
+pub(crate) fn find_windows(d: &DiskInfo) -> (Vec<u64>, Vec<String>) {
     let mut wins = Vec::new();
+    let mut closed = Vec::new();
     for p in d.partitions.iter().filter(|p| p.type_guid.eq_ignore_ascii_case(DATA_TYPE_STR) || p.mbr_type == 0x07) {
-        let Some(vol) = volume_at(d.number, p.offset) else { continue };
-        let Ok(l) = TempLetter::mount(&vol) else { continue };
+        let mounted = volume_at(d.number, p.offset).ok_or_else(|| "Windows shows no volume for it".to_string()).and_then(|vol| TempLetter::mount(&vol));
+        let l = match mounted {
+            Ok(l) => l,
+            Err(e) => {
+                closed.push(format!("partition {} could not be opened: {e}", p.number));
+                continue;
+            }
+        };
         if Path::new(&format!("{}Windows\\System32\\config\\SYSTEM", l.root())).is_file() {
             wins.push(p.offset);
         }
     }
-    wins
+    (wins, closed)
 }
 
 /// MBR / legacy BIOS boot repair: bcdboot /f BIOS onto the system partition, bootsect /nt60

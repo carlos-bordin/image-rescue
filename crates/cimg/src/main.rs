@@ -173,6 +173,7 @@ fn run_shrink(src: wincore::shrink::ShrinkSource, n: u32, sv: &str, rest: &[Stri
 
 /// What may be wrong with the files of a finished copy, as the window shows it.
 fn copy_warnings(r: &wincore::jobs::RestoreOutcome) {
+    attention(!r.copy_warnings.is_empty());
     for w in &r.copy_warnings {
         println!("WARNING: {w}");
     }
@@ -432,6 +433,11 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     String::new()
                 }
             );
+            let damage = wincore::jobs::recorded_damage(&img);
+            if !damage.is_empty() {
+                println!("WARNING: {}", damage.join("\n"));
+                attention(true);
+            }
             Ok(())
         }
         "restore" => {
@@ -682,6 +688,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             let ui = CliUi::new();
             let r = wincore::jobs::export_vhdx(&PathBuf::from(pos[0]), &PathBuf::from(pos[1]), flag(rest, "--browse"), &ui)?;
+            attention(!r.damage.is_empty());
             if flag(rest, "--browse") {
                 println!("browse: disk {} (read-only), volumes {:?}; close with 'cimg vhd-detach {}'", r.disk, r.letters, pos[1]);
             } else {
@@ -886,6 +893,10 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "boot-check" => {
             let n: u32 = pos.first().ok_or(USAGE)?.parse().map_err(|_| "disk number expected")?;
             let v = wincore::redeploy::boot_check(n, flag(rest, "--allow-physical"))?;
+            let Some(v) = v else {
+                println!("no Windows found on disk {n}");
+                return Ok(());
+            };
             if v.is_empty() {
                 println!("no problem found for this PC's storage controllers");
             }
@@ -910,7 +921,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
         "controllers" => {
             println!("this PC started in {} mode", wincore::pe::firmware_mode().unwrap_or("(unknown)"));
-            for c in wincore::redeploy::storage_controllers() {
+            for c in wincore::redeploy::storage_controllers()? {
                 println!("{} [{}] {}", c.desc, c.kind, c.hwid);
             }
             println!("driver packages for the rescue media (storage, network, USB):");

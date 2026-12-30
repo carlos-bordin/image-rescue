@@ -20,7 +20,7 @@
 use crate::disk::query_disk;
 use crate::jobs::{JobUi, Stage};
 use crate::target::{check_target, volume_at, CheckOptions, TargetCheck};
-use crate::wim::{run, windows_partitions, TempLetter};
+use crate::wim::{find_windows, run, TempLetter};
 use std::path::{Path, PathBuf};
 
 /// Inbox services switched to boot start in every case (cheap, harmless when unused).
@@ -52,10 +52,34 @@ pub struct HwPrep {
     /// Running in the rescue environment: the controllers are those of the PC the disk is in.
     pub this_pc: bool,
     pub controllers: Vec<Controller>,
+    /// Why `controllers` is not known.
+    unlisted: Option<String>,
+    /// No Windows was found on the disk.
+    no_windows: bool,
+    /// Partitions that could not be looked into.
+    closed: Vec<String>,
     /// Services that get Start=0 and lose StartOverride.
     pub services: Vec<String>,
     pub warnings: Vec<String>,
     pub problems: Vec<String>,
+}
+
+/// Whether a disk's Windows can start on this PC.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct BootCheck {
+    /// Reasons why it may not.
+    pub problems: Vec<String>,
+    /// Why it could not be checked.
+    pub unchecked: Option<String>,
+}
+
+impl BootCheck {
+    pub(crate) fn from(r: Result<Option<Vec<String>>, String>) -> BootCheck {
+        match r {
+            Ok(v) => BootCheck { problems: v.unwrap_or_default(), unchecked: None },
+            Err(e) => BootCheck { problems: Vec::new(), unchecked: Some(e) },
+        }
+    }
 }
 
 impl HwPrep {
@@ -122,8 +146,8 @@ impl HwPrep {
 // ---------------------------------------------------------------- this PC's controllers
 
 /// Present PCI devices with a mass storage class code (`PCI\CC_01xx`).
-pub fn storage_controllers() -> Vec<Controller> {
-    pci_devices(&["01"])
+pub fn storage_controllers() -> Result<Vec<Controller>, String> {
+    Ok(pci_devices(&["01"])?
         .into_iter()
         .map(|d| {
             let kind = match d.cc.as_str() {
@@ -137,7 +161,7 @@ pub fn storage_controllers() -> Vec<Controller> {
             };
             Controller { desc: d.desc, hwid: d.hw.first().cloned().unwrap_or_default(), ids: d.ids, kind: kind.into(), driver: None, services: Vec::new() }
         })
-        .collect()
+        .collect())
 }
 
 /// A present PCI device.
@@ -153,13 +177,14 @@ pub(crate) struct PciDevice {
 
 /// Present PCI devices whose class code starts with one of `classes` ("01" storage, "02"
 /// network).
-pub(crate) fn pci_devices(classes: &[&str]) -> Vec<PciDevice> {
+pub(crate) fn pci_devices(classes: &[&str]) -> Result<Vec<PciDevice>, String> {
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
     let mut out = Vec::new();
     let pci = crate::handle::wide("PCI");
     let set = unsafe { SetupDiGetClassDevsW(std::ptr::null(), pci.as_ptr(), std::ptr::null_mut(), DIGCF_PRESENT | DIGCF_ALLCLASSES) };
+    let failed = |e: std::io::Error| format!("cannot list the devices of this PC: {e}");
     if set as isize == -1 {
-        return out;
+        return Err(failed(crate::handle::last_error()));
     }
     let prop = |dd: &SP_DEVINFO_DATA, p: u32| -> Vec<String> {
         let mut buf = vec![0u8; 8192];
@@ -171,10 +196,13 @@ pub(crate) fn pci_devices(classes: &[&str]) -> Vec<PciDevice> {
         let w: Vec<u16> = buf.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         w.split(|&c| c == 0).take_while(|s| !s.is_empty()).map(String::from_utf16_lossy).collect()
     };
+    let mut ended = None;
     for i in 0.. {
         let mut dd: SP_DEVINFO_DATA = unsafe { std::mem::zeroed() };
         dd.cbSize = std::mem::size_of::<SP_DEVINFO_DATA>() as u32;
         if unsafe { SetupDiEnumDeviceInfo(set, i, &mut dd) } == 0 {
+            const NO_MORE_ITEMS: i32 = 259;
+            ended = Some(crate::handle::last_error()).filter(|e| e.raw_os_error() != Some(NO_MORE_ITEMS));
             break;
         }
         let hw = prop(&dd, SPDRP_HARDWAREID);
@@ -189,7 +217,10 @@ pub(crate) fn pci_devices(classes: &[&str]) -> Vec<PciDevice> {
         out.push(PciDevice { desc, cc, hw, ids });
     }
     unsafe { SetupDiDestroyDeviceInfoList(set) };
-    out
+    match ended {
+        Some(e) => Err(failed(e)),
+        None => Ok(out),
+    }
 }
 
 /// Intel IDE controllers that mshdc.inf gives to intelide instead of pciide.
@@ -351,6 +382,10 @@ pub fn prepare_hw(n: u32, drivers: Option<&Path>, allow_physical: bool) -> Resul
     let check = check_target(n, &exe, d.sector_size, &mut |_| Ok(Vec::new()), &CheckOptions { allow_physical })
         .map_err(|e| format!("cannot check disk {n}: {e}"))?;
     let this_pc = crate::pe::is_winpe();
+    let (controllers, unlisted) = match storage_controllers() {
+        Ok(c) => (c, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
     let mut prep = HwPrep {
         check,
         allow_physical,
@@ -359,9 +394,12 @@ pub fn prepare_hw(n: u32, drivers: Option<&Path>, allow_physical: bool) -> Resul
         drivers: drivers.map(Path::to_path_buf),
         driver_infs: 0,
         this_pc,
-        controllers: storage_controllers(),
+        controllers,
+        no_windows: false,
+        closed: Vec::new(),
         services: Vec::new(),
-        warnings: Vec::new(),
+        warnings: unlisted.iter().cloned().collect(),
+        unlisted,
         problems: Vec::new(),
     };
     // A refused disk (e.g. this computer's own) is not probed.
@@ -384,10 +422,12 @@ pub fn prepare_hw(n: u32, drivers: Option<&Path>, allow_physical: bool) -> Resul
         }
         None => Vec::new(),
     };
-    let wins = windows_partitions(&prep.check.disk);
+    let (wins, closed) = find_windows(&prep.check.disk);
+    prep.closed = closed;
     let w = match wins.as_slice() {
         [one] => *one,
         [] => {
+            prep.no_windows = true;
             prep.problems.push(
                 "no partition with a Windows folder (Windows\\System32\\config\\SYSTEM) on this disk (a BitLocker-locked volume cannot be read)".into(),
             );
@@ -514,16 +554,28 @@ impl Drop for OfflineHive {
     }
 }
 
+/// No Windows was found: that is only an answer when every partition could be looked into.
+fn nothing_found(closed: Vec<String>) -> Result<Option<Vec<String>>, String> {
+    if closed.is_empty() { Ok(None) } else { Err(closed.join("; ")) }
+}
+
 /// After a restore / clone in the rescue environment: would the Windows now on disk `n` start
 /// on this PC? Read-only (loads its SYSTEM hive for reading). Returns warnings (empty = no
-/// problem found); an error says why it could not be checked. `allow_physical`: as for a
-/// restore (outside WinPE only virtual disks are checked).
-pub fn boot_check(n: u32, allow_physical: bool) -> Result<Vec<String>, String> {
+/// problem found, None = no Windows on it); an error says why it could not be checked.
+/// `allow_physical`: as for a restore (outside WinPE only virtual disks are checked).
+pub fn boot_check(n: u32, allow_physical: bool) -> Result<Option<Vec<String>>, String> {
     let prep = prepare_hw(n, None, allow_physical)?;
     if !prep.check.refusals.is_empty() {
         return Err(prep.check.refusals.join("; "));
     }
+    if prep.no_windows {
+        let locked = crate::bitlocker::partitions(n).into_iter().filter(|p| !p.unlocked).map(|p| format!("partition {} is locked by BitLocker", p.number));
+        return nothing_found(prep.closed.into_iter().chain(locked).collect());
+    }
     let w = prep.windows.ok_or_else(|| prep.problems.join("; "))?;
+    if let Some(e) = prep.unlisted {
+        return Err(e);
+    }
     let mut issues = Vec::new();
     for c in prep.controllers.iter().filter(|c| c.driver.is_none()) {
         issues.push(format!("no driver for this PC's {} controller {} in that Windows", c.kind, c.desc));
@@ -545,12 +597,12 @@ pub fn boot_check(n: u32, allow_physical: bool) -> Result<Vec<String>, String> {
     let mut seen = std::collections::BTreeSet::new();
     issues.retain(|i| seen.insert(i.clone()));
     if issues.is_empty() {
-        return Ok(issues);
+        return Ok(Some(issues));
     }
     issues.push(format!(
         "Windows on disk {n} may stop with INACCESSIBLE_BOOT_DEVICE on this PC. Run \"Add drivers for this PC...\" for disk {n} (cimg prepare-hw {n}) before restarting"
     ));
-    Ok(issues)
+    Ok(Some(issues))
 }
 
 pub fn prepare_for_hardware(prep: &HwPrep, ui: &dyn JobUi) -> Result<String, String> {
@@ -663,6 +715,12 @@ mod tests {
 
     fn controller(ids: &[&str]) -> Controller {
         Controller { desc: String::new(), hwid: String::new(), ids: ids.iter().map(|s| s.to_string()).collect(), kind: String::new(), driver: None, services: Vec::new() }
+    }
+
+    #[test]
+    fn a_locked_partition_is_not_a_disk_without_windows() {
+        assert_eq!(nothing_found(Vec::new()), Ok(None));
+        assert!(nothing_found(vec!["partition 3 is locked by BitLocker".into()]).unwrap_err().contains("partition 3"));
     }
 
     #[test]

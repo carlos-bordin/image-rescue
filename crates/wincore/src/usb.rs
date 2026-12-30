@@ -551,6 +551,14 @@ impl Files {
             Files::Built(m) => &m.root,
         }
     }
+
+    /// What is missing on media built now, for the result.
+    fn warnings(&self) -> String {
+        match self {
+            Files::Iso(_) => String::new(),
+            Files::Built(m) => crate::rescue::warnings(&m.summary).map(|w| format!("\n\n{w}")).collect(),
+        }
+    }
 }
 
 /// The files to write: the ISO mounted, or the media built now. The stick is not touched.
@@ -697,6 +705,7 @@ pub fn write_usb(prep: &UsbPrep, ui: &dyn JobUi) -> Result<String, String> {
 
     let dst = PathBuf::from(boot.root());
     copy_all(files.root(), &dst, &info, &list, ui)?;
+    let missing = files.warnings();
     drop(files);
     // Legacy BIOS: MBR boot code (CREATE_DISK writes none) + a BOOTMGR boot sector, as
     // MakeWinPEMedia /UFD does.
@@ -712,6 +721,7 @@ pub fn write_usb(prep: &UsbPrep, ui: &dyn JobUi) -> Result<String, String> {
         msg.push_str(&format!("\nImages partition for backups: {} ({}).", d.drive(), fmt_bytes(p.1)));
     }
     msg.push_str(&format!("\nBoots: {bios}. Start the PC from it with the firmware boot menu."));
+    msg.push_str(&missing);
     // The stick keeps its drive letters.
     std::mem::forget(boot);
     if let Some(d) = data {
@@ -947,6 +957,7 @@ fn update_usb(prep: &UsbPrep, ui: &dyn JobUi) -> Result<String, String> {
     }
     copy_all(files.root(), &dst, &info, &list, ui).map_err(partial)?;
     let bios = if info.bios { bootsect(&dst, &boot.drive(), ui) } else { "UEFI only" };
+    let missing = files.warnings();
     drop(files);
     let mut msg = format!(
         "Rescue USB updated on disk {n} ({}): {} files, {} copied and verified in {}. The drivers folder was kept.",
@@ -959,6 +970,7 @@ fn update_usb(prep: &UsbPrep, ui: &dyn JobUi) -> Result<String, String> {
         msg.push_str(&format!("\nNot touched: {o}."));
     }
     msg.push_str(&format!("\nBoots: {bios}."));
+    msg.push_str(&missing);
     std::mem::forget(boot);
     Ok(msg)
 }

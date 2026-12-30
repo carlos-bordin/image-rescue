@@ -184,7 +184,7 @@ fn repo_of(root: &Path) -> PathBuf {
 /// storage and network controllers into `dest`.
 pub fn save_from_windows(root: &Path, dest: &Path) -> Result<SaveReport, String> {
     let mut notes = Vec::new();
-    let pkgs = matching_packages(&repo_of(root), &pci_devices(&["01", "02"]), &mut notes);
+    let pkgs = matching_packages(&repo_of(root), &pci_devices(&["01", "02"])?, &mut notes);
     save(pkgs, dest, notes)
 }
 

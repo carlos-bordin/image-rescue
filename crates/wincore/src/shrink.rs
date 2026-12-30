@@ -559,6 +559,8 @@ pub fn restore_shrink(prep: &ShrinkPrep, readback: bool, ui: &dyn JobUi) -> JobR
         return Err(format!("disk {n} changed since you confirmed; nothing was written"));
     }
     let mut outcome = crate::jobs::clone_disk(&cp, false, false, readback, &CopyUi(ui))?;
+    // Its source was the read-only copy.
+    outcome.copy_warnings.retain(|w| w != crate::jobs::NO_SNAPSHOT);
     outcome.seconds = started.elapsed().as_secs_f64();
     outcome.copy_warnings.splice(0..0, copy_warnings);
     if outcome.grow.as_deref().is_some_and(|g| g.contains("already uses all free space")) {

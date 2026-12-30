@@ -910,6 +910,8 @@ pub fn prepare_clone(src: u32, dst: u32, grow: Option<u32>, allow_physical: bool
     Ok(ClonePrep { source, check, plan, grow, allow_physical, compat, delta })
 }
 
+pub(crate) const NO_SNAPSHOT: &str = "the source was copied without a snapshot while Windows was running: files that changed meanwhile may be damaged in the copy";
+
 /// Clones a confirmed `prep`: re-checks right before writing, plans the source like a backup
 /// (VSS snapshots when `snapshot`, used clusters only) and streams it through
 /// the layout remap onto the target. No image file is involved.
@@ -941,6 +943,9 @@ pub fn clone_disk(prep: &ClonePrep, snapshot: bool, zero_unallocated: bool, read
         ui.message(&format!("warning: {w}"));
     }
     let mut copy_warnings: Vec<String> = sp.warnings.iter().filter(|w| w.contains("power cut") || spoils_files(w)).cloned().collect();
+    if !snapshot && !crate::pe::is_winpe() {
+        copy_warnings.push(NO_SNAPSHOT.into());
+    }
     let extents = std::mem::take(&mut sp.extents);
     let damage = damage_settings(&fresh.source, &mut sp, crate::damage::LIMIT, false);
     let mut source = CancelSource { inner: std::mem::replace(&mut sp.source, CompositeSource::empty()), cancel: ui.cancel_flag() };

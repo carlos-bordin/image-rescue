@@ -129,8 +129,13 @@ impl Partial {
     fn new(out: &Path) -> Partial {
         Partial { tmp: partial_path(out), out: out.to_path_buf() }
     }
-    fn discard(&self) {
-        let _ = std::fs::remove_file(&self.tmp);
+    /// Deletes the unfinished image; says what became of it.
+    fn discard(&self) -> String {
+        match std::fs::remove_file(&self.tmp) {
+            Ok(()) => "the unfinished image was deleted".into(),
+            Err(e) if e.raw_os_error() == Some(2) => "there was no unfinished image to delete".into(),
+            Err(e) => format!("the unfinished image {} could not be deleted: {e}", self.tmp.display()),
+        }
     }
     /// Puts the finished image in place (replacing an older one in one step).
     fn finish(&self) -> JobResult<()> {
@@ -535,9 +540,9 @@ pub fn backup(disk: u32, out: &Path, opts: &BackupOptions, ui: &dyn JobUi) -> Jo
     let summary = match r {
         Ok(v) => v,
         Err(e) => {
-            part.discard();
+            let left = part.discard();
             let why = if ui.cancelled() { CANCELLED.into() } else { format!("backup failed: {e}") };
-            log.line(&format!("FAILED: {why} (the unfinished image was deleted{})", if out.exists() { "; the older image of that name is unchanged" } else { "" }));
+            log.line(&format!("FAILED: {why} ({left}{})", if out.exists() { "; the older image of that name is unchanged" } else { "" }));
             return Err(why);
         }
     };
@@ -644,9 +649,9 @@ fn backup_mrimg(
     let summary = match r {
         Ok(v) => v,
         Err(e) => {
-            part.discard();
+            let left = part.discard();
             let why = if ui.cancelled() { CANCELLED.into() } else { format!("backup failed: {e}") };
-            log.line(&format!("FAILED: {why} (the unfinished image was deleted{})", if out.exists() { "; the older image of that name is unchanged" } else { "" }));
+            log.line(&format!("FAILED: {why} ({left}{})", if out.exists() { "; the older image of that name is unchanged" } else { "" }));
             return Err(why);
         }
     };
@@ -797,7 +802,7 @@ pub fn import_mrimg(input: &Path, out: &Path, preset: Preset, verify_after: bool
     let summary = match r {
         Ok(v) => v,
         Err(e) => {
-            part.discard();
+            ui.message(&part.discard());
             return Err(if ui.cancelled() { CANCELLED.into() } else { format!("import failed: {e}") });
         }
     };
@@ -2112,13 +2117,25 @@ mod resume_tests {
         let p = Partial::new(&out);
         std::fs::write(&p.tmp, b"new").unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), b"old");
-        p.discard();
+        assert_eq!(p.discard(), "the unfinished image was deleted");
         assert!(!p.tmp.exists() && out.exists());
+        assert_eq!(p.discard(), "there was no unfinished image to delete");
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = std::fs::OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(&p.tmp).unwrap();
+        assert!(p.discard().contains("could not be deleted"));
+        drop(held);
         std::fs::write(&p.tmp, b"new").unwrap();
         p.finish().unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), b"new");
         assert!(!p.tmp.exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_temporary_copy_is_not_called_the_target() {
+        let e = "write failed: x. The target disk is now incomplete; restore again".to_string();
+        assert_eq!(virtual_target_error(e), "write failed: x");
+        assert_eq!(virtual_target_error("cannot open".into()), "cannot open");
     }
 
     #[test]

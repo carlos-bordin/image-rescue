@@ -400,6 +400,15 @@ fn hard_reasons(why: &[String], winpe: bool) -> Vec<&String> {
     why.iter().filter(|w| winpe || w.as_str() != "rescue media").collect()
 }
 
+/// Why the `what` at `p`, which lies on `disks`, cannot be read while disk `n` is rewritten.
+fn source_problem(what: &str, p: &Path, n: u32, disks: std::io::Result<Vec<u32>>) -> Option<String> {
+    match disks {
+        Ok(ds) if ds.contains(&n) => Some(format!("the {what} {} is on disk {n} itself", p.display())),
+        Ok(_) => None,
+        Err(e) => Some(format!("cannot find out on which disk the {what} {} is: {e}", p.display())),
+    }
+}
+
 /// Read-only: inspects the ISO (mounted read-only for a moment) or estimates the media to
 /// build, and checks disk `n`.
 pub fn prepare_usb(source: &UsbSource, n: u32, data_partition: bool, allow_physical: bool) -> Result<UsbPrep, String> {
@@ -407,10 +416,7 @@ pub fn prepare_usb(source: &UsbSource, n: u32, data_partition: bool, allow_physi
     let disk = query_disk(n).map_err(|e| format!("cannot open disk {n}: {e}"))?;
     let mut refusals = Vec::new();
     let mut warnings = Vec::new();
-    let mut read_from = |what: &str, p: &Path| match disks_of_path(p) {
-        Ok(ds) if ds.contains(&n) => refusals.push(format!("the {what} {} is on disk {n} itself", p.display())),
-        _ => {}
-    };
+    let mut read_from = |what: &str, p: &Path| refusals.extend(source_problem(what, p, n, disks_of_path(p)));
     let iso_or_build = match source {
         UsbSource::Iso(iso) => {
             read_from("ISO", iso);
@@ -831,6 +837,8 @@ pub fn prepare_usb_update(source: &UsbSource, n: u32, allow_physical: bool) -> R
         for (what, p) in &from {
             if volume_of(p).is_some_and(|v| v.trim_end_matches('\\').eq_ignore_ascii_case(s.boot_vol.trim_end_matches('\\'))) {
                 refusals.push(format!("the {what} {} is on the stick's boot partition, which is rewritten", p.display()));
+            } else if let Err(e) = disks_of_path(p) {
+                refusals.push(format!("cannot find out on which disk the {what} {} is: {e}", p.display()));
             }
         }
     }
@@ -978,6 +986,15 @@ fn update_usb(prep: &UsbPrep, ui: &dyn JobUi) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_source_whose_disk_is_unknown_is_refused() {
+        let at = |disks| source_problem("drivers folder", Path::new("d"), 5, disks);
+        assert!(at(Ok(vec![5])).is_some());
+        assert!(at(Err(std::io::Error::from_raw_os_error(1117))).is_some());
+        // A network folder lies on no local disk.
+        assert!(at(Ok(Vec::new())).is_none() && at(Ok(vec![1])).is_none());
+    }
 
     #[test]
     fn a_rescue_stick_is_rewritten_only_in_windows() {

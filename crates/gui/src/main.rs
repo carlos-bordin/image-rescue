@@ -658,11 +658,16 @@ static HW_OFFER: Mutex<Option<u32>> = Mutex::new(None);
 // ---------------------------------------------------------------- disks
 
 /// Status text and whether the disk may be offered as a restore target. Physical disks only
-/// in the rescue environment (WinPE); on a running Windows only virtual disks.
+/// in the rescue environment (WinPE); on a running Windows only virtual disks. `unknown`: the disks that
+/// are in use could not all be found, so `protected` may lack this one.
 #[cfg_attr(feature = "demo", allow(dead_code))]
-fn disk_status(d: &DiskInfo, protected: &std::collections::BTreeMap<u32, Vec<String>>) -> (String, bool) {
+fn disk_status(d: &DiskInfo, protected: &std::collections::BTreeMap<u32, Vec<String>>, unknown: bool) -> (String, bool) {
     if let Some(why) = protected.get(&d.number) {
         return (format!("In use: {}", why.join(", ")), false);
+    }
+    let writable = wincore::pe::is_winpe() || d.bus_type == wincore::target::BUS_FILE_BACKED_VIRTUAL;
+    if unknown && writable {
+        return ("Cannot be checked whether it is in use".into(), false);
     }
     if d.bus_type == wincore::target::BUS_FILE_BACKED_VIRTUAL {
         ("Virtual disk, can be overwritten".into(), true)
@@ -681,12 +686,15 @@ fn read_disks() -> Vec<DiskRow> {
 #[cfg(not(feature = "demo"))]
 fn read_disks() -> Vec<DiskRow> {
     let exe = std::env::current_exe().unwrap_or_default();
-    let (prot, _) = wincore::target::protected_disks(&exe);
+    let (prot, problems) = wincore::target::protected_disks(&exe);
+    for p in &problems {
+        wincore::trace::line("disks", p);
+    }
     let vols = wincore::volume::list_volumes();
     wincore::disk::list_disks()
         .into_iter()
         .map(|info| {
-            let (status, restorable) = disk_status(&info, &prot);
+            let (status, restorable) = disk_status(&info, &prot, !problems.is_empty());
             let system = prot.get(&info.number).is_some_and(|w| w.iter().any(|x| x == "running Windows"));
             DiskRow { parts: wincore::diskview::describe(&info, &vols), info, status, restorable, system }
         })

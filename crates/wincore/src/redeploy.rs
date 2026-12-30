@@ -511,7 +511,8 @@ struct OfflineHive {
 
 impl OfflineHive {
     fn load(file: &Path) -> Result<OfflineHive, String> {
-        let name = format!("IR_OFFLINE_SYSTEM_{}", std::process::id());
+        crate::bootfix::unload_leftovers();
+        let name = format!("{}{}", crate::bootfix::OFFLINE_PREFIX, std::process::id());
         run("reg.exe", &["load", &format!("HKLM\\{name}"), &file.to_string_lossy()]).map_err(|e| format!("cannot load the registry of that Windows: {e}"))?;
         Ok(OfflineHive { name })
     }
@@ -520,14 +521,12 @@ impl OfflineHive {
         format!("HKLM\\{}\\{sub}", self.name)
     }
 
-    fn dword(&self, sub: &str, value: &str) -> Option<u32> {
-        let out = run("reg.exe", &["query", &self.key(sub), "/v", value]).ok()?;
-        let line = out.lines().find(|l| l.contains("REG_DWORD"))?;
-        u32::from_str_radix(line.split_whitespace().last()?.trim_start_matches("0x"), 16).ok()
+    fn dword(&self, sub: &str, value: &str) -> Result<Option<u32>, String> {
+        crate::target::read_dword(&format!("{}\\{sub}", self.name), value).map_err(|e| format!("cannot read {sub} in the registry of that Windows: {e}"))
     }
 
-    fn exists(&self, sub: &str) -> bool {
-        run("reg.exe", &["query", &self.key(sub)]).is_ok()
+    fn exists(&self, sub: &str) -> Result<bool, String> {
+        crate::target::key_exists(&format!("{}\\{sub}", self.name)).map_err(|e| format!("cannot read {sub} in the registry of that Windows: {e}"))
     }
 
     fn unload(&mut self) -> Result<(), String> {
@@ -549,7 +548,9 @@ impl OfflineHive {
 impl Drop for OfflineHive {
     fn drop(&mut self) {
         if !self.name.is_empty() {
-            let _ = self.unload();
+            if let Err(e) = self.unload() {
+                crate::trace::line("redeploy", &format!("the registry of that Windows could not be unloaded: {e}"));
+            }
         }
     }
 }
@@ -582,18 +583,19 @@ pub fn boot_check(n: u32, allow_physical: bool) -> Result<Option<Vec<String>>, S
     }
     let vol = volume_at(n, w).ok_or("the Windows partition is not a volume")?;
     let l = TempLetter::mount(&vol)?;
-    let hive = OfflineHive::load(&PathBuf::from(l.root()).join("Windows\\System32\\config\\SYSTEM"))?;
-    let cs = hive.dword("Select", "Current").ok_or("the registry of that Windows has no current control set")?;
+    let mut hive = OfflineHive::load(&PathBuf::from(l.root()).join("Windows\\System32\\config\\SYSTEM"))?;
+    let cs = hive.dword("Select", "Current")?.ok_or("the registry of that Windows has no current control set")?;
     for c in prep.controllers.iter().filter(|c| c.driver.is_some()) {
         for svc in &c.services {
             let key = format!("ControlSet{cs:03}\\Services\\{svc}");
-            let start = hive.dword(&key, "Start");
-            let over = hive.exists(&format!("{key}\\StartOverride"));
+            let start = hive.dword(&key, "Start")?;
+            let over = hive.exists(&format!("{key}\\StartOverride"))?;
             if start != Some(0) || over {
                 issues.push(format!("the driver of this PC's {} controller ({svc}) does not start at boot in that Windows", c.kind));
             }
         }
     }
+    hive.unload().map_err(|e| format!("the registry of that Windows could not be unloaded, the disk stays in use until this PC restarts: {e}{}", issues.iter().map(|i| format!("; {i}")).collect::<String>()))?;
     let mut seen = std::collections::BTreeSet::new();
     issues.retain(|i| seen.insert(i.clone()));
     if issues.is_empty() {
@@ -656,7 +658,8 @@ pub fn prepare_for_hardware(prep: &HwPrep, ui: &dyn JobUi) -> Result<String, Str
     ui.message("loading the registry (SYSTEM) of that Windows...");
     let mut hive = OfflineHive::load(&root.join("Windows\\System32\\config\\SYSTEM"))?;
     let result = (|| -> Result<Vec<String>, String> {
-        let mut sets: Vec<u32> = ["Current", "Default"].iter().filter_map(|v| hive.dword("Select", v)).collect();
+        let sets = ["Current", "Default"].iter().map(|v| hive.dword("Select", v)).collect::<Result<Vec<_>, _>>()?;
+        let mut sets: Vec<u32> = sets.into_iter().flatten().collect();
         sets.dedup();
         if sets.is_empty() {
             return Err("that Windows' registry has no Select\\Current; nothing was changed".into());
@@ -665,12 +668,12 @@ pub fn prepare_for_hardware(prep: &HwPrep, ui: &dyn JobUi) -> Result<String, Str
         for cs in sets {
             for svc in &fresh.services {
                 let key = format!("ControlSet{cs:03}\\Services\\{svc}");
-                if !hive.exists(&key) {
+                if !hive.exists(&key)? {
                     lines.push(format!("{svc}: not in that Windows (skipped)"));
                     continue;
                 }
-                let start = hive.dword(&key, "Start");
-                let over = hive.exists(&format!("{key}\\StartOverride"));
+                let start = hive.dword(&key, "Start")?;
+                let over = hive.exists(&format!("{key}\\StartOverride"))?;
                 if start != Some(0) {
                     run("reg.exe", &["add", &hive.key(&key), "/v", "Start", "/t", "REG_DWORD", "/d", "0", "/f"])
                         .map_err(|e| format!("setting {svc} Start: {e}"))?;

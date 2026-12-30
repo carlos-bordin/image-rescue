@@ -16,7 +16,8 @@ use windows_sys::core::GUID;
 use windows_sys::Win32::Storage::FileSystem::{
     FlushFileBuffers, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
 };
-use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
+use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_UNSUPPORTED_TYPE};
+use windows_sys::Win32::System::Registry::{RegCloseKey, RegGetValueW, RegOpenKeyExW, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
 
 const FSCTL_LOCK_VOLUME: u32 = 0x0009_0018;
 const FSCTL_DISMOUNT_VOLUME: u32 = 0x0009_0020;
@@ -98,12 +99,37 @@ fn system_partition_device() -> Option<String> {
     reg_sz("SYSTEM\\Setup", "SystemPartition")
 }
 
-/// A REG_DWORD value under HKLM, `None` if missing.
+/// A REG_DWORD value under HKLM, `None` if missing or unreadable.
 pub(crate) fn reg_dword(key: &str, val: &str) -> Option<u32> {
+    read_dword(key, val).ok().flatten()
+}
+
+/// A REG_DWORD value under HKLM, `None` if there is none (no such key, value or another type).
+pub(crate) fn read_dword(key: &str, val: &str) -> io::Result<Option<u32>> {
     let (key, val) = (wide(key), wide(val));
     let (mut v, mut len) = (0u32, 4u32);
+    // SAFETY: the strings are NUL-terminated and outlive the call; `v` is writable for `len` = 4 bytes.
     let rc = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), val.as_ptr(), RRF_RT_REG_DWORD, null_mut(), &mut v as *mut u32 as *mut _, &mut len) };
-    (rc == 0).then_some(v)
+    match rc {
+        0 => Ok(Some(v)),
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_UNSUPPORTED_TYPE => Ok(None),
+        e => Err(io::Error::from_raw_os_error(e as i32)),
+    }
+}
+
+/// Whether a key exists under HKLM.
+pub(crate) fn key_exists(key: &str) -> io::Result<bool> {
+    let mut h = null_mut();
+    // SAFETY: the name is NUL-terminated and outlives the call; `h` is a valid out pointer.
+    match unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide(key).as_ptr(), 0, KEY_READ, &mut h) } {
+        0 => {
+            // SAFETY: the key was opened above and is closed once.
+            unsafe { RegCloseKey(h) };
+            Ok(true)
+        }
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(false),
+        e => Err(io::Error::from_raw_os_error(e as i32)),
+    }
 }
 
 /// A REG_SZ value under HKLM, `None` if missing.

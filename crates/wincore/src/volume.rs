@@ -2,6 +2,7 @@
 
 use crate::handle::*;
 use std::io;
+use std::time::Duration;
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::Storage::FileSystem::{FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetDiskFreeSpaceExW, GetDriveTypeW};
 
@@ -80,9 +81,24 @@ pub fn all_volumes() -> Found {
 /// The volumes that lie on disks, with their extents. An error when the search stopped early
 /// or a volume does not say where it is: a volume must not be missing without a word where it
 /// decides what may be overwritten.
+///
+/// A device that is just coming or going makes a volume fail for a moment: asked up to three times.
 pub fn volumes_on_disks() -> io::Result<Vec<(String, Vec<VolExtent>)>> {
-    let (found, stopped) = search();
-    placed(found, stopped, &has_no_disk)
+    retried(3, Duration::from_secs(1), || {
+        let (found, stopped) = search();
+        placed(found, stopped, &has_no_disk)
+    })
+}
+
+/// `ask` until it succeeds, at most `times` with `pause` in between; the last error.
+fn retried<T>(times: u32, pause: Duration, mut ask: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for _ in 1..times {
+        if let Ok(v) = ask() {
+            return Ok(v);
+        }
+        std::thread::sleep(pause);
+    }
+    ask()
 }
 
 fn placed(found: Found, stopped: Option<io::Error>, no_disk: &dyn Fn(&str, &io::Error) -> bool) -> io::Result<Vec<(String, Vec<VolExtent>)>> {
@@ -106,8 +122,9 @@ pub(crate) fn has_no_disk(guid: &str, e: &io::Error) -> bool {
     const DRIVE_CDROM: u32 = 5;
     const DRIVE_RAMDISK: u32 = 6;
     // FILE_NOT_FOUND, PATH_NOT_FOUND, NOT_READY, NOT_SUPPORTED, DEV_NOT_EXIST, NO_MEDIA_IN_DRIVE,
-    // DEVICE_NOT_CONNECTED; INVALID_FUNCTION = the driver does not know the question.
-    if matches!(e.raw_os_error(), Some(1 | 2 | 3 | 21 | 50 | 55 | 1112 | 1167)) {
+    // DEVICE_NOT_CONNECTED, NO_SUCH_DEVICE, DEVICE_REMOVED; INVALID_FUNCTION = the driver does not
+    // know the question.
+    if matches!(e.raw_os_error(), Some(1 | 2 | 3 | 21 | 50 | 55 | 433 | 1112 | 1167 | 1617)) {
         return true;
     }
     let root = wide(&format!("{}\\", guid.trim_end_matches('\\')));
@@ -156,6 +173,23 @@ mod tests {
     }
 
     #[test]
+    fn a_passing_error_is_asked_again_a_lasting_one_is_reported() {
+        let mut left = 2;
+        let r = retried(3, Duration::ZERO, || {
+            left -= 1;
+            if left > 0 { Err(io::Error::from_raw_os_error(1117)) } else { Ok(7) }
+        });
+        assert_eq!(r.unwrap(), 7);
+
+        let mut asked = 0;
+        let r: io::Result<()> = retried(3, Duration::ZERO, || {
+            asked += 1;
+            Err(io::Error::from_raw_os_error(1117))
+        });
+        assert_eq!((r.unwrap_err().raw_os_error(), asked), (Some(1117), 3));
+    }
+
+    #[test]
     fn a_search_that_stops_early_is_an_error() {
         assert!(placed(vec![("a".to_string(), on(1))], Some(io::Error::from_raw_os_error(1450)), &|_, _| true).is_err());
     }
@@ -170,6 +204,9 @@ mod tests {
     #[test]
     fn a_read_error_does_not_pass_for_a_volume_without_a_disk() {
         let guid = r"\\?\Volume{00000000-0000-0000-0000-000000000000}\";
+        for code in [433, 1167, 1617] {
+            assert!(has_no_disk(guid, &io::Error::from_raw_os_error(code)), "{code}: the device is gone");
+        }
         for code in [5, 23, 121, 170, 234, 1117] {
             assert!(!has_no_disk(guid, &io::Error::from_raw_os_error(code)), "{code}");
         }

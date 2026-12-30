@@ -441,6 +441,35 @@ fn hash_readback_checks_written_ranges_only() {
     }
 }
 
+/// A bad sector in a gap between two writes was never written: it must not fail the check. One
+/// inside written data must, with its range.
+#[test]
+fn hash_readback_ignores_bad_sectors_that_were_never_written() {
+    let dev = DeltaTestDev { inner: StrictDev::new(vec![0xee; 256 * 1024], 512), written: Vec::new(), bad: None };
+    let mut w = AlignedSink::new(dev, 16 * 1024);
+    let recs = {
+        let mut log = HashLog::new(&mut w);
+        for (o, n) in [(0u64, 16_384usize), (16_484, 3000), (32_768, 5000), (100_000, 8192), (108_192, 700)] {
+            log.write_at(o, &vec![o as u8 + 1; n]).unwrap();
+        }
+        log.finish().unwrap();
+        log.recs
+    };
+    let mut dev = w.into_device();
+    let mut check = |bad: (u64, u64)| {
+        dev.bad = Some(bad);
+        verify_written(&mut dev, recs.clone(), None, None, 1 << 20, &mut |_, _| {}, &|| false)
+    };
+    for gap in [(20_480u64, 20_992u64), (40_960, 41_472), (90_112, 90_624)] {
+        assert_eq!(check(gap).unwrap(), ReadBackStats { compared: 33_276, skipped: 0 }, "gap {gap:?}");
+    }
+    // Also a sector that holds written bytes only in part (19,456 belongs to 16,484..19,484).
+    for (bad, rec) in [((0u64, 512u64), "0..16384"), ((19_456, 19_968), "16484..19484"), ((33_280, 33_792), "32768..37768"), ((108_544, 109_056), "108192..108892")] {
+        let e = check(bad).unwrap_err().to_string();
+        assert!(e.contains(&format!("range {rec} ")) && e.contains("bad sector"), "{bad:?}: {e}");
+    }
+}
+
 #[test]
 fn hash_readback_refuses_overlapping_writes() {
     let mut w = AlignedSink::new(StrictDev::new(vec![0; 8192], 512), 4096);

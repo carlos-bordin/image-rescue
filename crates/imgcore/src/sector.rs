@@ -476,10 +476,15 @@ pub struct ReadBackStats {
     pub skipped: u64,
 }
 
+fn unreadable(e: io::Error, a: u64, b: u64) -> io::Error {
+    io::Error::new(e.kind(), format!("disk range {a}..{b} was written but cannot be read back: {e}"))
+}
+
 /// Reads back every recorded write from `dev` (sector-aligned, unbuffered runs of up to
 /// `run_bytes`) and checks its hash. Records lying fully in `skip_equal` and not touching
 /// `skip_wrote` are skipped (delta write found them identical and never wrote there). The
-/// first mismatch is an error naming the disk range. `progress(done, total)`; `stop()` true =
+/// first mismatch is an error naming the disk range; so is a record that cannot be read, but
+/// not a bad place between the records. `progress(done, total)`; `stop()` true =
 /// cancelled (error `Interrupted`).
 pub fn verify_written<D: SectorDevice>(
     dev: &mut D,
@@ -529,19 +534,36 @@ pub fn verify_written<D: SectorDevice>(
         let a = todo[i].off / s * s;
         let mut j = i;
         let mut b = a;
+        let mut gap = false;
         while j < todo.len() {
             let r = &todo[j];
             let rb = (r.off + r.len as u64).div_ceil(s) * s;
             if j > i && (r.off > b + (64 << 10) || rb - a > cap) {
                 break;
             }
+            gap |= r.off / s * s > b;
             b = b.max(rb);
             j += 1;
         }
         let n = (b - a) as usize;
-        dev.read_sectors(a, &mut buf.as_mut_slice()[..n])?;
+        // A run that cannot be read is read again record by record: the bad place may lie in a
+        // gap that was never written, and that is no fault of this job.
+        let whole = match dev.read_sectors(a, &mut buf.as_mut_slice()[..n]) {
+            Ok(()) => true,
+            Err(_) if gap => false,
+            Err(e) => return Err(unreadable(e, todo[i].off, b)),
+        };
         for r in &todo[i..j] {
-            let k = (r.off - a) as usize;
+            let mut k = (r.off - a) as usize;
+            if !whole {
+                if stop() {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                }
+                let ra = r.off / s * s;
+                let len = ((r.off + r.len as u64).div_ceil(s) * s - ra) as usize;
+                dev.read_sectors(ra, &mut buf.as_mut_slice()[..len]).map_err(|e| unreadable(e, r.off, r.off + r.len as u64))?;
+                k = (r.off - ra) as usize;
+            }
             if hash16(&buf.as_slice()[k..k + r.len as usize]) != r.hash {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,

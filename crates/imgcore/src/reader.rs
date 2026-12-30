@@ -442,7 +442,6 @@ impl Image {
                         zeroed += n;
                         progress(zeroed, total)
                     })?;
-                    report.unallocated_zeroed_bytes += e.len;
                 }
                 _ => {}
             }
@@ -725,5 +724,4 @@ pub struct RestoreOptions {
 pub struct RestoreReport {
     pub data_bytes: u64,
     pub zero_bytes: u64,
-    pub unallocated_zeroed_bytes: u64,
 }

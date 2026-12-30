@@ -6,10 +6,8 @@ use windows_sys::Win32::System::Ioctl::*;
 
 #[derive(Clone, Debug)]
 pub struct NtfsData {
-    pub bytes_per_sector: u32,
     pub bytes_per_cluster: u32,
     pub total_clusters: u64,
-    pub total_sectors: u64,
 }
 
 fn i64le(b: &[u8], o: usize) -> i64 {
@@ -23,9 +21,7 @@ pub fn volume_data(h: &Handle) -> io::Result<NtfsData> {
     let mut b = vec![0u8; 256];
     ioctl(h, FSCTL_GET_NTFS_VOLUME_DATA, &[], &mut b)?;
     Ok(NtfsData {
-        total_sectors: i64le(&b, 8) as u64,
         total_clusters: i64le(&b, 16) as u64,
-        bytes_per_sector: u32le(&b, 40),
         bytes_per_cluster: u32le(&b, 44),
     })
 }

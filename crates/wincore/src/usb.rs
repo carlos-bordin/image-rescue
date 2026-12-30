@@ -396,6 +396,11 @@ fn bus_problem(disk: &DiskInfo, allow_physical: bool) -> Option<String> {
     }
 }
 
+/// Reasons that forbid rewriting: an older rescue stick may be rewritten, but only outside WinPE.
+fn hard_reasons(why: &[String], winpe: bool) -> Vec<&String> {
+    why.iter().filter(|w| winpe || w.as_str() != "rescue media").collect()
+}
+
 /// Read-only: inspects the ISO (mounted read-only for a moment) or estimates the media to
 /// build, and checks disk `n`.
 pub fn prepare_usb(source: &UsbSource, n: u32, data_partition: bool, allow_physical: bool) -> Result<UsbPrep, String> {
@@ -426,7 +431,7 @@ pub fn prepare_usb(source: &UsbSource, n: u32, data_partition: bool, allow_physi
     let (prot, problems) = protected_disks(&iso_or_build);
     if let Some(why) = prot.get(&n) {
         // An older Image Rescue stick may be rewritten; the stick WinPE booted from may not.
-        let hard: Vec<&String> = why.iter().filter(|w| w.as_str() != "rescue media").collect();
+        let hard = hard_reasons(why, crate::pe::is_winpe());
         if hard.is_empty() {
             warnings.push(format!("disk {n} is an Image Rescue stick; it will be rewritten"));
         } else {
@@ -956,4 +961,17 @@ fn update_usb(prep: &UsbPrep, ui: &dyn JobUi) -> Result<String, String> {
     msg.push_str(&format!("\nBoots: {bios}."));
     std::mem::forget(boot);
     Ok(msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rescue_stick_is_rewritten_only_in_windows() {
+        let why = vec!["rescue media".to_string()];
+        assert!(hard_reasons(&why, false).is_empty());
+        assert_eq!(hard_reasons(&why, true).len(), 1);
+        assert_eq!(hard_reasons(&["image file".to_string()], false).len(), 1);
+    }
 }

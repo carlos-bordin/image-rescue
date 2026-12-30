@@ -289,7 +289,7 @@ pub fn act_browse(hwnd: HWND, img: PathBuf) {
             let r = wincore::jobs::export_vhdx(&img, &out, true, ui)?;
             if !pe {
                 for c in &r.letters {
-                    let _ = std::process::Command::new("explorer.exe").arg(format!("{c}:\\")).spawn();
+                    let _ = std::process::Command::new(windows_dir().join("explorer.exe")).arg(format!("{c}:\\")).spawn();
                 }
             }
             Ok(format!(
@@ -560,7 +560,7 @@ pub fn act_cancel(hwnd: HWND) {
 
 pub fn act_tool(hwnd: HWND) {
     if wincore::pe::is_winpe() {
-        let r = std::process::Command::new("cmd.exe").args(["/c", "start", "Command prompt", "cmd.exe", "/k", "cd /d X:\\"]).spawn();
+        let r = std::process::Command::new(windows_dir().join("System32\\cmd.exe")).args(["/c", "start", "Command prompt", "cmd.exe", "/k", "cd /d X:\\"]).spawn();
         if let Err(e) = r {
             error(hwnd, &format!("Cannot start the command prompt: {e}"));
         }
@@ -595,6 +595,11 @@ pub fn start_driver_load() {
             Ok(format!("{} driver(s) processed", lines.len()))
         }),
     );
+}
+
+/// Programs are started by full path: this one runs as administrator, and its own folder is searched first.
+fn windows_dir() -> PathBuf {
+    std::env::var_os("SystemRoot").map_or_else(|| "C:\\Windows".into(), PathBuf::from)
 }
 
 pub fn date_stamp() -> String {

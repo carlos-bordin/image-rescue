@@ -681,16 +681,20 @@ fn gpt_usable_end(h: &Handle) -> Option<u64> {
 /// disk `n`. Waits up to ~10 s: right after a restore Windows is still remounting.
 pub fn volume_at(n: u32, offset: u64) -> Option<String> {
     for _ in 0..20 {
-        for (guid, ext) in all_volumes() {
-            if let Ok(v) = ext {
-                if v.iter().any(|e| e.disk == n && e.offset == offset) {
-                    return Some(guid.trim_end_matches('\\').to_string());
-                }
-            }
+        if let Some(v) = volume_now(n, offset) {
+            return Some(v);
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
     None
+}
+
+/// Like `volume_at`, without waiting.
+pub fn volume_now(n: u32, offset: u64) -> Option<String> {
+    all_volumes()
+        .into_iter()
+        .find(|(_, ext)| matches!(ext, Ok(v) if v.iter().any(|e| e.disk == n && e.offset == offset)))
+        .map(|(guid, _)| guid.trim_end_matches('\\').to_string())
 }
 
 /// After a restore with free space behind it: extends the partition at `offset` on disk `n`

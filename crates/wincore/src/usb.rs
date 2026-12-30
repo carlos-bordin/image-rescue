@@ -746,7 +746,7 @@ pub fn existing_stick(n: u32) -> Result<Stick, String> {
     let mut parts = disk.partitions.clone();
     parts.sort_by_key(|p| p.offset);
     let first = parts.first().ok_or_else(|| format!("disk {n} has no partitions"))?;
-    let vol = volume_at(n, first.offset).ok_or_else(|| format!("the first partition of disk {n} has no volume"))?;
+    let vol = crate::target::volume_now(n, first.offset).ok_or_else(|| format!("the first partition of disk {n} has no volume"))?;
     let vol = format!("{}\\", vol.trim_end_matches('\\'));
     let (label, fs) = volume_label(&vol);
     if !label.eq_ignore_ascii_case(BOOT_LABEL) || !fs.eq_ignore_ascii_case("FAT32") || !Path::new(&format!("{vol}{}", crate::pe::MEDIA_MARKER)).is_file() {

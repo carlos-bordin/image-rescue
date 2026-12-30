@@ -165,6 +165,10 @@ pub fn path() -> Option<PathBuf> {
 
 /// A backup in this folder is in use (its own logs go there too).
 pub(crate) fn near(file: &Path) {
+    // The RAM disk of the rescue environment is lost at the restart.
+    if crate::pe::is_winpe() && file.to_string_lossy().to_ascii_uppercase().starts_with("X:") {
+        return;
+    }
     if let Some(p) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
         lock(&STATE).near = Some(p.to_path_buf());
     }

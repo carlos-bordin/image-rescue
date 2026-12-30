@@ -415,16 +415,36 @@ impl JobUi for CopyUi<'_> {
 }
 
 /// Detaches and deletes the temporary VHDX however the job ends.
-struct TempVhd(PathBuf);
+struct TempVhd {
+    path: PathBuf,
+    held: Option<crate::handle::Handle>,
+}
 
 impl Drop for TempVhd {
     fn drop(&mut self) {
-        let _ = crate::vhd::detach(&self.0);
-        let _ = std::fs::remove_file(&self.0);
+        let _ = crate::vhd::detach(&self.path);
+        self.held = None;
+        for _ in 0..10 {
+            if std::fs::remove_file(&self.path).is_ok() || !self.path.exists() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+}
+
+/// Temporary copies of runs that were killed. One in use is attached and cannot be deleted.
+fn remove_leftovers(dir: &Path) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with("ImageRescue-shrink-") && name.ends_with(".vhdx") {
+            let _ = std::fs::remove_file(e.path());
+        }
     }
 }
 
 pub fn restore_shrink(prep: &ShrinkPrep, readback: bool, ui: &dyn JobUi) -> JobResult<(RestoreOutcome, String)> {
+    remove_leftovers(&prep.work);
     let n = prep.check.disk.number;
     let fresh = prepare_shrink(&prep.source, n, Some(prep.part), Some(&prep.work), prep.allow_physical)?;
     if fresh.refused() {
@@ -447,8 +467,8 @@ pub fn restore_shrink(prep: &ShrinkPrep, readback: bool, ui: &dyn JobUi) -> JobR
         },
         vhd.display()
     ));
-    let vn = crate::vhd::create_and_attach(&vhd, size, sector).map_err(|e| format!("cannot create {}: {e}", vhd.display()))?;
-    let guard = TempVhd(vhd.clone());
+    let (h, vn) = crate::vhd::create_and_attach_temp(&vhd, size, sector).map_err(|e| format!("cannot create {}: {e}", vhd.display()))?;
+    let mut guard = TempVhd { path: vhd.clone(), held: Some(h) };
     // What went wrong while the disk in use was read (step 1).
     let mut copy_warnings = Vec::new();
     let refused = |r: &[String]| format!("the temporary virtual disk was refused: {}", r.join("; "));
@@ -511,7 +531,9 @@ pub fn restore_shrink(prep: &ShrinkPrep, readback: bool, ui: &dyn JobUi) -> JobR
     }
     ui.message(&format!("partition {} is now {}", prep.part, fmt_bytes(len)));
     crate::vhd::detach(&vhd).map_err(|e| format!("cannot detach {}: {e}", vhd.display()))?;
-    let vn = crate::vhd::attach_read_only(&vhd).map_err(|e| format!("cannot attach {} read-only: {e}", vhd.display()))?;
+    guard.held = None;
+    let (h, vn) = crate::vhd::attach_read_only_temp(&vhd).map_err(|e| format!("cannot attach {} read-only: {e}", vhd.display()))?;
+    guard.held = Some(h);
 
     if ui.cancelled() {
         return Err("cancelled by the user; the target was not touched".into());
@@ -541,6 +563,12 @@ pub fn restore_shrink(prep: &ShrinkPrep, readback: bool, ui: &dyn JobUi) -> JobR
             outcome.bootrefs = crate::jobs::remap_boot_refs(n, plan, ui);
         }
     }
-    let msg = format!("partition {} was shrunk from {} to {} in a temporary copy (deleted), then copied onto disk {n}", prep.part, fmt_bytes(prep.part_len), fmt_bytes(len));
+    let msg = format!(
+        "partition {} was shrunk from {} to {} in a temporary copy ({}), then copied onto disk {n}",
+        prep.part,
+        fmt_bytes(prep.part_len),
+        fmt_bytes(len),
+        if vhd.exists() { format!("NOT deleted, remove {}", vhd.display()) } else { "deleted".into() }
+    );
     Ok((outcome, msg))
 }

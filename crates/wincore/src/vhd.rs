@@ -37,7 +37,7 @@ pub fn round_size(size: u64) -> u64 {
 
 /// Creates a dynamic VHDX of `size` bytes (rounded up to 1 MiB) with `sector` byte logical
 /// sectors, attaches it permanently (until `detach` or reboot) and returns its disk number.
-pub fn create_and_attach(path: &Path, size: u64, sector: u32) -> io::Result<u32> {
+fn create(path: &Path, size: u64, sector: u32, flags: ATTACH_VIRTUAL_DISK_FLAG) -> io::Result<(Handle, u32)> {
     if path.exists() {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, "the file already exists"));
     }
@@ -65,21 +65,42 @@ pub fn create_and_attach(path: &Path, size: u64, sector: u32) -> io::Result<u32>
         "create virtual disk",
     )?;
     let h = Handle(h);
-    attach_handle(&h, 0).inspect_err(|_| {
-        // The file was made here: no empty one stays behind.
-        unsafe { DetachVirtualDisk(h.0, DETACH_VIRTUAL_DISK_FLAG_NONE, 0) };
-        drop(h);
-        let _ = std::fs::remove_file(path);
-    })
+    match attach_handle(&h, flags) {
+        Ok(n) => Ok((h, n)),
+        Err(e) => {
+            // The file was made here: no empty one stays behind.
+            unsafe { DetachVirtualDisk(h.0, DETACH_VIRTUAL_DISK_FLAG_NONE, 0) };
+            drop(h);
+            let _ = std::fs::remove_file(path);
+            Err(e)
+        }
+    }
 }
 
-/// Attaches until `detach` or a reboot; `flags` on top of that.
+/// Creates a dynamic VHDX like `create`, attached until `detach` or reboot; returns its disk number.
+pub fn create_and_attach(path: &Path, size: u64, sector: u32) -> io::Result<u32> {
+    create(path, size, sector, ATTACH_VIRTUAL_DISK_FLAG_PERMANENT_LIFETIME).map(|r| r.1)
+}
+
+/// Attached only while the handle lives: also gone after a crash.
+pub(crate) fn create_and_attach_temp(path: &Path, size: u64, sector: u32) -> io::Result<(Handle, u32)> {
+    create(path, size, sector, ATTACH_VIRTUAL_DISK_FLAG_NONE)
+}
+
+/// Attaches an existing VHDX read-only while the handle lives.
+pub(crate) fn attach_read_only_temp(path: &Path) -> io::Result<(Handle, u32)> {
+    let h = open(path, VIRTUAL_DISK_ACCESS_ATTACH_RO | VIRTUAL_DISK_ACCESS_GET_INFO)?;
+    let n = attach_handle(&h, ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY)?;
+    Ok((h, n))
+}
+
+/// Attaches with exactly these `flags` (without PERMANENT_LIFETIME only while `h` lives).
 fn attach_handle(h: &Handle, flags: ATTACH_VIRTUAL_DISK_FLAG) -> io::Result<u32> {
     let mut ap: ATTACH_VIRTUAL_DISK_PARAMETERS = unsafe { std::mem::zeroed() };
     ap.Version = ATTACH_VIRTUAL_DISK_VERSION_1;
     check(
         unsafe {
-            AttachVirtualDisk(h.0, null_mut(), ATTACH_VIRTUAL_DISK_FLAG_PERMANENT_LIFETIME | flags, 0, &ap, null())
+            AttachVirtualDisk(h.0, null_mut(), flags, 0, &ap, null())
         },
         "attach virtual disk",
     )?;
@@ -108,12 +129,6 @@ fn open(path: &Path, access: VIRTUAL_DISK_ACCESS_MASK) -> io::Result<Handle> {
     Ok(Handle(h))
 }
 
-/// Attaches an existing VHDX and returns its disk number.
-pub fn attach(path: &Path) -> io::Result<u32> {
-    let h = open(path, VIRTUAL_DISK_ACCESS_ALL)?;
-    attach_handle(&h, 0)
-}
-
 /// Detaches a VHDX (needed before Hyper-V can use it).
 pub fn detach(path: &Path) -> io::Result<()> {
     let h = open(path, VIRTUAL_DISK_ACCESS_DETACH)?;
@@ -129,5 +144,5 @@ pub fn detach(path: &Path) -> io::Result<()> {
 /// returns its disk number.
 pub fn attach_read_only(path: &Path) -> io::Result<u32> {
     let h = open(path, VIRTUAL_DISK_ACCESS_ATTACH_RO | VIRTUAL_DISK_ACCESS_GET_INFO)?;
-    attach_handle(&h, ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY)
+    attach_handle(&h, ATTACH_VIRTUAL_DISK_FLAG_PERMANENT_LIFETIME | ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY)
 }

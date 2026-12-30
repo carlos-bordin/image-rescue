@@ -950,11 +950,12 @@ pub fn clone_disk(prep: &ClonePrep, snapshot: bool, zero_unallocated: bool, read
         log.line(l);
     }
     keep_target_drivers(d, Some(&mut log), ui);
+    let dev = open_target(&fresh.check, &mut log)?;
     log.started(d);
     ui.message(&format!("writing to disk {n}..."));
     let t0 = std::time::Instant::now();
     // The read-back checks hashes recorded while writing: the source is read once.
-    let (r, said) = crate::damage::watched(&damage, ui, || stream_to_target(&fresh.check, a, &extents, &mut source, Some(&damage), zero_unallocated, readback, prep.delta, ui));
+    let (r, said) = crate::damage::watched(&damage, ui, || stream_to_target(dev, d, a, &extents, &mut source, Some(&damage), zero_unallocated, readback, prep.delta, ui));
     for l in said {
         log.line(&l);
     }
@@ -1092,12 +1093,31 @@ fn readback_verdict(rb: ReadBack, n: u32, ui: &dyn JobUi) -> JobResult<Option<u6
     }
 }
 
-/// Opens the checked target (lock + dismount + identity check), writes `extents` read from
+/// Locks and opens the checked target. When this fails nothing has been written.
+fn open_target(check: &TargetCheck, log: &mut Log) -> JobResult<DiskTarget> {
+    DiskTarget::open(check).map_err(|e| {
+        let e = e.to_string();
+        let why = format!("{}; nothing was written", e.strip_suffix("; nothing was written").unwrap_or(&e));
+        log.line(&format!("FAILED: {why}"));
+        why
+    })
+}
+
+/// Error of a job that only wrote onto a temporary virtual disk, without the sentence about the target.
+pub(crate) fn virtual_target_error(e: String) -> String {
+    match e.find(". The target disk is now incomplete") {
+        Some(i) => e[..i].to_string(),
+        None => e,
+    }
+}
+
+/// Takes the opened target (`open_target`), writes `extents` read from
 /// `source` through the layout remap `plan` and, if `readback`, reads every written byte back
 /// from the disk and compares, before Windows re-reads the new layout (nothing can mount or
 /// change the new volumes in between). Returns (data, zero bytes, read-back outcome).
 fn stream_to_target(
-    check: &TargetCheck,
+    mut dev: DiskTarget,
+    disk: &DiskInfo,
     plan: &LayoutPlan,
     extents: &[Extent],
     source: &mut dyn BlockSource,
@@ -1108,10 +1128,9 @@ fn stream_to_target(
     ui: &dyn JobUi,
 ) -> JobResult<(u64, u64, ReadBack, Option<DeltaStats>)> {
     let total: u64 = extents.iter().filter(|e| e.kind != ExtentKind::Unallocated || zero_unallocated).map(|e| e.len).sum();
-    let mut dev = DiskTarget::open(check).map_err(s)?;
     // Windows re-reads the layout once, when the target is closed (complete, or aborted).
     dev.defer_layout_update();
-    let (sector, size) = (check.disk.sector_size as usize, check.disk.size);
+    let (sector, size) = (disk.sector_size as usize, disk.size);
     let mut aligned = AlignedSink::new(DeltaDevice::new(dev, delta), 8 << 20);
     let (data, zeros, recs) = {
         let mut last = TableLast::new(&mut aligned, sector, size);
@@ -1302,10 +1321,11 @@ pub fn restore_mrimg(prep: &MrRestorePrep, verify_first: bool, zero_unallocated:
     let extents = fresh.image.extents();
     let mut source = CancelSource { inner: fresh.image.source().map_err(s)?, cancel: ui.cancel_flag() };
     keep_target_drivers(d, Some(&mut log), ui);
+    let dev = open_target(&fresh.check, &mut log)?;
     log.started(d);
     ui.message(&format!("writing to disk {n}..."));
     let t0 = std::time::Instant::now();
-    let (data, zeros, rb, delta) = match stream_to_target(&fresh.check, a, &extents, &mut source, None, zero_unallocated, readback, prep.delta, ui) {
+    let (data, zeros, rb, delta) = match stream_to_target(dev, d, a, &extents, &mut source, None, zero_unallocated, readback, prep.delta, ui) {
         Ok(r) => r,
         Err(e) => {
             log.line(&format!("FAILED: {e} (the target disk is now inconsistent)"));
@@ -1370,7 +1390,7 @@ pub fn export_vhdx(image: &Path, out: &Path, browse: bool, ui: &dyn JobUi) -> Jo
         return Err(cleanup(format!("the new virtual disk was refused: {}", prep.check.refusals.join("; "))));
     }
     // The VHDX was created above and reads as zeros: Zero extents need not be written.
-    let outcome = restore_impl(&prep, true, false, true, false, ui).map_err(&cleanup)?;
+    let outcome = restore_impl(&prep, true, false, true, false, ui).map_err(|e| cleanup(virtual_target_error(e)))?;
     crate::vhd::detach(out).map_err(|e| format!("restored, but could not detach {}: {e}", out.display()))?;
     let mut letters = Vec::new();
     let mut disk = disk;
@@ -1843,12 +1863,12 @@ fn restore_impl(prep: &RestorePrep, verify_first: bool, zero_unallocated: bool, 
     ));
     let t0 = std::time::Instant::now();
     keep_target_drivers(d, Some(&mut log), ui);
+    let mut dev = open_target(&fresh.check, &mut log)?;
+    dev.defer_layout_update();
     log.started(d);
     ui.message(&format!("writing to disk {n}..."));
     let ropts = RestoreOptions { zero_unallocated, target_is_zeroed };
     let r = (|| -> JobResult<(imgcore::RestoreReport, ReadBack, Option<DeltaStats>)> {
-        let mut dev = DiskTarget::open(&fresh.check).map_err(s)?;
-        dev.defer_layout_update();
         // A freshly created virtual disk holds only zeros: nothing to compare there.
         let mut aligned = AlignedSink::new(DeltaDevice::new(dev, prep.delta && !target_is_zeroed), 8 << 20);
         let (r, recs) = {

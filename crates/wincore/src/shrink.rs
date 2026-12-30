@@ -452,13 +452,14 @@ pub fn restore_shrink(prep: &ShrinkPrep, readback: bool, ui: &dyn JobUi) -> JobR
     // What went wrong while the disk in use was read (step 1).
     let mut copy_warnings = Vec::new();
     let refused = |r: &[String]| format!("the temporary virtual disk was refused: {}", r.join("; "));
+    let step1 = |e: String| format!("{}; disk {n} was not touched", crate::jobs::virtual_target_error(e));
     match &prep.source {
         ShrinkSource::Image(img) => {
             let rp = crate::jobs::prepare_restore(img, vn, None, false)?;
             if rp.refused() {
                 return Err(refused(&rp.check.refusals));
             }
-            crate::jobs::restore_into_new_vhd(&rp, ui)?;
+            crate::jobs::restore_into_new_vhd(&rp, ui).map_err(step1)?;
         }
         ShrinkSource::Mrimg(img) => {
             let mut rp = crate::jobs::prepare_mrimg_restore(img, vn, None, false)?;
@@ -467,7 +468,7 @@ pub fn restore_shrink(prep: &ShrinkPrep, readback: bool, ui: &dyn JobUi) -> JobR
             }
             // A new VHDX reads as zeros: nothing to compare. Blocks are MD5-checked as read.
             rp.delta = false;
-            crate::jobs::restore_mrimg(&rp, false, false, false, &CopyUi(ui))?;
+            crate::jobs::restore_mrimg(&rp, false, false, false, &CopyUi(ui)).map_err(step1)?;
         }
         ShrinkSource::Disk(s) => {
             let mut cp = prepare_clone(*s, vn, None, false)?;
@@ -475,7 +476,7 @@ pub fn restore_shrink(prep: &ShrinkPrep, readback: bool, ui: &dyn JobUi) -> JobR
                 return Err(refused(&cp.check.refusals));
             }
             cp.delta = false;
-            copy_warnings = crate::jobs::clone_disk(&cp, !crate::pe::is_winpe(), false, false, ui)?.copy_warnings;
+            copy_warnings = crate::jobs::clone_disk(&cp, !crate::pe::is_winpe(), false, false, ui).map_err(step1)?.copy_warnings;
         }
     }
 

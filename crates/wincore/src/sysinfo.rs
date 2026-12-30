@@ -310,7 +310,8 @@ fn disks() -> Items {
             Err(e) => other.push((path, format!("err={}", e.raw_os_error().unwrap_or(-1)))),
         }
     }
-    let media = crate::pe::media_disks();
+    // Only a report; the volume that hid them is listed above with its error.
+    let media = crate::pe::media_disks().unwrap_or_default();
     for d in list_disks() {
         let n = d.number;
         out.push((

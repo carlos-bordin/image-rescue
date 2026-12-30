@@ -163,8 +163,11 @@ fn save(pkgs: Vec<Candidate>, dest: &Path, notes: Vec<String>) -> Result<SaveRep
 /// The Windows installations on disk `n` (volume root, computer name) that have a DriverStore.
 /// Read-only.
 pub fn windows_on_disk(n: u32) -> Vec<(String, String)> {
-    crate::target::volumes_on_disk(n)
+    // Only looked through: a volume elsewhere that cannot be asked must not hide the others.
+    crate::volume::all_volumes()
         .into_iter()
+        .filter(|(_, ext)| matches!(ext, Ok(v) if v.iter().any(|e| e.disk == n)))
+        .map(|(v, _)| v)
         .filter(|v| repo_of(Path::new(v)).is_dir())
         .map(|v| {
             let name = crate::wininfo::read(&v).map(|w| w.computer).filter(|c| !c.is_empty()).unwrap_or_else(|| format!("disk{n}"));

@@ -1,7 +1,7 @@
 //! Rescue environment (WinPE) helpers: detection, the boot stick marker, drivers folder.
 
 use crate::handle::wide;
-use crate::volume::all_volumes;
+use crate::volume::volumes_on_disks;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use windows_sys::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ};
@@ -41,11 +41,11 @@ pub fn boot_source_drive() -> Option<String> {
     }
 }
 
-/// Disks holding a volume with the rescue-media marker in its root.
-pub fn media_disks() -> Vec<u32> {
+/// Disks holding a volume with the rescue-media marker in its root. An error when a volume
+/// does not say where it is.
+pub fn media_disks() -> std::io::Result<Vec<u32>> {
     let mut out = Vec::new();
-    for (guid, ext) in all_volumes() {
-        let Ok(ext) = ext else { continue };
+    for (guid, ext) in volumes_on_disks()? {
         let marker = format!("{}{}", guid, MEDIA_MARKER);
         if Path::new(&marker).is_file() {
             out.extend(ext.iter().map(|e| e.disk));
@@ -53,7 +53,7 @@ pub fn media_disks() -> Vec<u32> {
     }
     out.sort_unstable();
     out.dedup();
-    out
+    Ok(out)
 }
 
 /// Drive letters that exist.

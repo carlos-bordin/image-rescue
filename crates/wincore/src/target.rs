@@ -6,7 +6,7 @@
 
 use crate::disk::{disk_path, query_disk, query_handle, DiskInfo, Style};
 use crate::handle::*;
-use crate::volume::{all_volumes, volume_extents};
+use crate::volume::{all_volumes, has_no_disk, volume_extents, volumes_on_disks};
 use imgcore::SectorDevice;
 use std::collections::BTreeMap;
 use std::io;
@@ -68,7 +68,11 @@ pub(crate) fn disks_of_path(path: &Path) -> io::Result<Vec<u32>> {
                 for (guid, ext) in all_volumes() {
                     let root = wide(&format!("{}\\", guid.trim_end_matches('\\')));
                     if serial(&root) == Some(sn) {
-                        disks.extend(ext.map(|v| v.iter().map(|e| e.disk).collect::<Vec<_>>()).unwrap_or_default());
+                        match ext {
+                            Ok(v) => disks.extend(v.iter().map(|e| e.disk)),
+                            Err(e) if has_no_disk(&guid, &e) => {}
+                            Err(e) => return Err(io_err(format!("cannot find out on which disk the volume {guid} is: {e}"))),
+                        }
                     }
                 }
                 return Ok(disks);
@@ -161,7 +165,7 @@ pub fn protected_disks(image: &Path) -> (BTreeMap<u32, Vec<String>>, Vec<String>
         }
     }
     // The rescue stick (found by its marker file), in WinPE and on a desktop alike.
-    add("rescue media", Ok(crate::pe::media_disks()));
+    add("rescue media", crate::pe::media_disks());
     // WinPE also records the drive it booted from (absent on PXE boots). If the stick was
     // pulled after boot the path no longer resolves: nothing left to protect.
     if crate::pe::is_winpe() {
@@ -174,13 +178,22 @@ pub fn protected_disks(image: &Path) -> (BTreeMap<u32, Vec<String>>, Vec<String>
     (out, problems)
 }
 
-/// Volumes with at least one extent on disk `n` (GUID paths with trailing backslash).
-pub fn volumes_on_disk(n: u32) -> Vec<String> {
-    all_volumes()
+/// Volumes with at least one extent on disk `n` (GUID paths with trailing backslash). An error
+/// when a volume does not say where it is: it could be on this disk.
+pub fn volumes_on_disk(n: u32) -> io::Result<Vec<String>> {
+    Ok(volumes_on_disks()?
         .into_iter()
-        .filter(|(_, ext)| matches!(ext, Ok(v) if v.iter().any(|e| e.disk == n)))
+        .filter(|(_, ext)| ext.iter().any(|e| e.disk == n))
         .map(|(g, _)| g)
-        .collect()
+        .collect())
+}
+
+/// `volumes_on_disk` for a check: an error becomes a refusal.
+pub(crate) fn volumes_or_refusal(n: u32, refusals: &mut Vec<String>) -> Vec<String> {
+    volumes_on_disk(n).unwrap_or_else(|e| {
+        refusals.push(format!("the volumes on disk {n} cannot be determined: {e}"));
+        Vec::new()
+    })
 }
 
 pub struct TargetCheck {
@@ -229,7 +242,8 @@ pub fn check_target(
             Err(e) => refusals.push(format!("layout: {e}")),
         }
     }
-    Ok(TargetCheck { volumes: volumes_on_disk(n), disk, refusals, warnings })
+    let volumes = volumes_or_refusal(n, &mut refusals);
+    Ok(TargetCheck { volumes, disk, refusals, warnings })
 }
 
 /// A locked, writable physical disk. Implements `SectorDevice` for `imgcore::AlignedSink`.
@@ -277,7 +291,7 @@ impl DiskTarget {
         }
         let n = check.disk.number;
         // Disk numbers are reused: make sure #n is still the disk that was checked.
-        if volumes_on_disk(n) != check.volumes {
+        if volumes_on_disk(n)? != check.volumes {
             return Err(io_err(format!("the volumes on disk {n} changed since the check; nothing was written")));
         }
         let mut locks = Vec::new();

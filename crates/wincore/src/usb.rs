@@ -17,7 +17,7 @@ use crate::disk::{query_disk, DiskInfo};
 use crate::handle::{ioctl, open, wide, Handle};
 use crate::jobs::{fmt_bytes, fmt_dur, JobUi, Stage};
 use crate::rescue::{build_media, find_adk, BuiltMedia, RescueOptions};
-use crate::target::{disks_of_path, protected_disks, volume_at, volumes_on_disk, DiskTarget, TargetCheck, BUS_FILE_BACKED_VIRTUAL};
+use crate::target::{disks_of_path, protected_disks, volume_at, volumes_on_disk, volumes_or_refusal, DiskTarget, TargetCheck, BUS_FILE_BACKED_VIRTUAL};
 use crate::wim::{existing_letter, run, TempLetter};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -455,7 +455,7 @@ pub fn prepare_usb(source: &UsbSource, n: u32, data_partition: bool, allow_physi
             Vec::new()
         }
     };
-    let volumes = volumes_on_disk(n);
+    let volumes = volumes_or_refusal(n, &mut refusals);
     let mut current: Vec<String> = disk
         .partitions
         .iter()
@@ -756,6 +756,7 @@ pub fn existing_stick(n: u32) -> Result<Stick, String> {
     let kept_bytes = tree_size(&PathBuf::from(format!("{vol}drivers"))).0
         + std::fs::metadata(format!("{vol}{}", crate::pe::MEDIA_MARKER)).map(|m| m.len()).unwrap_or(0);
     let others = volumes_on_disk(n)
+        .map_err(|e| format!("the volumes on disk {n} cannot be determined: {e}"))?
         .into_iter()
         .filter(|v| v.trim_end_matches('\\') != vol.trim_end_matches('\\'))
         .map(|v| {

@@ -12,6 +12,7 @@
 //! flags @0x10 (1 = ASCII name), name @0x14. Big data ("db") is not needed and not read.
 //! Values still only in the hive's .LOG files (not yet flushed) are not seen.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io;
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
@@ -23,6 +24,13 @@ pub struct Hive {
 }
 
 const MAX_CELL: usize = 1 << 20;
+/// Limits for one key, whatever the file says: a damaged or crafted hive must end in an error
+/// at once. The keys read here have a few thousand subkeys and some dozen values.
+const MAX_SUBKEYS: usize = 100_000;
+const MAX_LISTS: usize = 4096;
+const MAX_VALUES: usize = 10_000;
+/// Longest name in bytes (keys: 255 characters; values are looked up by short names).
+const MAX_NAME: usize = 1024;
 
 fn u16_at(b: &[u8], o: usize) -> io::Result<u16> {
     b.get(o..o + 2).map(|s| u16::from_le_bytes(s.try_into().unwrap())).ok_or_else(bad)
@@ -63,6 +71,11 @@ impl Hive {
     }
 
     fn cell(&self, off: u32) -> io::Result<Vec<u8>> {
+        self.cell_start(off, MAX_CELL)
+    }
+
+    /// The first `most` bytes of a cell, or all of a shorter one.
+    fn cell_start(&self, off: u32, most: usize) -> io::Result<Vec<u8>> {
         let pos = 4096 + off as u64;
         let mut h = [0u8; 4];
         read_exact_at(&self.f, &mut h, pos)?;
@@ -74,9 +87,14 @@ impl Hive {
         if len > MAX_CELL {
             return Err(bad());
         }
-        let mut b = vec![0u8; len];
+        let mut b = vec![0u8; len.min(most)];
         read_exact_at(&self.f, &mut b, pos + 4)?;
         Ok(b)
+    }
+
+    /// Name of the key at `off`.
+    fn name_at(&self, off: u32) -> io::Result<String> {
+        self.key_name(&self.cell_start(off, 0x4C + MAX_NAME)?)
     }
 
     fn key_name(&self, nk: &[u8]) -> io::Result<String> {
@@ -88,11 +106,26 @@ impl Hive {
         Ok(name_of(nk.get(0x4C..0x4C + n).ok_or_else(bad)?, ascii))
     }
 
-    /// Subkey cell offsets listed by the list cell at `off`, at most `max`. An "ri" list
-    /// holds the other kinds, never another "ri".
+    /// Subkey cell offsets of the key `nk`.
+    fn subkey_cells(&self, nk: &[u8]) -> io::Result<Vec<u32>> {
+        let mut out = Vec::new();
+        let n = u32_at(nk, 0x14)? as usize;
+        if n > 0 {
+            self.list(u32_at(nk, 0x1C)?, &mut out, 0, n.min(MAX_SUBKEYS))?;
+        }
+        Ok(out)
+    }
+
+    /// Subkey cell offsets listed by the list cell at `off`, at most `max` in `out`. An "ri"
+    /// list holds the other kinds, never another "ri", and none twice.
     fn list(&self, off: u32, out: &mut Vec<u32>, depth: u32, max: usize) -> io::Result<()> {
         let l = self.cell(off)?;
         let n = u16_at(&l, 2)? as usize;
+        // Checked before anything is added.
+        let too_many = if l.get(0..2) == Some(b"ri") { n > MAX_LISTS } else { out.len() + n > max };
+        if too_many {
+            return Err(bad());
+        }
         match l.get(0..2) {
             Some(b"lf") | Some(b"lh") => {
                 for i in 0..n {
@@ -105,27 +138,24 @@ impl Hive {
                 }
             }
             Some(b"ri") if depth == 0 => {
+                let mut seen = HashSet::new();
                 for i in 0..n {
-                    self.list(u32_at(&l, 4 + i * 4)?, out, depth + 1, max)?;
+                    let sub = u32_at(&l, 4 + i * 4)?;
+                    if !seen.insert(sub) {
+                        return Err(bad());
+                    }
+                    self.list(sub, out, depth + 1, max)?;
                 }
             }
             _ => return Err(bad()),
-        }
-        if out.len() > max {
-            return Err(bad());
         }
         Ok(())
     }
 
     fn subkey(&self, nk_off: u32, name: &str) -> io::Result<Option<u32>> {
         let nk = self.cell(nk_off)?;
-        if u32_at(&nk, 0x14)? == 0 {
-            return Ok(None);
-        }
-        let mut subs = Vec::new();
-        self.list(u32_at(&nk, 0x1C)?, &mut subs, 0, u32_at(&nk, 0x14)? as usize)?;
-        for s in subs {
-            if self.key_name(&self.cell(s)?)?.eq_ignore_ascii_case(name) {
+        for s in self.subkey_cells(&nk)? {
+            if self.name_at(s)?.eq_ignore_ascii_case(name) {
                 return Ok(Some(s));
             }
         }
@@ -148,12 +178,7 @@ impl Hive {
     pub fn subkeys(&self, path: &str) -> io::Result<Vec<String>> {
         let Some(k) = self.key(path)? else { return Ok(Vec::new()) };
         let nk = self.cell(k)?;
-        if u32_at(&nk, 0x14)? == 0 {
-            return Ok(Vec::new());
-        }
-        let mut subs = Vec::new();
-        self.list(u32_at(&nk, 0x1C)?, &mut subs, 0, u32_at(&nk, 0x14)? as usize)?;
-        subs.into_iter().map(|s| self.key_name(&self.cell(s)?)).collect()
+        self.subkey_cells(&nk)?.into_iter().map(|s| self.name_at(s)).collect()
     }
 
     /// (type, data) of value `name` of the key at `path` ("" = the default value).
@@ -164,13 +189,19 @@ impl Hive {
         if count == 0 {
             return Ok(None);
         }
+        if count > MAX_VALUES {
+            return Err(bad());
+        }
         let vl = self.cell(u32_at(&nk, 0x28)?)?;
         for i in 0..count {
-            let vk = self.cell(u32_at(&vl, i * 4)?)?;
+            let vk = self.cell_start(u32_at(&vl, i * 4)?, 0x14 + MAX_NAME)?;
             if vk.get(0..2) != Some(b"vk") {
                 return Err(bad());
             }
             let nlen = u16_at(&vk, 2)? as usize;
+            if nlen > MAX_NAME {
+                continue; // not one of the short names looked up here
+            }
             let ascii = u16_at(&vk, 0x10)? & 1 != 0;
             let vname = name_of(vk.get(0x14..0x14 + nlen).ok_or_else(bad)?, ascii);
             if !vname.eq_ignore_ascii_case(name) {
@@ -230,6 +261,81 @@ mod tests {
     fn reg(args: &[&str]) {
         let ok = std::process::Command::new("reg.exe").args(args).output().unwrap().status.success();
         assert!(ok, "reg {args:?} failed");
+    }
+
+    /// A cell (its size, then `body`); returns its offset as other cells name it.
+    fn put(f: &mut Vec<u8>, body: &[u8]) -> u32 {
+        let at = (f.len() - 4096) as u32;
+        f.extend_from_slice(&(-(body.len() as i32 + 4)).to_le_bytes());
+        f.extend_from_slice(body);
+        at
+    }
+
+    fn list_of(kind: &[u8; 2], cells: &[u32]) -> Vec<u8> {
+        let mut b = kind.to_vec();
+        b.extend_from_slice(&(cells.len() as u16).to_le_bytes());
+        b.extend(cells.iter().flat_map(|c| c.to_le_bytes()));
+        b
+    }
+
+    fn key(name: &str, subkeys: u32, list: u32) -> Vec<u8> {
+        let mut nk = vec![0u8; 0x4C];
+        nk[..2].copy_from_slice(b"nk");
+        nk[2] = 0x20;
+        nk[0x14..0x18].copy_from_slice(&subkeys.to_le_bytes());
+        nk[0x1C..0x20].copy_from_slice(&list.to_le_bytes());
+        nk[0x48..0x4A].copy_from_slice(&(name.len() as u16).to_le_bytes());
+        nk.extend_from_slice(name.as_bytes());
+        nk
+    }
+
+    /// Hive whose root says it has `count` subkeys: `lists` lists that name keys k0, k1, ..
+    /// (`each` per list); `same` = the first list again and again.
+    fn hive(count: u32, lists: usize, each: usize, same: bool) -> Hive {
+        let mut f = vec![0u8; 4096];
+        f[..4].copy_from_slice(b"regf");
+        let mut leaves = Vec::new();
+        for l in 0..lists {
+            if same && l > 0 {
+                leaves.push(leaves[0]);
+                continue;
+            }
+            let keys: Vec<u32> = (0..each).map(|k| put(&mut f, &key(&format!("k{}", l * each + k), 0, 0))).collect();
+            leaves.push(put(&mut f, &list_of(b"li", &keys)));
+        }
+        let top = put(&mut f, &list_of(b"ri", &leaves));
+        let root = put(&mut f, &key("root", count, top));
+        f[0x24..0x28].copy_from_slice(&root.to_le_bytes());
+        static NO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let no = NO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("ir-regf-{}-{no}", std::process::id()));
+        std::fs::write(&path, &f).unwrap();
+        let h = Hive::open(&path).unwrap();
+        // Opened with delete sharing: the file goes away when `h` is closed.
+        std::fs::remove_file(&path).unwrap();
+        h
+    }
+
+    #[test]
+    fn a_list_of_lists_is_read() {
+        let h = hive(30, 3, 10, false);
+        assert_eq!(h.subkeys("").unwrap().len(), 30);
+        assert!(h.key("K29").unwrap().is_some());
+        assert!(h.key("k30").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_list_named_many_times_is_an_error_at_once() {
+        let h = hive(u32::MAX, 4000, 2000, true);
+        let t = std::time::Instant::now();
+        assert!(h.key("nothing").is_err());
+        assert!(t.elapsed().as_secs() < 2, "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn more_subkeys_than_the_key_says_is_an_error() {
+        let h = hive(19, 2, 10, false);
+        assert!(h.subkeys("").is_err());
     }
 
     /// Builds a small hive with `reg save` (needs administrator rights) and reads it back.

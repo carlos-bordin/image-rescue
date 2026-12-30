@@ -66,6 +66,31 @@ fn restored(img: &Image, size: usize) -> Result<Vec<u8>> {
     Ok(fs::read(&t).unwrap())
 }
 
+/// Valid checksums, but two chunk lengths in the index are wrong (their sum is right).
+#[test]
+fn wrong_chunk_lengths_in_the_index_are_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let (disk, p) = sample(dir.path());
+    let img = Image::open(&p).unwrap();
+    let mut ix = img.index().unwrap();
+    let mut uses = vec![0; ix.chunk_lens.len()];
+    img.stream_refs().unwrap().iter().for_each(|&r| uses[r as usize] += 1);
+    let once: Vec<usize> = (0..uses.len()).filter(|&i| uses[i] == 1).take(2).collect();
+    ix.chunk_lens[once[0]] += 1;
+    ix.chunk_lens[once[1]] -= 1;
+    let b = fs::read(&p).unwrap();
+    let mut w = RecordWriter::new(Vec::new());
+    w.write_raw(&b[..img.footer.index_off as usize]).unwrap();
+    w.write_record(KIND_INDEX, 0, &[&encode_index(&ix.packs, &ix.chunk_lens)]).unwrap();
+    let f = Footer { file_hash: w.hash_so_far(), ..img.footer.clone() };
+    w.write_record(KIND_FOOTER, 0, &[&f.encode()]).unwrap();
+    let q = dir.path().join("lens.cimg");
+    fs::write(&q, w.into_inner()).unwrap();
+    let bad = Image::open(&q).unwrap();
+    assert!(bad.verify(VerifyLevel::Full, false, &mut |_, _| {}).is_err());
+    assert!(restored(&bad, disk.len()).is_err());
+}
+
 #[test]
 fn salvage_goes_on_after_a_damaged_pack() {
     let dir = tempfile::tempdir().unwrap();

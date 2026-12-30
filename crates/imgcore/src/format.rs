@@ -626,7 +626,7 @@ pub fn decode_index(b: &[u8], unique_chunks: u64) -> Result<IndexData> {
     }
     let mut chunk_lens = Vec::with_capacity((unique_chunks as usize).min(b.len()));
     for _ in 0..unique_chunks {
-        chunk_lens.push(get_varint(b, &mut pos)? as u32);
+        chunk_lens.push(u32::try_from(get_varint(b, &mut pos)?).map_err(|_| Error::Format("impossible chunk length in the index".into()))?);
     }
     if pos != b.len() {
         return Err(Error::Format("index record has trailing bytes".into()));

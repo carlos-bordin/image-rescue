@@ -248,6 +248,7 @@ impl Image {
         let mut index: Option<IndexData> = None;
         let mut pack_dir: Vec<PackDirEntry> = Vec::new();
         let mut chunks_total = 0u64;
+        let mut lens: Vec<u32> = Vec::new();
         let mut saw_footer = false;
 
         while let Some(rec) = rr.next_record()? {
@@ -289,6 +290,7 @@ impl Image {
                         uncompressed_len: pv.head.uncompressed_len,
                     });
                     chunks_total += pv.head.chunk_count as u64;
+                    lens.extend(pv.table.iter().map(|c| c.1));
                     let id = report.packs;
                     report.packs += 1;
                     if level == VerifyLevel::Full {
@@ -368,6 +370,9 @@ impl Image {
             })
         {
             return Err(Error::Corrupt("index does not match the packs in the file".into()));
+        }
+        if index.chunk_lens != lens {
+            return Err(Error::Corrupt("chunk lengths in the index do not match the packs".into()));
         }
         let mut sum = 0u64;
         for &r in &refs {
@@ -492,6 +497,11 @@ impl Image {
                         let d = d?;
                         if d.first_chunk_id != next_chunk {
                             return Err(Error::Corrupt("chunk ids are not consecutive".into()));
+                        }
+                        // The placements were made with the lengths of the index.
+                        let a = next_chunk as usize;
+                        if index.chunk_lens.get(a..a + d.lens.len()) != Some(&d.lens[..]) {
+                            return Err(Error::Corrupt("chunk lengths in the index do not match the packs".into()));
                         }
                         let mut writes: Vec<(u64, usize, usize)> = Vec::new(); // (disk_offset, from, to) in `data`
                         let mut at = 0usize;

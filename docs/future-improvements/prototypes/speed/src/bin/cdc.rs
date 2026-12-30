@@ -1,0 +1,12 @@
+// chunkers: dedup quality and one-thread speed
+use std::collections::HashSet;use std::time::Instant;
+#[inline]fn h4k(b:&[u8])->u64{let mut l=[0x9E3779B97F4A7C15u64,0xC2B2AE3D27D4EB4F,0x165667B19E3779F9,0xD6E8FEB86659FD93];for c in b.chunks_exact(32){for j in 0..4{let v=u64::from_le_bytes(c[j*8..j*8+8].try_into().unwrap());l[j]=(l[j]^v).wrapping_mul(0xff51afd7ed558ccd).rotate_left(29)}}let x=l[0]^l[1].rotate_left(17)^l[2].rotate_left(31)^l[3].rotate_left(47);(x^(x>>32)).wrapping_mul(0xc4ceb9fe1a85ec53)>>20}
+fn alg(d:&[u8],min:usize,mask:u64,max:usize)->Vec<(usize,usize)>{let mut v=vec![];let mut s=0;let n=d.len()/4096;for i in 0..n{let l=i+1-s;if (l>=min&&h4k(&d[i*4096..i*4096+4096])&mask==0)||l>=max{v.push((s*4096,(i+1)*4096));s=i+1}}if s<n{v.push((s*4096,n*4096))}v}
+fn main(){let f:Vec<String>=std::env::args().skip(1).collect();let mut d=vec![];for x in &f{d.extend(std::fs::read(x).unwrap())}d.truncate(d.len()/4096*4096);let mb=d.len() as f64/1e6;
+ let rep=|n:&str,c:&[(usize,usize)],t:f64|{let mut s=HashSet::new();let mut u=0;for r in c{if s.insert(*blake3::hash(&d[r.0..r.1]).as_bytes()){u+=r.1-r.0}}println!("{n:>22}: {:6} chunks avg {:4} KiB, unique {:.2}%, cut speed {:.0} MB/s",c.len(),d.len()/c.len()/1024,u as f64*100./d.len() as f64,mb/t)};
+ for _ in 0..1{let t=Instant::now();let c:Vec<_>=fastcdc::v2020::FastCDC::new(&d,32<<10,128<<10,512<<10).map(|c|(c.offset,c.offset+c.length)).collect();rep("FastCDC 32/128/512",&c,t.elapsed().as_secs_f64());
+ for(n,mi,ma,mx)in[("4K-aligned 32/128/512",8,31,128),("4K-aligned 16/64/512",4,15,128),("4K-aligned 16/128/512",4,31,128),("4K-aligned 8/32/256",2,7,64)]{let t=Instant::now();let c=alg(&d,mi,ma,mx);rep(n,&c,t.elapsed().as_secs_f64())}
+ for k in [64usize,128]{let c:Vec<_>=(0..d.len()/(k<<10)).map(|i|(i*(k<<10),(i+1)*(k<<10))).collect();rep(&format!("fixed {k}K"),&c,1.)}}
+ let t=Instant::now();for c in d.chunks(128<<10){std::hint::black_box(blake3::hash(c));}println!("blake3 one thread {:.0} MB/s",mb/t.elapsed().as_secs_f64());
+ let t=Instant::now();let nx=std::sync::atomic::AtomicUsize::new(0);std::thread::scope(|s|{for _ in 0..6{s.spawn(||loop{let i=nx.fetch_add(1,std::sync::atomic::Ordering::Relaxed);let Some(c)=d.chunks(128<<10).nth(i) else{return};std::hint::black_box(blake3::hash(c));});}});println!("blake3 6 threads {:.0} MB/s",mb/t.elapsed().as_secs_f64());
+ let t=Instant::now();let mut z=0;for c in d.chunks(4096){if c.iter().all(|x|*x==0){z+=1}}println!("zero test {:.0} MB/s ({z})",mb/t.elapsed().as_secs_f64());}

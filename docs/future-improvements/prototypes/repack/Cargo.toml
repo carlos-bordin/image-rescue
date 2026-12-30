@@ -1,0 +1,11 @@
+[package]
+name="pf"
+version="0.0.0"
+edition="2021"
+[dependencies]
+preflate-rs="0.7"
+lepton_jpeg="0.5"
+zstd="0.14.5"
+[profile.release]
+opt-level=3
+[workspace]

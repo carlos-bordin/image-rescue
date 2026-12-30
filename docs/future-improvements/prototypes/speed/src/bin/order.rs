@@ -1,0 +1,16 @@
+use std::sync::{Mutex,atomic::*};use std::collections::HashMap;
+fn sz(ps:&[Vec<u8>],lv:i32,x:bool)->f64{let n=AtomicUsize::new(0);let t=Mutex::new(0usize);std::thread::scope(|s|{for _ in 0..6{s.spawn(||loop{let i=n.fetch_add(1,Ordering::Relaxed);if i>=ps.len(){return}let mut b=ps[i].clone();if x{spd::e8(&mut b,true)}let mut z=zstd::bulk::Compressor::new(lv).unwrap();z.set_parameter(zstd::zstd_safe::CParameter::WindowLog(27)).unwrap();let l=z.compress(&b).unwrap().len().min(b.len());*t.lock().unwrap()+=l;});}});let v=*t.lock().unwrap();v as f64/1048576.}
+// 4 super-features, each from 3 min-hashes over 32-byte gear windows (N-transform style)
+fn sk(d:&[u8])->[u64;12]{let mut g=[0u64;256];let mut x=0x1234567u64;for v in g.iter_mut(){x=x.wrapping_mul(0x5851F42D4C957F2D).wrapping_add(0x14057B7EF767814F);*v=x^(x>>31)}
+let mut m=[u64::MAX;12];let mut h=0u64;for (i,&c) in d.iter().enumerate(){h=(h<<2).wrapping_add(g[c as usize]);if i<32||h>>57!=0{continue}let mut y=h;for j in 0..12{y=y.wrapping_mul(0xD6E8FEB86659FD93).wrapping_add(j as u64*77+1);m[j]=m[j].min(y^(y>>32))}}
+m}
+fn main(){let a:Vec<String>=std::env::args().collect();for f in &a[2..]{let mut d=std::fs::read(f).unwrap();d.truncate(a[1].split(':').next().unwrap().parse::<usize>().unwrap()<<20);let ch=spd::chunks(&d);let n=ch.len();
+ let t=std::time::Instant::now();let s:Vec<[u64;12]>=ch.iter().map(|c|sk(&d[c.0..c.1])).collect();let ts=t.elapsed().as_secs_f64();
+ // group: chunk joins the pack-group of the earliest chunk sharing >=1 feature
+ let mut own:HashMap<(usize,u64),usize>=HashMap::new();let mut root:Vec<usize>=(0..n).collect();let mut hit=0;
+ for i in 0..n{let mut vote:HashMap<usize,usize>=HashMap::new();for j in 0..12{if s[i][j]!=u64::MAX{if let Some(&o)=own.get(&(j,s[i][j])){*vote.entry(root[o]).or_default()+=1}}}if let Some((&r,_))=vote.iter().filter(|x|*x.1>=2).max_by_key(|x|(*x.1,std::cmp::Reverse(*x.0))){root[i]=r;hit+=1}for j in 0..12{own.insert((j,s[i][j]),i);}}
+ let mut o:Vec<usize>=(0..n).collect();o.sort_by_key(|&i|(root[i],i));let sim:Vec<_>=o.iter().map(|&i|ch[i]).collect();
+ let ty:Vec<u8>=ch.iter().map(|c|{let b=&d[c.0..c.1];let mut h=[0u32;256];for x in b{h[*x as usize]+=1}let l=b.len() as f64;let e:f64=h.iter().filter(|x|**x>0).map(|x|{let p=*x as f64/l;-p*p.log2()}).sum();let txt=b.iter().filter(|x|(32..127).contains(*x)||matches!(**x,9|10|13)).count() as f64/l;let e8=(h[0xE8]+h[0x8B]) as f64/l;if e>7.9{3}else if txt>0.85{0}else if e8>0.02{1}else{2}}).collect();
+ let mut o2:Vec<usize>=(0..n).collect();o2.sort_by_key(|&i|(ty[i],i));let tyo:Vec<_>=o2.iter().map(|&i|ch[i]).collect();
+ println!("== {f}: {n} chunks, {hit} similar to an earlier one, sketch {:.0} MB/s",d.len() as f64/1e6/ts);
+ for lv in a[1].split(':').skip(1).map(|x|x.parse::<i32>().unwrap()){let b=sz(&spd::pack(&d,&ch,4<<20),lv,false);let g=|v:f64|format!("{v:.2} ({:+.1}%)",(v/b-1.)*100.);println!(" L{lv}: 4M in order {b:.2} | 4M similar {} | 4M similar+x86 {} | 16M similar+x86 {} | 64M in order {} | 64M similar+x86 {}",g(sz(&spd::pack(&d,&sim,4<<20),lv,false)),g(sz(&spd::pack(&d,&sim,4<<20),lv,true)),g(sz(&spd::pack(&d,&sim,16<<20),lv,true)),g(sz(&spd::pack(&d,&ch,64<<20),lv,false)),g(sz(&spd::pack(&d,&sim,64<<20),lv,true)));let _=&tyo;}}}

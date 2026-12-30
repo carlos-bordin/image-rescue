@@ -1,0 +1,9 @@
+[package]
+name="holes"
+version="0.0.0"
+edition="2021"
+[dependencies]
+imgcore={path="../../../../../crates/imgcore"}
+blake3="1.8.9"
+fastcdc="5.0.0"
+[workspace]

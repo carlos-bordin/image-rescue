@@ -1,0 +1,5 @@
+use imgcore::*;use std::path::Path;use windows_sys::Win32::System::{ProcessStatus::*,Threading::*};
+fn main(){let a:Vec<String>=std::env::args().collect();let mut d=vec![];use std::io::Read;std::fs::File::open(&a[1]).unwrap().take(384<<20).read_to_end(&mut d).unwrap();let n=d.len() as u64;let th:usize=a[3].parse().unwrap();
+ let o=CreateOptions{compression:Compression::max(),pack_bytes:a[2].parse::<usize>().unwrap()<<20,threads:th,..Default::default()};let base=n>>20;let t=std::time::Instant::now();let r=create_image(Box::new(MemSource(d)),vec![Extent::new(0,n,ExtentKind::Data)],Path::new(&a[4]),&o,&mut|_,_|{}).unwrap();let e=t.elapsed().as_secs_f64();
+ let mut m:PROCESS_MEMORY_COUNTERS=unsafe{std::mem::zeroed()};unsafe{GetProcessMemoryInfo(GetCurrentProcess(),&mut m,std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32);}
+ println!("max preset, pack {} MiB, {th} threads: {:.1} MiB, {e:.1}s = {:.0} MB/s, peak commit {} MiB (minus {base} MiB test source = {})",a[2],r.file_bytes as f64/1048576.,n as f64/1e6/e,m.PeakPagefileUsage>>20,(m.PeakPagefileUsage>>20) as i64-base as i64);std::fs::remove_file(&a[4]).unwrap();}

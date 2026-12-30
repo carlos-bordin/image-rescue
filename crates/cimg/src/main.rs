@@ -740,6 +740,14 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             if pos.len() != if build { 1 } else { 2 } {
                 return Err(USAGE.into());
             }
+            for f in ["--bootex", "--drivers", "--no-pc-drivers", "--winre"] {
+                if !build && flag(rest, f) {
+                    return Err(format!("{f} works only with --build: an ISO is written as it is").into());
+                }
+            }
+            if flag(rest, "--update") && flag(rest, "--no-data") {
+                return Err("--no-data cannot be used with --update (the Images partition is kept)".into());
+            }
             let n: u32 = pos[pos.len() - 1].parse().map_err(|_| "disk number expected")?;
             let source = if build {
                 let exe = std::env::current_exe()?;

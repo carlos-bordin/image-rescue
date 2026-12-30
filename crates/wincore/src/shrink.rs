@@ -73,6 +73,8 @@ pub struct ShrinkPrep {
     /// Space the temporary VHDX may take in the work folder.
     pub work_need: u64,
     pub problems: Vec<String>,
+    /// Boot mode of the source vs this PC, and a failing source disk.
+    pub compat: Vec<String>,
 }
 
 impl ShrinkPrep {
@@ -92,6 +94,7 @@ impl ShrinkPrep {
             fmt_bytes(d.size),
             self.source.what()
         )];
+        v.extend(crate::jobs::current_lines(d));
         for vol in &self.check.volumes {
             v.push(format!("  volume {vol} will be locked and dismounted"));
         }
@@ -115,6 +118,7 @@ impl ShrinkPrep {
         for w in &self.check.warnings {
             v.push(format!("Layout: {w}"));
         }
+        v.extend(self.compat.iter().cloned());
         for p in &self.problems {
             v.push(format!("REFUSED: {p}"));
         }
@@ -379,6 +383,12 @@ pub fn prepare_shrink(src: &ShrinkSource, disk: u32, part: Option<u32>, work: Op
             _ => {}
         }
     }
+    let mut compat = crate::jobs::boot_mode_lines(layout);
+    if let ShrinkSource::Disk(s) = src {
+        if let Ok(d) = crate::disk::query_source(*s) {
+            compat.extend(crate::jobs::health_warning(&d, &crate::damage::health(&d)).map(|w| format!("WARNING: {w}")));
+        }
+    }
     Ok(ShrinkPrep {
         source: src.clone(),
         work: work.to_path_buf(),
@@ -391,6 +401,7 @@ pub fn prepare_shrink(src: &ShrinkSource, disk: u32, part: Option<u32>, work: Op
         new_len,
         work_need,
         problems,
+        compat,
     })
 }
 

@@ -242,6 +242,15 @@ Second review (2026-12-30, the files the first one left out; fixes S1 to S7):
 - Restore: the memory for the read-back is reserved before anything is written; if there is not enough, the job ends there. About 60 bytes per stored chunk, 1.5 to 1.8 GB for 4 TB in use (calculated; `imgcore/tests/memory.rs` guards the figure).
 - Damaged or crafted registry files, `.cimg` pack heads and `.mrimg` offsets end in an error on opening.
 
+Third pass (2026-12-30, S10, S14, S17 to S22, S24 to S27, S31):
+- Partition lists that may not show everything (overlapping entries, areas without a type, Linux extended containers 0x85, a broken chain, an unreadable list): the whole disk is copied, with a warning. Macrium backups of such a disk are refused, and so is another target size where an area without a type would be lost.
+- The image that is written is the one that was confirmed: if the file was replaced since, the job ends before writing (restore, Macrium restore, shrink).
+- A backup whose destination dropped out while it was written is always checked afterwards, also when the check was switched off.
+- The result says what is missing: drivers or BitLocker support not on the rescue media (one faulty driver package no longer costs the others), a start check that could not be made (also: BitLocker-locked partition), damage recorded in the backup when it is checked or its files are viewed. `cimg` ends with exit code 2 for `verify`, `export-vhdx`, `clone` and `--shrink` then.
+- Registry lists and hives that cannot be read, or not unloaded, are errors. Hives left loaded by an ended run are unloaded at the next one.
+- Volumes: a device that has just gone (errors 433, 1617) does not stop a job; other errors are asked again twice within two seconds. When the disks in use cannot all be found, the window shows the others as "Cannot be checked whether it is in use". A rescue stick is not written when the disk of its drivers folder is unknown.
+- `tools/make-kit.ps1` refuses programs built from other or uncommitted-and-gone changes and ISOs older than the program; logs in a kit folder stay.
+
 ## 11. Build order
 
 Image engine -> restore engine -> ISO builder -> GUI. Implementation must run from an elevated session.
